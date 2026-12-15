@@ -1119,7 +1119,12 @@ async function publishOrScheduleJobD1(
   targetSlot: string | null,
 ): Promise<ProductionJob> {
   await checkQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
-  if (!job.rendered_video_path && job.script && !envBool(env.DRY_RUN, false)) {
+  if (
+    settings.video_engine === 'gemini_omni' &&
+    !job.rendered_video_path &&
+    job.script &&
+    !envBool(env.DRY_RUN, false)
+  ) {
     const rendered = await renderOmniVideoToR2(env, job.job_id, job.script);
     if (rendered) {
       job.rendered_video_path = rendered;
@@ -2232,7 +2237,9 @@ export default {
       const requestedId = typeof body.job_id === 'string' ? body.job_id.trim() : '';
       const row = requestedId
         ? await env.DB.prepare('SELECT payload_json FROM production_jobs WHERE job_id = ?').bind(requestedId).first<{ payload_json: string }>()
-        : await env.DB.prepare("SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY created_at ASC LIMIT 1").first<{ payload_json: string }>();
+        : await env.DB.prepare(
+            "SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY CASE WHEN json_extract(payload_json, '$.rendered_video_path') IS NOT NULL THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+          ).first<{ payload_json: string }>();
       if (!row) return jsonResponse({ error: 'No ready Short found.' }, 404);
       const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
       const job = JSON.parse(row.payload_json) as ProductionJob;
