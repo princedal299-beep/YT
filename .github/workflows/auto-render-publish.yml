@@ -17,11 +17,24 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - name: Install dependencies and build 3D stage bundle
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
 
-      - name: Render pending Shorts and upload to Cloudflare scheduler
+      - name: Install FFmpeg, neural kids TTS fallback, and headless Chromium WebGL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pip
+          pip3 install --break-system-packages -q edge-tts || true
+          npm install --no-save --no-audit --no-fund playwright
+          npx playwright install chromium
+          npx playwright install-deps chromium || true
+
+      - name: Render Real 3D Three.js Shorts with Expressive Voice & Schedule
         env:
           CLOUDFLARE_WORKER_URL: ${{ secrets.CLOUDFLARE_WORKER_URL }}
           CRON_AUTH_TOKEN: ${{ secrets.CRON_AUTH_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: node scripts/ci-render-pending.mjs

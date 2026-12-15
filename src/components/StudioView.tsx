@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { fetchFlowPack } from '../api';
 import { FORMAT_LABELS, STATUS_LABELS, type PipelineSnapshot, type ProductionJob } from '../types';
+import { Stage3DPreview } from './Stage3DPreview';
 
 interface StudioViewProps {
   data: PipelineSnapshot;
@@ -366,6 +367,10 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     </p>
                   </div>
                 </div>
+              )}
+
+              {activeJob.script && (
+                <Stage3DPreview job={activeJob} onSynthesizeAudio={onSynthesizeAudio} />
               )}
             </div>
 

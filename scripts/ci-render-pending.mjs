@@ -1,10 +1,15 @@
 /**
- * Automated Free-Tier KikiMooTv Video Renderer (GitHub Actions / Local Node)
- * Fetches awaiting_flow_render scripts from Cloudflare Worker -> renders 1080x1920 MP4 via FFmpeg
- * -> uploads MP4 back to Worker, which immediately schedules the next 4-hour YouTube slot.
+ * Automated Free-Tier KikiMooTv Real 3D Stage + Expressive Voice Renderer
+ * 1. Fetches awaiting_flow_render jobs from Cloudflare Worker
+ * 2. Generates warm, expressive kids storytelling voice (Gemini 3.8 TTS -> edge-tts en-US-AnaNeural)
+ * 3. Synthesizes polyphonic marimba & bass nursery melody matching storybox-3d audioEngine
+ * 4. Drives real Three.js 3D WebGL stage (9:16 1080x1920) via headless Chromium at exact 30fps
+ *    with automatic fallback to Gemini 3D Scene Image + zoompan if WebGL is unavailable
+ * 5. Pipes synced 3D frames + voice + marimba music into FFmpeg MP4 (<= 11.5 MB) and uploads to Worker
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -13,17 +18,142 @@ const execFileAsync = promisify(execFile);
 
 const WORKER_URL = (process.env.CLOUDFLARE_WORKER_URL || '').replace(/\/+$/, '');
 const CRON_TOKEN = (process.env.CRON_AUTH_TOKEN || '').trim();
+const GEMINI_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const FPS = 30;
 
 if (!WORKER_URL || !CRON_TOKEN) {
   console.error('Missing CLOUDFLARE_WORKER_URL or CRON_AUTH_TOKEN environment variables.');
   process.exit(1);
 }
 
-function synthesizeKidsMelodyWav(wavPath, durationSec, bpm = 120) {
-  const sampleRate = 22050;
-  const totalSamples = Math.max(sampleRate * 4, Math.floor(sampleRate * durationSec));
-  const beatDur = 60 / Math.max(80, Math.min(160, bpm));
-  const notes = [261.63, 293.66, 329.63, 392.0, 440.0, 523.25, 392.0, 329.63];
+const IMAGE_MODELS = [
+  'gemini-3.1-flash-lite-image',
+  'gemini-2.5-flash-image',
+  'gemini-3.1-flash-image',
+  'gemini-nano-banana-2.1',
+];
+
+const TTS_MODELS = [
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
+  'gemini-2.5-flash-preview-tts',
+];
+
+const NURSERY_MELODIES = {
+  twinkle: [
+    { midi: 60, beats: 1, bass: 48 },
+    { midi: 60, beats: 1 },
+    { midi: 67, beats: 1, bass: 55 },
+    { midi: 67, beats: 1 },
+    { midi: 69, beats: 1, bass: 53 },
+    { midi: 69, beats: 1 },
+    { midi: 67, beats: 2, bass: 48 },
+    { midi: 65, beats: 1, bass: 53 },
+    { midi: 65, beats: 1 },
+    { midi: 64, beats: 1, bass: 48 },
+    { midi: 64, beats: 1 },
+    { midi: 62, beats: 1, bass: 55 },
+    { midi: 62, beats: 1 },
+    { midi: 60, beats: 2, bass: 48 },
+  ],
+  bus: [
+    { midi: 60, beats: 0.5, bass: 48 },
+    { midi: 65, beats: 1, bass: 53 },
+    { midi: 65, beats: 0.5 },
+    { midi: 65, beats: 0.5 },
+    { midi: 65, beats: 1 },
+    { midi: 69, beats: 1, bass: 53 },
+    { midi: 72, beats: 1 },
+    { midi: 69, beats: 1 },
+    { midi: 65, beats: 1.5, bass: 53 },
+    { midi: 67, beats: 1, bass: 48 },
+    { midi: 64, beats: 1 },
+    { midi: 60, beats: 1.5 },
+  ],
+  farm: [
+    { midi: 67, beats: 1, bass: 55 },
+    { midi: 67, beats: 1 },
+    { midi: 67, beats: 1 },
+    { midi: 62, beats: 1, bass: 50 },
+    { midi: 64, beats: 1, bass: 48 },
+    { midi: 64, beats: 1 },
+    { midi: 62, beats: 2, bass: 55 },
+    { midi: 71, beats: 1, bass: 55 },
+    { midi: 71, beats: 1 },
+    { midi: 69, beats: 1, bass: 50 },
+    { midi: 69, beats: 1 },
+    { midi: 67, beats: 2, bass: 55 },
+  ],
+  boat: [
+    { midi: 60, beats: 1.5, bass: 48 },
+    { midi: 60, beats: 1.5 },
+    { midi: 60, beats: 1, bass: 48 },
+    { midi: 62, beats: 0.5 },
+    { midi: 64, beats: 1.5 },
+    { midi: 64, beats: 1, bass: 55 },
+    { midi: 62, beats: 0.5 },
+    { midi: 64, beats: 1 },
+    { midi: 65, beats: 0.5 },
+    { midi: 67, beats: 3, bass: 48 },
+  ],
+};
+
+function midiToFreq(midi) {
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+/**
+ * Polyphonic wooden marimba + bell overtone + warm triangle bass WAV synthesizer
+ * matching storybox-3d/src/engine/audioEngine.ts
+ */
+function synthesizeMarimbaMelodyWav(wavPath, durationSec, preset = 'twinkle', bpm = 110) {
+  const sampleRate = 24000;
+  const totalSamples = Math.max(sampleRate * 2, Math.floor(sampleRate * durationSec));
+  const samples = new Float32Array(totalSamples);
+  const melody = NURSERY_MELODIES[preset] || NURSERY_MELODIES.twinkle;
+  const secPerBeat = 60 / Math.max(84, Math.min(130, bpm));
+
+  let t = 0.04;
+  let noteIdx = 0;
+  while (t < durationSec) {
+    const note = melody[noteIdx % melody.length];
+    const dur = note.beats * secPerBeat;
+
+    if (note.midi > 0) {
+      const freq = midiToFreq(note.midi);
+      const maxDur = Math.min(dur * 1.15, 0.85);
+      const startSample = Math.floor(t * sampleRate);
+      const endSample = Math.min(totalSamples, startSample + Math.floor(maxDur * sampleRate));
+      for (let s = startSample; s < endSample; s += 1) {
+        const dt = (s - startSample) / sampleRate;
+        const attack = Math.min(1, dt / 0.015);
+        const decay1 = Math.exp((-dt * 5.2) / maxDur);
+        const decay2 = Math.exp(-dt * 18);
+        const fund = Math.sin(2 * Math.PI * freq * dt) * 0.30 * attack * decay1;
+        const triPhase = (dt * freq * 2) % 1;
+        const tri = (4 * Math.abs(triPhase - 0.5) - 1) * 0.09 * attack * decay2;
+        samples[s] += fund + tri;
+      }
+    }
+
+    if (note.bass) {
+      const bFreq = midiToFreq(note.bass);
+      const bMax = Math.min(dur * 1.35, 1.1);
+      const startSample = Math.floor(t * sampleRate);
+      const endSample = Math.min(totalSamples, startSample + Math.floor(bMax * sampleRate));
+      for (let s = startSample; s < endSample; s += 1) {
+        const dt = (s - startSample) / sampleRate;
+        const attack = Math.min(1, dt / 0.03);
+        const decay = Math.exp((-dt * 3.8) / bMax);
+        const triPhase = (dt * bFreq) % 1;
+        const tri = (4 * Math.abs(triPhase - 0.5) - 1) * 0.22 * attack * decay;
+        samples[s] += tri;
+      }
+    }
+
+    t += dur;
+    noteIdx += 1;
+  }
 
   const pcmBytes = totalSamples * 2;
   const buf = Buffer.alloc(44 + pcmBytes);
@@ -42,92 +172,541 @@ function synthesizeKidsMelodyWav(wavPath, durationSec, bpm = 120) {
   buf.writeUInt32LE(pcmBytes, 40);
 
   for (let i = 0; i < totalSamples; i += 1) {
-    const t = i / sampleRate;
-    const beatIdx = Math.floor(t / beatDur);
-    const beatPos = (t % beatDur) / beatDur;
-    const freq = notes[beatIdx % notes.length];
-    const env = Math.sin(Math.PI * Math.min(1, beatPos * 1.15)) * Math.exp(-beatPos * 1.6);
-    const val = (Math.sin(2 * Math.PI * freq * t) + 0.3 * Math.sin(4 * Math.PI * freq * t)) * 0.25 * env;
-    buf.writeInt16LE(Math.max(-30000, Math.min(30000, Math.round(val * 32767))), 44 + i * 2);
+    const clamped = Math.max(-0.92, Math.min(0.92, samples[i]));
+    buf.writeInt16LE(Math.round(clamped * 32767), 44 + i * 2);
   }
   fs.writeFileSync(wavPath, buf);
 }
 
-function cleanDrawText(str, maxLen = 42) {
-  return String(str || '')
-    .replace(/[^a-zA-Z0-9 !?.-]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .slice(0, maxLen)
-    .trim() || 'KikiMooTv Kids';
+function wrapPcmL16ToWav(pcmBuf, sampleRate = 24000) {
+  const out = Buffer.alloc(44 + pcmBuf.length);
+  out.write('RIFF', 0);
+  out.writeUInt32LE(36 + pcmBuf.length, 4);
+  out.write('WAVE', 8);
+  out.write('fmt ', 12);
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20);
+  out.writeUInt16LE(1, 22);
+  out.writeUInt32LE(sampleRate, 24);
+  out.writeUInt32LE(sampleRate * 2, 28);
+  out.writeUInt16LE(2, 32);
+  out.writeUInt16LE(16, 34);
+  out.write('data', 36);
+  out.writeUInt32LE(pcmBuf.length, 40);
+  pcmBuf.copy(out, 44);
+  return out;
 }
 
-async function renderJobMp4(job, outDir) {
+function writeSilentWav(wavPath, durationSec = 4.0) {
+  const sampleRate = 24000;
+  const totalSamples = Math.max(2400, Math.floor(sampleRate * durationSec));
+  const buf = wrapPcmL16ToWav(Buffer.alloc(totalSamples * 2), sampleRate);
+  fs.writeFileSync(wavPath, buf);
+}
+
+function mapJobToStageProject(job) {
   const script = job.script || {};
-  const scenes = Array.isArray(script.scenes) && script.scenes.length > 0
-    ? script.scenes
-    : [{ duration_seconds: 16, caption_text: job.source_title || 'KikiMooTv Kids Short' }];
-  const duration = Math.max(12, Math.min(24, scenes.reduce((a, s) => a + (Number(s.duration_seconds) || 4), 0)));
-  const wavPath = path.join(outDir, `${job.job_id}.wav`);
-  const mp4Path = path.join(outDir, `${job.job_id}.mp4`);
+  const textBlob = [
+    job.source_title,
+    script.title_working || '',
+    script.unique_world || '',
+    script.visual_mood || '',
+    script.full_narration_text || '',
+    ...(script.scenes || []).map((s) => `${s.narration_or_lyric} ${s.visual_prompt}`),
+  ]
+    .join(' ')
+    .toLowerCase();
 
-  synthesizeKidsMelodyWav(wavPath, duration, Number(script.bpm) || 120);
+  let worldTheme = 'meadow';
+  let melodyPreset = 'farm';
+  let timeOfDay = 'day';
 
-  const palettes = {
-    nursery_rhyme: ['#BAE6FD', '#FEF08A', '#FBCFE8', '#BBF7D0'],
-    moral_story: ['#FDE68A', '#FED7AA', '#DDD6FE', '#A7F3D0'],
-    interactive_quiz: ['#A7F3D0', '#BAE6FD', '#FDE68A', '#FBCFE8'],
-    bedtime_lullaby: ['#C4B5FD', '#DDD6FE', '#E0E7FF', '#F5D0FE'],
+  if (/ocean|sea|water|river|swim|pool|boat|submarine|whale|fish|pond/.test(textBlob)) {
+    worldTheme = 'river';
+    melodyPreset = 'boat';
+  } else if (/star|moon|night|sleep|bedtime|lullaby|dream|twilight|twinkle|space/.test(textBlob)) {
+    worldTheme = 'starlight';
+    melodyPreset = 'twinkle';
+    timeOfDay = 'night';
+  } else if (/bus|car|train|town|street|wheel|school|drive|traffic/.test(textBlob)) {
+    worldTheme = 'town';
+    melodyPreset = 'bus';
+  } else if (/sunset|golden|warm|evening|lantern/.test(textBlob)) {
+    worldTheme = 'meadow';
+    melodyPreset = 'farm';
+    timeOfDay = 'sunset';
+  }
+
+  if (/twilight|moon|night|bedtime|sleep/.test(textBlob)) timeOfDay = 'night';
+  else if (/sunset|lantern|golden/.test(textBlob)) timeOfDay = 'sunset';
+
+  const characters = [];
+  const addChar = (kind, name, accentColor) => {
+    if (!characters.some((c) => c.kind === kind) && characters.length < 3) {
+      characters.push({ id: `${job.job_id}-${kind}`, name, kind, accentColor });
+    }
   };
-  const colors = palettes[script.content_format] || palettes.nursery_rhyme;
-  const titleText = cleanDrawText(script.title_working || job.source_title || 'KikiMooTv', 38);
+  if (worldTheme === 'river' || /boat|submarine|ship|whale|swim/.test(textBlob)) {
+    addChar('boat', 'Rainbow Explorer', '#f97316');
+    addChar('duck', 'Sunny Duck', '#facc15');
+  }
+  if (worldTheme === 'town' || /bus|wheel|drive/.test(textBlob)) addChar('bus', 'Happy Town Bus', '#f59e0b');
+  if (worldTheme === 'starlight' || /star|sunny_star|twinkle/.test(textBlob)) addChar('star', 'Sunny Star', '#fde047');
+  if (/panda|bear|pip_panda/.test(textBlob)) addChar('bear', 'Pip Bear', '#b47b4e');
+  if (/bunny|rabbit|hop/.test(textBlob)) addChar('bunny', 'Clover Bunny', '#f5ebe0');
+  if (/sheep|lamb|farm/.test(textBlob)) addChar('sheep', 'Woolly Lamb', '#f8fafc');
+  if (/fox|forest/.test(textBlob)) addChar('fox', 'Rusty Fox', '#ea580c');
 
-  const bgBoxes = [];
-  const textDraws = [];
-  let tCursor = 0;
-  for (let i = 0; i < scenes.length; i += 1) {
-    const s = scenes[i];
-    const d = Math.max(3, Number(s.duration_seconds) || 4);
-    const tEnd = Math.min(duration, tCursor + d);
-    const cap = cleanDrawText(s.caption_text || s.narration_or_lyric || 'Sing and Learn!', 42);
-    const col = colors[i % colors.length];
-    bgBoxes.push(
-      `drawbox=x=0:y=0:w=1080:h=1920:color=${col}@0.95:t=fill:enable='between(t,${tCursor},${tEnd})'`,
-      `drawbox=x=80:y=560:w=920:h=520:color=white@0.85:t=fill:enable='between(t,${tCursor},${tEnd})'`,
-    );
-    textDraws.push(
-      `drawtext=text='${cap}':x=(w-text_w)/2:y=1585:fontsize=42:fontcolor=0x0f172a:enable='between(t,${tCursor},${tEnd})'`,
-    );
-    tCursor = tEnd;
+  for (const fallback of [
+    { kind: 'bunny', name: 'Clover Bunny', accentColor: '#f5ebe0' },
+    { kind: 'bear', name: 'Pip Bear', accentColor: '#c08457' },
+    { kind: 'duck', name: 'Sunny Duck', accentColor: '#facc15' },
+  ]) {
+    if (characters.length >= 2) break;
+    addChar(fallback.kind, fallback.name, fallback.accentColor);
   }
 
-  const fullFilter = [
-    `color=c=${colors[0]}:s=1080x1920:r=30:d=${duration}`,
-    ...bgBoxes,
-    `drawbox=x=60:y=90:w=520:h=82:color=white@0.94:t=fill`,
-    `drawbox=x=60:y=1480:w=960:h=260:color=white@0.94:t=fill`,
-    `drawtext=text='KikiMooTv Kids':x=95:y=114:fontsize=38:fontcolor=0x0f172a`,
-    `drawtext=text='${titleText}':x=(w-text_w)/2:y=320:fontsize=50:fontcolor=0x0f172a`,
-    ...textDraws,
-  ].join(',');
+  const choreoCycle = ['wave', 'bounce', 'parade', 'spin', 'float'];
+  const camCycle = ['wide', 'hero', 'orbit', 'closeup', 'low'];
+  const rawScenes =
+    Array.isArray(script.scenes) && script.scenes.length > 0
+      ? script.scenes
+      : [{ scene_index: 1, duration_seconds: 5, narration_or_lyric: script.hook_line || job.source_title, caption_text: job.source_title }];
 
-  const baseArgs = (vf) => [
-    '-y',
-    '-f', 'lavfi', '-i', vf,
-    '-i', wavPath,
-    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '23',
-    '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart',
-    mp4Path,
-  ];
+  const verses = rawScenes.map((sc, idx) => {
+    const camHint = `${sc.camera_motion || ''} ${sc.fresh_visual_focus || ''}`.toLowerCase();
+    let cameraPreset = camCycle[idx % camCycle.length];
+    if (/close|zoom in|face/.test(camHint)) cameraPreset = 'closeup';
+    else if (/orbit|spin|around/.test(camHint)) cameraPreset = 'orbit';
+    else if (/low|up/.test(camHint)) cameraPreset = 'low';
+    else if (/hero|medium|dolly/.test(camHint)) cameraPreset = 'hero';
 
+    const motionHint = `${sc.narration_or_lyric || ''} ${sc.visual_prompt || ''}`.toLowerCase();
+    let choreography = choreoCycle[idx % choreoCycle.length];
+    if (/sleep|calm|gentle|rest|lullaby/.test(motionHint)) choreography = 'sleep';
+    else if (/spin|twirl|swirl/.test(motionHint)) choreography = 'spin';
+    else if (/march|zoom|fast|swim|drive|parade/.test(motionHint)) choreography = 'parade';
+    else if (/jump|hop|bounce|happy/.test(motionHint)) choreography = 'bounce';
+    else if (/wave|hello|bye|goodbye/.test(motionHint)) choreography = 'wave';
+
+    return {
+      id: `${job.job_id}-v${idx + 1}`,
+      lyric: sc.caption_text || sc.narration_or_lyric || script.title_working || 'KikiMooTv!',
+      spokenText: sc.narration_or_lyric || sc.caption_text || script.hook_line || 'KikiMooTv!',
+      durationSec: Math.max(4.0, Number(sc.duration_seconds) || 4.5),
+      choreography,
+      cameraPreset,
+      visualPrompt: sc.visual_prompt || sc.fresh_visual_focus || '',
+    };
+  });
+
+  return {
+    id: job.job_id,
+    title: script.title_working || job.publish_metadata?.title || job.source_title || 'KikiMooTv 3D',
+    subtitle: script.moral_or_learning_goal || 'KikiMooTv Kids',
+    worldTheme,
+    timeOfDay,
+    tempoBpm: Math.min(126, Math.max(88, Number(script.bpm || job.brief?.bpm_suggestion || 108))),
+    melodyPreset,
+    voice: timeOfDay === 'night' ? 'Zephyr' : worldTheme === 'river' ? 'Puck' : 'Kore',
+    characters,
+    verses,
+  };
+}
+
+async function generateSceneVoice(text, voiceName, outWavPath) {
+  const spoken = String(text || '').trim();
+  if (!spoken) return false;
+
+  if (GEMINI_KEY) {
+    for (const model of TTS_MODELS) {
+      try {
+        const r = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
+          body: JSON.stringify({
+            model,
+            input: [
+              {
+                type: 'text',
+                text: spoken,
+                annotations: [
+                  {
+                    type: 'speech_metadata',
+                    style: 'Warm, cheerful, melodic children’s storybook narrator reciting a playful nursery rhyme with gentle pacing',
+                  },
+                ],
+              },
+            ],
+            response_format: { type: 'audio' },
+            generation_config: { speech_config: [{ language: 'en-US', voice: voiceName || 'Kore' }] },
+            store: false,
+          }),
+        });
+        if (r.ok) {
+          const d = await r.json();
+          const b64 = d.output_audio?.data;
+          if (b64) {
+            const raw = Buffer.from(b64, 'base64');
+            const wavBuf = raw.subarray(0, 4).toString('ascii') === 'RIFF' ? raw : wrapPcmL16ToWav(raw, 24000);
+            fs.writeFileSync(outWavPath, wavBuf);
+            return true;
+          }
+        }
+      } catch {
+        // fallback
+      }
+
+      try {
+        const r = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts: [{ text: `Read warmly like a joyful preschool storybook narrator: ${spoken}` }] }],
+              generationConfig: {
+                responseModalities: ['AUDIO'],
+                speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceName || 'Kore' } } },
+              },
+            }),
+          },
+        );
+        if (r.ok) {
+          const d = await r.json();
+          const p = (d.candidates?.[0]?.content?.parts || []).find((x) => x.inlineData?.data);
+          if (p?.inlineData?.data) {
+            const raw = Buffer.from(p.inlineData.data, 'base64');
+            const wavBuf = raw.subarray(0, 4).toString('ascii') === 'RIFF' ? raw : wrapPcmL16ToWav(raw, 24000);
+            fs.writeFileSync(outWavPath, wavBuf);
+            return true;
+          }
+        }
+      } catch {
+        // try next
+      }
+    }
+  }
+
+  // Neural kids voice fallback via Microsoft Edge TTS
+  const mp3Tmp = outWavPath.replace(/\.wav$/i, '.mp3');
   try {
-    await execFileAsync('ffmpeg', baseArgs(fullFilter), { timeout: 120_000 });
+    await execFileAsync(
+      'edge-tts',
+      ['--voice', 'en-US-AnaNeural', '--rate=+4%', '--pitch=+6Hz', '--text', spoken, '--write-media', mp3Tmp],
+      { timeout: 30_000 },
+    );
+    if (fs.existsSync(mp3Tmp)) {
+      await execFileAsync('ffmpeg', ['-y', '-i', mp3Tmp, '-ar', '24000', '-ac', '1', outWavPath], { timeout: 30_000 });
+      fs.unlinkSync(mp3Tmp);
+      return fs.existsSync(outWavPath);
+    }
   } catch {
-    const simpleFilter = `color=c=${colors[0]}:s=1080x1920:r=30:d=${duration},drawbox=x=60:y=1480:w=960:h=260:color=white@0.92:t=fill`;
-    await execFileAsync('ffmpeg', baseArgs(simpleFilter), { timeout: 120_000 });
-  } finally {
-    if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
+    if (fs.existsSync(mp3Tmp)) fs.unlinkSync(mp3Tmp);
   }
-  return mp4Path;
+  return false;
+}
+
+async function probeDurationSec(filePath, fallback = 4.5) {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
+      { timeout: 10_000 },
+    );
+    const val = Number.parseFloat(stdout.trim());
+    return Number.isFinite(val) && val > 0.3 ? val : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function generateScene3DImageFallback(verse, project, outPath) {
+  if (!GEMINI_KEY) return false;
+  const fullPrompt = [
+    'Pixar Disney 3D CGI animated children film still, vertical 9:16 composition, rounded plush 3D cartoon textures, warm volumetric sunlight, vibrant colors, expressive friendly eyes, NO text, NO captions.',
+    `Scene: ${verse.visualPrompt || verse.lyric || project.title}.`,
+  ].join(' ');
+
+  for (const model of IMAGE_MODELS) {
+    try {
+      const r = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: fullPrompt }] }],
+            generationConfig: { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '9:16' } },
+          }),
+        },
+      );
+      if (r.ok) {
+        const d = await r.json();
+        const parts = d.candidates?.[0]?.content?.parts || [];
+        const imgPart = parts.find((p) => p.inlineData?.data);
+        if (imgPart?.inlineData?.data) {
+          fs.writeFileSync(outPath, Buffer.from(imgPart.inlineData.data, 'base64'));
+          return true;
+        }
+      }
+    } catch {
+      // try next
+    }
+  }
+  return false;
+}
+
+function startStaticDistServer(distDir) {
+  const mime = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.json': 'application/json',
+  };
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url || '/').split('?')[0];
+      const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+      let filePath = path.join(distDir, rel);
+      if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        filePath = path.join(distDir, 'index.html');
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { 'Content-Type': mime[ext] || 'application/octet-stream' });
+      fs.createReadStream(filePath).pipe(res);
+    });
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port });
+    });
+  });
+}
+
+async function prepareSyncedAudio(project, outDir) {
+  const paddedList = [];
+  const verseTimings = [];
+  let totalDur = 0;
+
+  for (let i = 0; i < project.verses.length; i += 1) {
+    const v = project.verses[i];
+    const rawWav = path.join(outDir, `${project.id}_vraw_${i}.wav`);
+    const padWav = path.join(outDir, `${project.id}_vpad_${i}.wav`);
+
+    const hasVoice = await generateSceneVoice(v.spokenText, project.voice, rawWav);
+    const voiceDur = hasVoice ? await probeDurationSec(rawWav, 3.8) : 0;
+    const dur = Math.max(v.durationSec, voiceDur + 0.55, 4.0);
+
+    console.log(`Verse ${i + 1}: tts_voice=${hasVoice}, spoken_dur=${voiceDur.toFixed(2)}s, verse_dur=${dur.toFixed(2)}s`);
+
+    if (hasVoice) {
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', rawWav, '-af', `apad=whole_dur=${dur.toFixed(3)}`, '-ar', '24000', '-ac', '1', '-t', dur.toFixed(3), padWav],
+        { timeout: 30_000 },
+      );
+    } else {
+      writeSilentWav(padWav, dur);
+    }
+
+    paddedList.push(`file '${padWav.replace(/'/g, "'\\''")}'`);
+    verseTimings.push({ ...v, startSec: totalDur, endSec: totalDur + dur, actualDur: dur });
+    totalDur += dur;
+  }
+
+  const concatTxt = path.join(outDir, `${project.id}_voice_list.txt`);
+  const voiceFullWav = path.join(outDir, `${project.id}_voice_full.wav`);
+  const bgmWav = path.join(outDir, `${project.id}_bgm.wav`);
+
+  fs.writeFileSync(concatTxt, paddedList.join('\n'));
+  await execFileAsync(
+    'ffmpeg',
+    ['-y', '-f', 'concat', '-safe', '0', '-i', concatTxt, '-c:a', 'pcm_s16le', voiceFullWav],
+    { timeout: 30_000 },
+  );
+
+  synthesizeMarimbaMelodyWav(bgmWav, totalDur + 0.4, project.melodyPreset, project.tempoBpm);
+  return { verseTimings, totalDur, voiceFullWav, bgmWav };
+}
+
+async function renderJobReal3D(page, project, audioBundle, outDir) {
+  const { verseTimings, totalDur, voiceFullWav, bgmWav } = audioBundle;
+  const finalMp4 = path.join(outDir, `${project.id}_3d.mp4`);
+  const totalFrames = Math.ceil(totalDur * FPS);
+
+  const loadInfo = await page.evaluate((proj) => window.__KIKIMOOTV_STAGE__.loadProject(proj), project);
+  console.log(`Loaded Three.js 3D Stage [${project.worldTheme}/${project.timeOfDay}] Cast: ${loadInfo.characters.join(', ')}`);
+
+  const ff = spawn('ffmpeg', [
+    '-y',
+    '-f', 'image2pipe',
+    '-vcodec', 'mjpeg',
+    '-r', String(FPS),
+    '-i', 'pipe:0',
+    '-i', voiceFullWav,
+    '-i', bgmWav,
+    '-filter_complex', '[1:a]volume=1.35[v];[2:a]volume=0.28[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
+    '-map', '0:v',
+    '-map', '[aout]',
+    '-c:v', 'libx264',
+    '-pix_fmt', 'yuv420p',
+    '-preset', 'medium',
+    '-crf', '22',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    '-t', totalDur.toFixed(3),
+    '-movflags', '+faststart',
+    finalMp4,
+  ]);
+
+  let ffStderr = '';
+  ff.stderr.on('data', (chunk) => {
+    ffStderr += chunk.toString();
+  });
+
+  const ffDone = new Promise((resolve, reject) => {
+    ff.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg 3D pipe exited ${code}: ${ffStderr.slice(-600)}`));
+    });
+    ff.on('error', reject);
+  });
+
+  const dt = 1 / FPS;
+  for (let f = 0; f < totalFrames; f += 1) {
+    const elapsedSec = f * dt;
+    const activeVerse =
+      verseTimings.find((v) => elapsedSec >= v.startSec && elapsedSec < v.endSec) ||
+      verseTimings[verseTimings.length - 1];
+    const verseProgress = Math.min(1, Math.max(0, (elapsedSec - activeVerse.startSec) / activeVerse.actualDur));
+
+    const dataUrl = await page.evaluate(
+      ({ dtVal, state, overlay }) => window.__KIKIMOOTV_STAGE__.renderFrame(dtVal, state, overlay),
+      {
+        dtVal: dt,
+        state: {
+          isPlaying: true,
+          choreography: activeVerse.choreography,
+          cameraPreset: 'auto',
+          verseCameraPreset: activeVerse.cameraPreset,
+          tempoBpm: project.tempoBpm,
+        },
+        overlay: {
+          title: project.title,
+          lyric: activeVerse.lyric,
+          showSubtitles: true,
+          elapsedSec,
+          verseProgress,
+        },
+      },
+    );
+
+    const base64 = dataUrl.split(',')[1];
+    const frameBuf = Buffer.from(base64, 'base64');
+    if (!ff.stdin.write(frameBuf)) {
+      await new Promise((r) => ff.stdin.once('drain', r));
+    }
+  }
+  ff.stdin.end();
+  await ffDone;
+
+  if (fs.existsSync(finalMp4) && fs.statSync(finalMp4).size > 11.5 * 1024 * 1024) {
+    const compact = path.join(outDir, `${project.id}_3d_compact.mp4`);
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', '-i', finalMp4, '-c:v', 'libx264', '-preset', 'fast', '-crf', '27', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', compact],
+      { timeout: 60_000 },
+    );
+    fs.renameSync(compact, finalMp4);
+  }
+  return finalMp4;
+}
+
+async function renderJobImageFallback(project, audioBundle, outDir) {
+  const { verseTimings, totalDur, voiceFullWav, bgmWav } = audioBundle;
+  const segList = [];
+  const bgPalette = ['#93C5FD', '#FDE68A', '#F9A8D4', '#A7F3D0'];
+
+  for (let i = 0; i < verseTimings.length; i += 1) {
+    const v = verseTimings[i];
+    const pngPath = path.join(outDir, `${project.id}_fb_${i}.png`);
+    const segPath = path.join(outDir, `${project.id}_fbseg_${i}.mp4`);
+    const hasImg = await generateScene3DImageFallback(v, project, pngPath);
+    const frames = Math.round(v.actualDur * FPS);
+
+    if (hasImg) {
+      const vf = `scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='min(zoom+0.0012,1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=${FPS}`;
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', pngPath, '-vf', vf, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '22', '-t', v.actualDur.toFixed(3), segPath],
+        { timeout: 90_000 },
+      );
+    } else {
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-f', 'lavfi', '-i', `color=c=${bgPalette[i % bgPalette.length]}:s=1080x1920:r=${FPS}:d=${v.actualDur.toFixed(3)}`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', segPath],
+        { timeout: 60_000 },
+      );
+    }
+    segList.push(`file '${segPath.replace(/'/g, "'\\''")}'`);
+  }
+
+  const listTxt = path.join(outDir, `${project.id}_fblist.txt`);
+  const videoOnly = path.join(outDir, `${project.id}_fbv.mp4`);
+  const finalMp4 = path.join(outDir, `${project.id}_fb.mp4`);
+  fs.writeFileSync(listTxt, segList.join('\n'));
+  await execFileAsync('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', listTxt, '-c', 'copy', videoOnly], { timeout: 60_000 });
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y', '-i', videoOnly, '-i', voiceFullWav, '-i', bgmWav,
+      '-filter_complex', '[1:a]volume=1.35[v];[2:a]volume=0.28[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
+      '-map', '0:v', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-t', totalDur.toFixed(3), '-movflags', '+faststart', finalMp4,
+    ],
+    { timeout: 60_000 },
+  );
+  return finalMp4;
+}
+
+async function openPlaywrightStage() {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+    console.warn('dist/index.html missing; run npm run build first to enable Three.js 3D renderer.');
+    return null;
+  }
+
+  let pw = null;
+  try {
+    pw = await import('playwright');
+  } catch {
+    try {
+      pw = await import('playwright-core');
+    } catch {
+      console.warn('Playwright not installed; using image fallback.');
+      return null;
+    }
+  }
+
+  const srv = await startStaticDistServer(distDir);
+  const browser = await pw.chromium.launch({
+    headless: true,
+    args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-webgl', '--ignore-gpu-blocklist', '--no-sandbox'],
+  });
+  const page = await browser.newPage({ viewport: { width: 1080, height: 1920 } });
+  await page.goto(`http://127.0.0.1:${srv.port}/?render3d=1`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => Boolean(window.__KIKIMOOTV_STAGE__?.ready), { timeout: 20_000 });
+
+  return {
+    page,
+    close: async () => {
+      await browser.close().catch(() => {});
+      srv.server.close();
+    },
+  };
 }
 
 async function main() {
@@ -136,28 +715,42 @@ async function main() {
   }
   const commonHeaders = {
     'X-Cron-Token': CRON_TOKEN,
-    'User-Agent': 'KikiMooTv-CI-Renderer/1.0',
+    'User-Agent': 'KikiMooTv-CI-Renderer/2.0',
   };
-  const pendingRes = await fetch(`${WORKER_URL}/api/cron/pending-jobs`, {
-    headers: commonHeaders,
-  });
+  const pendingRes = await fetch(`${WORKER_URL}/api/cron/pending-jobs`, { headers: commonHeaders });
   if (!pendingRes.ok) {
     throw new Error(`pending-jobs HTTP ${pendingRes.status}: ${await pendingRes.text()}`);
   }
   const { jobs = [] } = await pendingRes.json();
   console.log(`Found ${jobs.length} pending job(s) to render.`);
+  if (jobs.length === 0) return;
 
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimootv-render-'));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimootv-3d-'));
+  let stageCtx = null;
   try {
+    stageCtx = await openPlaywrightStage().catch((err) => {
+      console.warn('Could not start headless WebGL 3D stage, falling back:', err?.message || err);
+      return null;
+    });
+
     for (const job of jobs) {
-      const mp4Path = await renderJobMp4(job, outDir);
+      const project = mapJobToStageProject(job);
+      const audioBundle = await prepareSyncedAudio(project, outDir);
+
+      let mp4Path;
+      if (stageCtx?.page) {
+        mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir);
+      } else {
+        mp4Path = await renderJobImageFallback(project, audioBundle, outDir);
+      }
+
       const mp4Buf = fs.readFileSync(mp4Path);
+      const sizeMb = (mp4Buf.byteLength / (1024 * 1024)).toFixed(2);
+      console.log(`Rendered ${job.job_id}: ${sizeMb} MB (${stageCtx ? 'Three.js 3D' : 'Image Fallback'})`);
+
       const upRes = await fetch(`${WORKER_URL}/api/cron/upload-render?job_id=${encodeURIComponent(job.job_id)}`, {
         method: 'POST',
-        headers: {
-          ...commonHeaders,
-          'Content-Type': 'video/mp4',
-        },
+        headers: { ...commonHeaders, 'Content-Type': 'video/mp4' },
         body: mp4Buf,
       });
       const upData = await upRes.json().catch(() => ({}));
@@ -166,9 +759,9 @@ async function main() {
       } else {
         console.log(`Rendered & scheduled ${job.job_id} -> status=${upData.job?.status}, yt=${upData.job?.youtube_video_id}`);
       }
-      if (fs.existsSync(mp4Path)) fs.unlinkSync(mp4Path);
     }
   } finally {
+    if (stageCtx) await stageCtx.close();
     fs.rmSync(outDir, { recursive: true, force: true });
   }
 }

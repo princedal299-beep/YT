@@ -1490,7 +1490,7 @@ async function produceJobD1(
     env.DB,
     apiKey,
     scriptModels,
-    `Write a 4-scene 16s KikiMooTv kids Short script in "${seed.world}" with ${seed.lead_character_id} and ${seed.secondary_character_id}. Theme: ${brief.core_educational_theme}.`,
+    `Write a 4-scene 16s KikiMooTv Pixar-style 3D CGI kids Short script in "${seed.world}" with ${seed.lead_character_id} and ${seed.secondary_character_id}. Theme: ${brief.core_educational_theme}. Make every narration_or_lyric warm, expressive, and natural for a preschool storyteller voiceover, and make every visual_prompt describe rich 3D plush/Pixar characters, lighting, and camera depth with zero text in frame.`,
     {
       type: 'OBJECT',
       properties: {
