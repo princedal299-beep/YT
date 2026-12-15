@@ -105,6 +105,7 @@ export interface Env {
   DEFAULT_AGE_GROUP?: string;
   DEFAULT_LANGUAGE?: string;
   DRY_RUN?: string;
+  GEMINI_TEXT_MODEL?: string;
 }
 
 const CHANNEL_ID_RE = /^UC[A-Za-z0-9_-]{20,26}$/;
@@ -146,6 +147,82 @@ const SECURITY_HEADERS: Record<string, string> = {
 };
 
 let schemaReady = false;
+
+const COOLDOWN_DEFAULT_SEC = 150;
+
+class ApiHttpError extends Error {
+  status: number;
+  retryAfterSeconds?: number;
+  constructor(status: number, message: string, retryAfterSeconds?: number) {
+    super(message);
+    this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+async function getActiveCooldown(db: D1Database): Promise<{ until_ms: number; reason: string; remaining_sec: number } | null> {
+  const row = await kvGet<{ until_ms?: number; reason?: string } | null>(db, 'api_cooldown', null);
+  if (!row || !row.until_ms || row.until_ms <= Date.now()) return null;
+  return {
+    until_ms: row.until_ms,
+    reason: row.reason || 'High API traffic / upstream service busy',
+    remaining_sec: Math.max(5, Math.ceil((row.until_ms - Date.now()) / 1000)),
+  };
+}
+
+async function activateCooldown(db: D1Database, reason: string, seconds = COOLDOWN_DEFAULT_SEC): Promise<number> {
+  const clampedSec = Math.max(120, Math.min(180, Math.round(seconds)));
+  const untilMs = Date.now() + clampedSec * 1000;
+  await kvSet(db, 'api_cooldown', { until_ms: untilMs, reason: reason.slice(0, 220) });
+  return clampedSec;
+}
+
+async function assertNoApiCooldown(db: D1Database): Promise<void> {
+  const active = await getActiveCooldown(db);
+  if (active) {
+    throw new ApiHttpError(
+      503,
+      `Service temporarily unavailable (${active.reason}). Cooling down for ${active.remaining_sec}s (~2–3 min) before retrying.`,
+      active.remaining_sec,
+    );
+  }
+}
+
+async function checkBurstLimit(db: D1Database, bucketKey: string, maxPerMinute = 18): Promise<void> {
+  await assertNoApiCooldown(db);
+  const row = await db
+    .prepare('SELECT count, reset_at FROM auth_rate_counters WHERE counter_key = ?')
+    .bind(`burst:${bucketKey}`)
+    .first<{ count: number; reset_at: string }>();
+  const active = row && Date.parse(row.reset_at) > Date.now();
+  const nextCount = (active ? row.count : 0) + 1;
+  const resetAt = active ? row.reset_at : new Date(Date.now() + 60_000).toISOString();
+  await db
+    .prepare('INSERT OR REPLACE INTO auth_rate_counters (counter_key, count, unauth_count, reset_at) VALUES (?, ?, 0, ?)')
+    .bind(`burst:${bucketKey}`, nextCount, resetAt)
+    .run();
+  if (nextCount > maxPerMinute) {
+    const waitSec = await activateCooldown(db, `API request burst (${nextCount}/min)`, COOLDOWN_DEFAULT_SEC);
+    throw new ApiHttpError(
+      503,
+      `Too many requests hit the API (${nextCount}/min). Service paused for ${waitSec}s (~2.5 min) — retry automatically when ready.`,
+      waitSec,
+    );
+  }
+}
+
+function normalizeScheduleIso(raw: string | null | undefined): string | null {
+  const s = (raw ?? '').trim();
+  if (!s) return null;
+  const ms = Date.parse(s);
+  if (Number.isNaN(ms)) {
+    throw new ApiHttpError(400, 'Invalid schedule date/time format.');
+  }
+  if (ms < Date.now() + 60_000) {
+    throw new ApiHttpError(400, 'Scheduled publish time must be at least 1 minute in the future.');
+  }
+  return new Date(ms).toISOString();
+}
 
 function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
@@ -360,21 +437,28 @@ async function logSecEvent(
     .run();
 }
 
-function verifyPasswordEnv(candidate: string, env: Env): boolean {
+async function verifyPasswordEnv(candidate: string, env: Env): Promise<boolean> {
   if (!candidate || candidate.length > 256) return false;
   const hash = env.ADMIN_PASSWORD_HASH?.trim();
   if (hash && hash.startsWith('scrypt$')) {
     const parts = hash.split('$');
     if (parts.length !== 3) return false;
-    const derived = crypto.scryptSync(candidate, parts[1], 64).toString('hex');
+    const derived = await new Promise<string>((resolve, reject) => {
+      crypto.scrypt(candidate, parts[1], 64, (err, key) => (err ? reject(err) : resolve(key.toString('hex'))));
+    });
     return timingSafeEquals(derived, parts[2]);
   }
   const plain = env.ADMIN_PASSWORD?.trim();
   if (!plain) return false;
-  const salt = crypto.randomBytes(16).toString('hex');
-  const cHash = crypto.scryptSync(candidate, salt, 64);
-  const tHash = crypto.scryptSync(plain, salt, 64);
-  return crypto.timingSafeEqual(cHash, tHash);
+  const enc = new TextEncoder();
+  const salt = crypto.randomBytes(16);
+  const k1 = await globalThis.crypto.subtle.importKey('raw', enc.encode(candidate), 'PBKDF2', false, ['deriveBits']);
+  const k2 = await globalThis.crypto.subtle.importKey('raw', enc.encode(plain), 'PBKDF2', false, ['deriveBits']);
+  const [b1, b2] = await Promise.all([
+    globalThis.crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 10000, hash: 'SHA-256' }, k1, 256),
+    globalThis.crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 10000, hash: 'SHA-256' }, k2, 256),
+  ]);
+  return crypto.timingSafeEqual(new Uint8Array(b1), new Uint8Array(b2));
 }
 
 function computeEngagementScore(c: {
@@ -448,39 +532,65 @@ function parseRssXml(xml: string, ch: ChannelSource): TrendCandidate[] {
 }
 
 async function callGeminiJson<T>(
+  db: D1Database,
   apiKey: string,
   model: string,
   prompt: string,
   schema: Record<string, unknown>,
 ): Promise<T> {
-  const resp = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema: schema,
+  await assertNoApiCooldown(db);
+  const tryModels = model === 'gemini-2.5-flash' ? [model] : [model, 'gemini-2.5-flash'];
+  let lastErrMsg = 'Gemini API request failed';
+
+  for (const activeModel of tryModels) {
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
         },
-      }),
-    },
-  );
-  if (!resp.ok) {
-    throw new Error(`Gemini API HTTP ${resp.status}`);
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: schema,
+          },
+        }),
+      },
+    );
+    if (resp.status === 429 || resp.status === 503) {
+      const retryHdr = Number.parseInt(resp.headers.get('retry-after') ?? '', 10);
+      const waitSec = await activateCooldown(
+        db,
+        `Gemini API HTTP ${resp.status} rate/capacity limit`,
+        Number.isFinite(retryHdr) && retryHdr >= 120 && retryHdr <= 180 ? retryHdr : COOLDOWN_DEFAULT_SEC,
+      );
+      throw new ApiHttpError(
+        503,
+        `Gemini service unavailable/rate-limited (HTTP ${resp.status}). Waiting ${waitSec}s (~2.5 min) before retry.`,
+        waitSec,
+      );
+    }
+    if (resp.status === 404 && activeModel !== 'gemini-2.5-flash') {
+      continue;
+    }
+    if (!resp.ok) {
+      const errTxt = (await resp.text().catch(() => '')).slice(0, 260);
+      lastErrMsg = `Gemini API HTTP ${resp.status}: ${errTxt || 'upstream error'}`;
+      throw new ApiHttpError(502, lastErrMsg);
+    }
+    const data = (await resp.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    let raw = (data.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}').trim();
+    if (raw.startsWith('```')) {
+      raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+    }
+    return JSON.parse(raw || '{}') as T;
   }
-  const data = (await resp.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-  let raw = (data.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}').trim();
-  if (raw.startsWith('```')) {
-    raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
-  }
-  return JSON.parse(raw || '{}') as T;
+  throw new ApiHttpError(502, lastErrMsg);
 }
 
 const D1_CHUNK_BYTES = 450_000;
@@ -545,6 +655,7 @@ async function renderOmniVideoToR2(
 ): Promise<string | null> {
   const apiKey = env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
+  await assertNoApiCooldown(env.DB);
 
   const duration = Math.max(8, Math.min(15, Math.round(script.total_target_seconds || 15)));
   const slice = duration / Math.max(1, script.scenes.length);
@@ -571,6 +682,14 @@ async function renderOmniVideoToR2(
       },
     }),
   });
+  if (resp.status === 429 || resp.status === 503) {
+    const waitSec = await activateCooldown(env.DB, `Gemini Omni HTTP ${resp.status}`, COOLDOWN_DEFAULT_SEC);
+    throw new ApiHttpError(
+      503,
+      `Video generator busy (HTTP ${resp.status}). Waiting ${waitSec}s (~2.5 min) before retry.`,
+      waitSec,
+    );
+  }
   if (!resp.ok) return null;
   const payload = (await resp.json()) as {
     output_video?: { uri?: string; data?: string };
@@ -620,7 +739,10 @@ async function uploadR2JobToYouTube(
 
   const mediaObj = await loadMediaMp4(env, job.job_id);
   if (!mediaObj) {
-    throw new Error(`No rendered MP4 stored (${job.job_id}.mp4) for live upload.`);
+    throw new ApiHttpError(
+      400,
+      `No rendered MP4 video found for ${job.job_id}. Click "Render MP4" or upload an .mp4 file first.`,
+    );
   }
 
   const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
@@ -633,12 +755,23 @@ async function uploadR2JobToYouTube(
       grant_type: 'refresh_token',
     }).toString(),
   });
-  const tokenData = (await tokenResp.json()) as { access_token?: string };
+  const tokenData = (await tokenResp.json().catch(() => ({}))) as {
+    access_token?: string;
+    error?: string;
+    error_description?: string;
+  };
   if (!tokenResp.ok || !tokenData.access_token) {
-    throw new Error(`YouTube OAuth refresh failed (${tokenResp.status})`);
+    throw new ApiHttpError(
+      502,
+      `YouTube OAuth refresh failed (${tokenResp.status}): ${tokenData.error_description || tokenData.error || 'check client/refresh token'}`,
+    );
   }
 
   const meta = job.publish_metadata;
+  const cleanTags = (meta?.tags ?? ['kids shorts', 'kikimootv'])
+    .map((t) => String(t).replace(/[<>]/g, '').trim().slice(0, 30))
+    .filter(Boolean)
+    .slice(0, 15);
   const initResp = await fetch(
     'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
     {
@@ -653,7 +786,7 @@ async function uploadR2JobToYouTube(
         snippet: {
           title: (meta?.title || `${job.script?.title_working ?? job.source_title} #Shorts`).slice(0, 100),
           description: (meta?.description || `${job.source_title}\n\n#Shorts #KikiMooTv`).slice(0, 5000),
-          tags: (meta?.tags ?? ['kids shorts', 'kikimootv']).slice(0, 15),
+          tags: cleanTags.length > 0 ? cleanTags : ['kikimootv', 'kids shorts'],
           categoryId: '1',
           defaultLanguage: lang,
         },
@@ -668,24 +801,45 @@ async function uploadR2JobToYouTube(
   );
   const uploadLoc = initResp.headers.get('location');
   if (!initResp.ok || !uploadLoc) {
-    throw new Error(`YouTube upload init failed (${initResp.status})`);
+    const errTxt = (await initResp.text().catch(() => '')).slice(0, 300);
+    throw new ApiHttpError(502, `YouTube upload init failed (${initResp.status}): ${errTxt || 'rejected by YouTube API'}`);
+  }
+  const putBody =
+    mediaObj.body instanceof Uint8Array
+      ? new Uint8Array(mediaObj.body.buffer, mediaObj.body.byteOffset, mediaObj.body.byteLength)
+      : mediaObj.body;
+  const putHeaders: Record<string, string> = { 'Content-Type': 'video/mp4' };
+  if (!(putBody instanceof Uint8Array)) {
+    putHeaders['Content-Length'] = String(mediaObj.size);
   }
   const putResp = await fetch(uploadLoc, {
     method: 'PUT',
-    headers: {
-      'Content-Type': 'video/mp4',
-      'Content-Length': String(mediaObj.size),
-    },
-    body: mediaObj.body,
+    headers: putHeaders,
+    body: putBody,
   });
-  const uploaded = (await putResp.json()) as { id?: string };
+  const putText = await putResp.text().catch(() => '');
+  let uploaded: { id?: string; error?: { message?: string } } = {};
+  try {
+    uploaded = JSON.parse(putText || '{}');
+  } catch {
+    uploaded = {};
+  }
   if (!putResp.ok || !uploaded.id) {
-    throw new Error(`YouTube binary upload failed (${putResp.status})`);
+    throw new ApiHttpError(
+      502,
+      `YouTube binary upload failed (${putResp.status}): ${uploaded.error?.message || putText.slice(0, 260) || 'upload rejected'}`,
+    );
   }
   return { youtubeVideoId: uploaded.id, uploadMode: 'youtube_live' };
 }
 
 async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') {
+  if (trigger === 'cron') {
+    const last = await kvGet<string | null>(env.DB, 'last_scouted_at', null);
+    if (last && Date.now() - Date.parse(last) < 15 * 60_000) {
+      return { videos_scanned: 0, new_trends_saved: 0, enriched_with_stats: 0, warnings: ['Skipped duplicate cron tick (<15m)'] };
+    }
+  }
   const startedAt = new Date().toISOString();
   const channels = await kvGet<ChannelSource[]>(env.DB, 'channels', defaultChannelsConfig.channels);
   const enabled = channels.filter((c) => c.enabled && CHANNEL_ID_RE.test(c.channel_id));
@@ -710,7 +864,6 @@ async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') 
     }),
   );
 
-  // Enrich view & like counts via 1-unit videos.list when YOUTUBE_API_KEY is configured
   let enriched = 0;
   const ytKey = env.YOUTUBE_API_KEY?.trim();
   if (ytKey && discovered.length > 0) {
@@ -735,27 +888,30 @@ async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') 
     }
   }
 
-  let newlyAdded = 0;
   const nowIso = new Date().toISOString();
+  const existingRows = await env.DB.prepare('SELECT video_id FROM trending_items').all<{ video_id: string }>();
+  const existingSet = new Set(existingRows.results.map((r) => r.video_id));
+  let newlyAdded = 0;
+  const upsertStmts: D1PreparedStatement[] = [];
   for (const cand of discovered) {
-    const existing = await env.DB.prepare('SELECT video_id FROM trending_items WHERE video_id = ?')
-      .bind(cand.video_id)
-      .first();
-    if (!existing) newlyAdded += 1;
-    await env.DB.prepare(`
-      INSERT INTO trending_items (
-        video_id, channel_id, channel_name, title, description, published_at, url,
-        duration_seconds, view_count, like_count, velocity_score, engagement_score,
-        category, is_short, processed, source_method, queue_status, discovered_at, last_refreshed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'queued', ?, ?)
-      ON CONFLICT(video_id) DO UPDATE SET
-        view_count = MAX(view_count, excluded.view_count),
-        like_count = MAX(like_count, excluded.like_count),
-        velocity_score = excluded.velocity_score,
-        engagement_score = excluded.engagement_score,
-        last_refreshed_at = excluded.last_refreshed_at
-    `)
-      .bind(
+    if (!existingSet.has(cand.video_id)) {
+      existingSet.add(cand.video_id);
+      newlyAdded += 1;
+    }
+    upsertStmts.push(
+      env.DB.prepare(`
+        INSERT INTO trending_items (
+          video_id, channel_id, channel_name, title, description, published_at, url,
+          duration_seconds, view_count, like_count, velocity_score, engagement_score,
+          category, is_short, processed, source_method, queue_status, discovered_at, last_refreshed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'queued', ?, ?)
+        ON CONFLICT(video_id) DO UPDATE SET
+          view_count = MAX(view_count, excluded.view_count),
+          like_count = MAX(like_count, excluded.like_count),
+          velocity_score = excluded.velocity_score,
+          engagement_score = excluded.engagement_score,
+          last_refreshed_at = excluded.last_refreshed_at
+      `).bind(
         cand.video_id,
         cand.channel_id,
         cand.channel_name,
@@ -773,11 +929,13 @@ async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') 
         cand.source_method ?? 'rss',
         cand.discovered_at,
         nowIso,
-      )
-      .run();
+      ),
+    );
+  }
+  for (let i = 0; i < upsertStmts.length; i += 50) {
+    await env.DB.batch(upsertStmts.slice(i, i + 50));
   }
 
-  // Rebalance batches of 6
   const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
   await rebalanceBatchesD1(env.DB, Math.max(1, settings.videos_per_day || 6));
 
@@ -795,16 +953,18 @@ async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') 
 async function rebalanceBatchesD1(db: D1Database, batchSize: number): Promise<void> {
   const queued = await db
     .prepare(
-      `SELECT video_id FROM trending_items WHERE processed = 0 AND queue_status IN ('queued', 'in_batch') ORDER BY engagement_score DESC, view_count DESC, velocity_score DESC`,
+      `SELECT video_id FROM trending_items WHERE processed = 0 AND queue_status IN ('queued', 'in_batch') ORDER BY engagement_score DESC, view_count DESC, velocity_score DESC LIMIT 180`,
     )
     .all<{ video_id: string }>();
 
-  for (let i = 0; i < queued.results.length; i += 1) {
+  const stmts = queued.results.map((r, i) => {
     const bNum = Math.floor(i / batchSize) + 1;
-    await db
+    return db
       .prepare('UPDATE trending_items SET batch_number = ?, queue_status = ? WHERE video_id = ?')
-      .bind(bNum, bNum === 1 ? 'in_batch' : 'queued', queued.results[i].video_id)
-      .run();
+      .bind(bNum, bNum === 1 ? 'in_batch' : 'queued', r.video_id);
+  });
+  for (let i = 0; i < stmts.length; i += 50) {
+    await db.batch(stmts.slice(i, i + 50));
   }
 }
 
@@ -827,7 +987,7 @@ async function computeNextSlotUtcD1(db: D1Database, intervalHours: number): Prom
   return new Date(candidate).toISOString();
 }
 
-async function consumeQuotaD1(db: D1Database, dailyLimit: number, units = 1600): Promise<void> {
+async function checkQuotaD1(db: D1Database, dailyLimit: number, units = 1600): Promise<void> {
   const today = new Date().toISOString().slice(0, 10);
   const row = await db
     .prepare('SELECT used_units FROM quota_usage WHERE date_utc = ?')
@@ -835,8 +995,13 @@ async function consumeQuotaD1(db: D1Database, dailyLimit: number, units = 1600):
     .first<{ used_units: number }>();
   const used = Number(row?.used_units ?? 0);
   if (used + units > dailyLimit) {
-    throw new Error(`Daily YouTube API quota limit reached (${used}/${dailyLimit} units).`);
+    throw new ApiHttpError(429, `Daily YouTube API quota limit reached (${used}/${dailyLimit} units).`);
   }
+}
+
+async function consumeQuotaD1(db: D1Database, dailyLimit: number, units = 1600): Promise<void> {
+  await checkQuotaD1(db, dailyLimit, units);
+  const today = new Date().toISOString().slice(0, 10);
   await db
     .prepare(
       'INSERT INTO quota_usage (date_utc, used_units) VALUES (?, ?) ON CONFLICT(date_utc) DO UPDATE SET used_units = used_units + excluded.used_units',
@@ -878,7 +1043,7 @@ async function pruneD1(env: Env): Promise<void> {
     await env.DB.prepare('DELETE FROM production_jobs WHERE job_id = ?').bind(row.job_id).run();
   }
   await env.DB.prepare(
-    'DELETE FROM media_chunks WHERE job_id NOT IN (SELECT DISTINCT job_id FROM media_chunks ORDER BY created_at DESC LIMIT 6)',
+    'DELETE FROM media_chunks WHERE job_id NOT IN (SELECT job_id FROM media_chunks GROUP BY job_id ORDER BY MAX(created_at) DESC LIMIT 6)',
   ).run();
 }
 
@@ -904,9 +1069,11 @@ async function produceJobD1(
   );
   const fmt = requestedFormat && VALID_FORMATS.includes(requestedFormat) ? requestedFormat : 'nursery_rhyme';
 
+  const textModel = env.GEMINI_TEXT_MODEL?.trim() || 'gemini-4-hydrogen';
   const briefData = await callGeminiJson<Record<string, unknown>>(
+    env.DB,
     apiKey,
-    'gemini-4-hydrogen',
+    textModel,
     `Deconstruct trending kids video "${cand.title}" into an original ${fmt} brief in world "${seed.world}" with angle "${seed.learning_angle}". Never copy third-party IP.`,
     {
       type: 'OBJECT',
@@ -940,8 +1107,9 @@ async function produceJobD1(
   };
 
   const scriptData = await callGeminiJson<Record<string, unknown>>(
+    env.DB,
     apiKey,
-    'gemini-4-hydrogen',
+    textModel,
     `Write a 4-scene 16s KikiMooTv kids Short script in "${seed.world}" with ${seed.lead_character_id} and ${seed.secondary_character_id}. Theme: ${brief.core_educational_theme}.`,
     {
       type: 'OBJECT',
@@ -1097,6 +1265,7 @@ async function produceJobD1(
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    try {
     const url = new URL(request.url);
     const reqPath = url.pathname;
 
@@ -1175,7 +1344,7 @@ export default {
       const idOk =
         rawId.length > 0 &&
         (timingSafeEquals(rawId, expectedEmail) || timingSafeEquals(rawId, expectedUser));
-      const passOk = verifyPasswordEnv(pass, env);
+      const passOk = await verifyPasswordEnv(pass, env);
 
       if (!idOk || !passOk) {
         const rateRow = await env.DB.prepare('SELECT * FROM auth_rate_counters WHERE counter_key = ?')
@@ -1281,18 +1450,54 @@ export default {
       }
     }
 
+    // Heavy-endpoint burst rate guard (activates 2.5 min 503 cooldown on traffic spikes)
+    if (
+      request.method === 'POST' &&
+      (reqPath === '/api/scout' ||
+        reqPath === '/api/agent/run-now' ||
+        reqPath.startsWith('/api/jobs/') ||
+        reqPath.startsWith('/api/clips/'))
+    ) {
+      await checkBurstLimit(env.DB, 'admin_heavy', 18);
+    }
+
     // Admin-only routes
     if (reqPath === '/api/state' && request.method === 'GET') {
-      const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
-      const channels = await kvGet(env.DB, 'channels', defaultChannelsConfig.channels);
-      const weights = await kvGet(env.DB, 'format_weights', {
-        nursery_rhyme: 1,
-        moral_story: 1,
-        interactive_quiz: 1,
-        bedtime_lullaby: 1,
-      });
-      const lastScoutedAt = await kvGet<string | null>(env.DB, 'last_scouted_at', null);
-      const jobRows = await env.DB.prepare('SELECT payload_json FROM production_jobs ORDER BY created_at DESC LIMIT 120').all<{ payload_json: string }>();
+      const today = new Date().toISOString().slice(0, 10);
+      const [
+        settings,
+        channels,
+        weights,
+        lastScoutedAt,
+        cooldown,
+        jobRows,
+        candRows,
+        qRow,
+        blocks,
+        events,
+        runs,
+        perfRows,
+        clipRows,
+      ] = await Promise.all([
+        kvGet(env.DB, 'settings', getDefaultSettings(env)),
+        kvGet(env.DB, 'channels', defaultChannelsConfig.channels),
+        kvGet(env.DB, 'format_weights', {
+          nursery_rhyme: 1,
+          moral_story: 1,
+          interactive_quiz: 1,
+          bedtime_lullaby: 1,
+        }),
+        kvGet<string | null>(env.DB, 'last_scouted_at', null),
+        getActiveCooldown(env.DB),
+        env.DB.prepare('SELECT payload_json FROM production_jobs ORDER BY created_at DESC LIMIT 60').all<{ payload_json: string }>(),
+        env.DB.prepare('SELECT * FROM trending_items ORDER BY processed ASC, COALESCE(batch_number, 9999) ASC, engagement_score DESC LIMIT 60').all<Record<string, unknown>>(),
+        env.DB.prepare('SELECT used_units FROM quota_usage WHERE date_utc = ?').bind(today).first<{ used_units: number }>(),
+        env.DB.prepare('SELECT * FROM security_blocklist ORDER BY blocked_at DESC LIMIT 50').all(),
+        env.DB.prepare('SELECT * FROM security_events ORDER BY created_at DESC LIMIT 30').all(),
+        env.DB.prepare('SELECT * FROM scraper_runs ORDER BY started_at DESC LIMIT 15').all<Record<string, unknown>>(),
+        env.DB.prepare('SELECT * FROM performance_records ORDER BY captured_at DESC LIMIT 40').all(),
+        env.DB.prepare('SELECT plan_json FROM clip_extractions ORDER BY created_at DESC LIMIT 20').all<{ plan_json: string }>(),
+      ]);
       const jobs = jobRows.results.map((r) => {
         const j = JSON.parse(r.payload_json) as ProductionJob & { rendered_video_url?: string | null };
         return {
@@ -1300,34 +1505,29 @@ export default {
           rendered_video_url: j.rendered_video_path ? `/api/media/render/${j.job_id}.mp4` : null,
         };
       });
-      const candRows = await env.DB.prepare('SELECT * FROM trending_items ORDER BY processed ASC, COALESCE(batch_number, 9999) ASC, engagement_score DESC LIMIT 80').all<Record<string, unknown>>();
       const candidates = candRows.results.map((r) => ({
         ...r,
         is_short: Boolean(r.is_short),
         processed: Boolean(r.processed),
       }));
-      const today = new Date().toISOString().slice(0, 10);
-      const qRow = await env.DB.prepare('SELECT used_units FROM quota_usage WHERE date_utc = ?').bind(today).first<{ used_units: number }>();
       const usedUnits = Number(qRow?.used_units ?? 0);
       const remaining = Math.max(0, settings.youtube_daily_quota_limit - usedUnits);
-      const blocks = await env.DB.prepare('SELECT * FROM security_blocklist ORDER BY blocked_at DESC LIMIT 50').all();
-      const events = await env.DB.prepare('SELECT * FROM security_events ORDER BY created_at DESC LIMIT 30').all();
-      const runs = await env.DB.prepare('SELECT * FROM scraper_runs ORDER BY started_at DESC LIMIT 15').all<Record<string, unknown>>();
-      const perfRows = await env.DB.prepare('SELECT * FROM performance_records ORDER BY captured_at DESC LIMIT 50').all();
-      const clipRows = await env.DB.prepare('SELECT plan_json FROM clip_extractions ORDER BY created_at DESC LIMIT 30').all<{ plan_json: string }>();
       const clipPlans = clipRows.results.map((r) => JSON.parse(r.plan_json) as SafeClipPlan);
       const nextSlotUtc = await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours);
 
-      // Build posted_history summary
+      // Build posted_history summary (CPU-bounded to newest 25 jobs for similarity comparison)
       const entries: PostedHistoryEntry[] = [];
       const dayMap = new Map<string, DailyPostingSummary>();
       const prior: ProductionJob[] = [];
-      for (const j of [...jobs].reverse()) {
+      const reversedJobs = [...jobs].reverse();
+      const simStartIdx = Math.max(0, reversedJobs.length - 25);
+      for (let idx = 0; idx < reversedJobs.length; idx += 1) {
+        const j = reversedJobs[idx];
         if (j.status === 'rejected') continue;
         const ts = j.published_at ?? j.scheduled_publish_at ?? j.created_at;
         const dateUtc = ts.slice(0, 10);
         const fmt = j.script?.content_format ?? j.brief?.target_format ?? 'nursery_rhyme';
-        const sim = j.script ? evaluateConceptUniqueness(j.script, prior) : null;
+        const sim = idx >= simStartIdx && j.script ? evaluateConceptUniqueness(j.script, prior.slice(-20)) : null;
         entries.push({
           history_id: `hist_${j.job_id}`,
           job_id: j.job_id,
@@ -1432,6 +1632,7 @@ export default {
           http_only_session: true,
           rate_limit_login: '3 failed attempts -> IP & email blocked (24h)',
           cron_token_set: Boolean(env.CRON_AUTH_TOKEN?.trim()),
+          api_cooldown: cooldown,
           blocked_targets: blocks.results,
           recent_events: events.results,
         },
@@ -1543,12 +1744,12 @@ export default {
       if (buf.byteLength < 1024 || Buffer.from(buf.slice(4, 8)).toString('ascii') !== 'ftyp') {
         return jsonResponse({ error: 'Uploaded file must be a valid MP4 video.' }, 400);
       }
+      const fmt = (url.searchParams.get('content_format') as ContentFormat) || 'nursery_rhyme';
+      const mode = url.searchParams.get('mode') || 'queue_only';
+      const publishAt = mode === 'schedule' ? normalizeScheduleIso(url.searchParams.get('publish_at')) : null;
       const jobId = `job_${crypto.randomBytes(5).toString('hex')}`;
       const r2Key = await saveMediaMp4(env, jobId, buf);
       const now = new Date().toISOString();
-      const fmt = (url.searchParams.get('content_format') as ContentFormat) || 'nursery_rhyme';
-      const mode = url.searchParams.get('mode') || 'queue_only';
-      const publishAt = url.searchParams.get('publish_at') || null;
       const job: ProductionJob = {
         job_id: jobId,
         source_video_id: `custom_${jobId.slice(-6)}`,
@@ -1604,12 +1805,13 @@ export default {
       };
       if (mode === 'schedule' || mode === 'publish_now') {
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
-        await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+        await checkQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
         const targetTime =
           mode === 'schedule'
             ? publishAt || (await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours))
             : null;
         const up = await uploadR2JobToYouTube(env, job, targetTime, settings.default_language);
+        await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
         job.youtube_video_id = up.youtubeVideoId;
         job.upload_mode = up.uploadMode;
         job.status = targetTime ? 'scheduled' : 'published';
@@ -1632,16 +1834,23 @@ export default {
         : await env.DB.prepare("SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY created_at ASC LIMIT 1").first<{ payload_json: string }>();
       if (!row) return jsonResponse({ error: 'No ready Short found.' }, 404);
       const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
-      await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+      await checkQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
       const job = JSON.parse(row.payload_json) as ProductionJob;
       const mode = body.mode === 'publish_now' ? 'publish_now' : 'schedule';
+      const customAt = typeof body.publish_at === 'string' ? normalizeScheduleIso(body.publish_at) : null;
       const targetAt =
         mode === 'publish_now'
           ? null
-          : typeof body.publish_at === 'string' && body.publish_at
-            ? new Date(body.publish_at).toISOString()
-            : await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours);
+          : customAt || (await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours));
+      if (!job.rendered_video_path && job.script && !envBool(env.DRY_RUN, false)) {
+        const rendered = await renderOmniVideoToR2(env, job.job_id, job.script);
+        if (rendered) {
+          job.rendered_video_path = rendered;
+          job.render_engine_used = 'gemini_omni';
+        }
+      }
       const up = await uploadR2JobToYouTube(env, job, targetAt, settings.default_language);
+      await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
       job.youtube_video_id = up.youtubeVideoId;
       job.upload_mode = up.uploadMode;
       job.status = targetAt ? 'scheduled' : 'published';
@@ -1660,7 +1869,11 @@ export default {
       const jobId = filename.replace(/\.(mp4|srt)$/i, '');
       const mediaObj = await loadMediaMp4(env, jobId);
       if (!mediaObj) return jsonResponse({ error: 'Rendered video not found or pruned' }, 404);
-      return new Response(mediaObj.body, {
+      const respBody =
+        mediaObj.body instanceof Uint8Array
+          ? new Uint8Array(mediaObj.body.buffer, mediaObj.body.byteOffset, mediaObj.body.byteLength)
+          : mediaObj.body;
+      return new Response(respBody, {
         headers: {
           'Content-Type': filename.endsWith('.srt') ? 'text/plain; charset=utf-8' : 'video/mp4',
           'Content-Length': String(mediaObj.size),
@@ -1983,12 +2196,37 @@ export default {
     }
 
     return jsonResponse({ error: 'API route not found' }, 404);
+    } catch (err) {
+      if (err instanceof ApiHttpError) {
+        return jsonResponse(
+          {
+            error: err.message,
+            ...(err.retryAfterSeconds
+              ? {
+                  retry_after_seconds: err.retryAfterSeconds,
+                  retry_at: new Date(Date.now() + err.retryAfterSeconds * 1000).toISOString(),
+                }
+              : {}),
+          },
+          err.status,
+          err.retryAfterSeconds ? { 'Retry-After': String(err.retryAfterSeconds) } : {},
+        );
+      }
+      const msg = err instanceof Error ? err.message : 'Internal server error';
+      console.error(JSON.stringify({ message: 'worker fetch failed', error: msg }));
+      return jsonResponse({ error: msg }, 500);
+    }
   },
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       (async () => {
         await ensureSchema(env.DB);
+        const cooldown = await getActiveCooldown(env.DB);
+        if (cooldown) {
+          console.log(JSON.stringify({ message: 'cron skipped during cooldown', remaining_sec: cooldown.remaining_sec }));
+          return;
+        }
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
         console.log(JSON.stringify({ message: 'cron tick started', cron: controller.cron }));
 
@@ -1996,7 +2234,7 @@ export default {
           await runScoutD1(env, 'cron');
         }
         if (settings.auto_produce_enabled && env.GEMINI_API_KEY?.trim()) {
-          const rows = await env.DB.prepare('SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 2').all<TrendCandidate>();
+          const rows = await env.DB.prepare('SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 1').all<TrendCandidate>();
           for (const c of rows.results) {
             await produceJobD1(env, c);
           }
@@ -2004,12 +2242,13 @@ export default {
         if (!settings.human_approval_required && controller.cron === '0 */4 * * *') {
           const ready = await env.DB.prepare("SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY created_at ASC LIMIT 1").first<{ payload_json: string }>();
           if (ready) {
-            await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+            await checkQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
             const job = JSON.parse(ready.payload_json) as ProductionJob;
             const slot = settings.use_pre_scheduled_publish_at
               ? await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours)
               : null;
             const up = await uploadR2JobToYouTube(env, job, slot, settings.default_language);
+            await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
             job.youtube_video_id = up.youtubeVideoId;
             job.upload_mode = up.uploadMode;
             if (slot) {

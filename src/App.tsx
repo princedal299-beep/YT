@@ -35,6 +35,7 @@ import {
   runAutonomousAgentNow,
   runScoutCycle,
   saveChannel,
+  setApiCooldownHandler,
   setUnauthorizedHandler,
   skipCandidate,
   synthesizeVoicePreview,
@@ -79,6 +80,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [cooldownInfo, setCooldownInfo] = useState<{ remainingSeconds: number; message: string } | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const showNotice = useCallback((type: 'success' | 'error', text: string) => {
@@ -100,6 +102,7 @@ export default function App() {
   }, [showNotice]);
 
   useEffect(() => {
+    setApiCooldownHandler(setCooldownInfo);
     setUnauthorizedHandler(() => {
       setAuthSession((prev) => ({
         authenticated: false,
@@ -110,7 +113,10 @@ export default function App() {
       }));
       setData(null);
     });
-    return () => setUnauthorizedHandler(null);
+    return () => {
+      setApiCooldownHandler(null);
+      setUnauthorizedHandler(null);
+    };
   }, []);
 
   useEffect(() => {
@@ -785,6 +791,21 @@ export default function App() {
         </header>
 
         <main className="flex-1 px-4 sm:px-8 py-6 max-w-7xl w-full mx-auto space-y-5">
+          {cooldownInfo && (
+            <div
+              role="status"
+              className="rounded-xl border bg-amber-50 border-amber-300 text-amber-950 px-4 py-3 text-sm flex items-center justify-between gap-4"
+            >
+              <span>
+                <strong>API Cooldown Active:</strong> {cooldownInfo.message} — automatically retrying in{' '}
+                <span className="font-mono font-semibold">
+                  {Math.floor(cooldownInfo.remainingSeconds / 60)}:
+                  {String(cooldownInfo.remainingSeconds % 60).padStart(2, '0')}
+                </span>
+              </span>
+            </div>
+          )}
+
           {notice && (
             <div
               role="status"

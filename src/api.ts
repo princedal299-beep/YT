@@ -10,6 +10,7 @@ import type {
 
 let activeCsrfToken: string | null = null;
 let unauthorizedHandler: (() => void) | null = null;
+let cooldownHandler: ((info: { remainingSeconds: number; message: string } | null) => void) | null = null;
 
 export function setApiCsrfToken(token: string | null): void {
   activeCsrfToken = token;
@@ -19,7 +20,30 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+export function setApiCooldownHandler(
+  handler: ((info: { remainingSeconds: number; message: string } | null) => void) | null,
+): void {
+  cooldownHandler = handler;
+}
+
+async function waitForApiCooldown(res: Response, data: Record<string, unknown>): Promise<void> {
+  const fromJson = typeof data.retry_after_seconds === 'number' ? data.retry_after_seconds : NaN;
+  const fromHdr = Number.parseInt(res.headers.get('Retry-After') ?? '', 10);
+  const rawSec = Number.isFinite(fromJson) ? fromJson : Number.isFinite(fromHdr) ? fromHdr : 150;
+  const totalSec = Math.max(120, Math.min(180, Math.round(rawSec)));
+  const msg =
+    typeof data.error === 'string' && data.error
+      ? data.error
+      : 'Service busy / high API usage. Waiting 2–3 minutes before automatic retry.';
+
+  for (let rem = totalSec; rem > 0; rem -= 1) {
+    cooldownHandler?.({ remainingSeconds: rem, message: msg });
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  cooldownHandler?.(null);
+}
+
+async function requestJson<T>(url: string, init?: RequestInit, retriedAfterCooldown = false): Promise<T> {
   const method = (init?.method ?? 'GET').toUpperCase();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -34,7 +58,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     credentials: 'same-origin',
     headers,
   });
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if ((res.status === 503 || res.status === 429) && !retriedAfterCooldown && !url.startsWith('/api/auth/')) {
+    await waitForApiCooldown(res, data);
+    return requestJson<T>(url, init, true);
+  }
   if (res.status === 401 || res.status === 403) {
     if (!url.startsWith('/api/auth/')) {
       activeCsrfToken = null;
@@ -182,14 +210,17 @@ export function publishNextJob(
   });
 }
 
-export async function uploadCustomVideo(payload: {
-  file: File;
-  title: string;
-  description?: string;
-  content_format: ContentFormat;
-  mode: 'schedule' | 'publish_now' | 'queue_only';
-  publish_at?: string;
-}): Promise<{ job: ProductionJob }> {
+export async function uploadCustomVideo(
+  payload: {
+    file: File;
+    title: string;
+    description?: string;
+    content_format: ContentFormat;
+    mode: 'schedule' | 'publish_now' | 'queue_only';
+    publish_at?: string;
+  },
+  retriedAfterCooldown = false,
+): Promise<{ job: ProductionJob }> {
   const params = new URLSearchParams({
     title: payload.title,
     description: payload.description ?? '',
@@ -209,7 +240,11 @@ export async function uploadCustomVideo(payload: {
     headers,
     body: payload.file,
   });
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if ((res.status === 503 || res.status === 429) && !retriedAfterCooldown) {
+    await waitForApiCooldown(res, data);
+    return uploadCustomVideo(payload, true);
+  }
   if (res.status === 401 || res.status === 403) {
     activeCsrfToken = null;
     unauthorizedHandler?.();
