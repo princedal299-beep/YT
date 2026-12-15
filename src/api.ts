@@ -1,0 +1,296 @@
+import type {
+  AuthSessionState,
+  ChannelSource,
+  ContentFormat,
+  PipelineRuntimeSettings,
+  PipelineSnapshot,
+  ProductionJob,
+  SafeClipPlan,
+} from './types';
+
+let activeCsrfToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setApiCsrfToken(token: string | null): void {
+  activeCsrfToken = token;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (activeCsrfToken && method !== 'GET' && method !== 'HEAD') {
+    headers['X-CSRF-Token'] = activeCsrfToken;
+  }
+
+  const res = await fetch(url, {
+    ...init,
+    credentials: 'same-origin',
+    headers,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 || res.status === 403) {
+    if (!url.startsWith('/api/auth/')) {
+      activeCsrfToken = null;
+      unauthorizedHandler?.();
+    }
+  }
+  if (!res.ok) {
+    throw new Error(typeof data.error === 'string' ? data.error : `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export async function fetchAuthSession(): Promise<AuthSessionState> {
+  const session = await requestJson<AuthSessionState>('/api/auth/session');
+  activeCsrfToken = session.csrf_token;
+  return session;
+}
+
+export async function loginAdmin(emailOrUser: string, password: string): Promise<AuthSessionState> {
+  const session = await requestJson<AuthSessionState>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: emailOrUser, username: emailOrUser, password }),
+  });
+  activeCsrfToken = session.csrf_token;
+  return session;
+}
+
+export async function unblockSecurityTarget(targetKey: string): Promise<void> {
+  await requestJson('/api/security/unblock', {
+    method: 'POST',
+    body: JSON.stringify({ target_key: targetKey }),
+  });
+}
+
+export async function logoutAdmin(): Promise<void> {
+  await requestJson('/api/auth/logout', { method: 'POST' });
+  activeCsrfToken = null;
+}
+
+export function fetchPipelineState(): Promise<PipelineSnapshot> {
+  return requestJson<PipelineSnapshot>('/api/state');
+}
+
+export function runScoutCycle(): Promise<{
+  total_seen: number;
+  newly_added: number;
+  enriched_with_stats?: number;
+  warnings: string[];
+}> {
+  return requestJson('/api/scout', { method: 'POST' });
+}
+
+export function runAutonomousAgentNow(): Promise<{
+  skipped: boolean;
+  reason?: string;
+  videos_scanned?: number;
+  new_trends_saved?: number;
+  batch_produced_count?: number;
+}> {
+  return requestJson('/api/agent/run-now', { method: 'POST' });
+}
+
+export function produceShort(payload: {
+  video_id?: string;
+  custom_theme?: string;
+  target_format?: ContentFormat;
+}): Promise<{ job: ProductionJob }> {
+  return requestJson('/api/jobs/produce', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function produceTrendingBatch(count = 6): Promise<{
+  produced: ProductionJob[];
+  failed: Array<{ video_id: string; title: string; error: string }>;
+}> {
+  return requestJson('/api/jobs/produce-batch', {
+    method: 'POST',
+    body: JSON.stringify({ count }),
+  });
+}
+
+export function fetchFlowPack(
+  jobId: string,
+): Promise<{ manifest: Record<string, unknown>; markdown: string }> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/flow-pack`);
+}
+
+export function markFlowComplete(jobId: string): Promise<{ job: ProductionJob }> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/flow-complete`, {
+    method: 'POST',
+  });
+}
+
+export function renderJobVideo(jobId: string): Promise<{ job: ProductionJob }> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/render`, {
+    method: 'POST',
+  });
+}
+
+export function synthesizeVoicePreview(
+  jobId: string,
+): Promise<{ audioBase64: string; mimeType: string }> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/audio`, {
+    method: 'POST',
+  });
+}
+
+export function rerunJobQA(jobId: string): Promise<{ job: ProductionJob }> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/qa`, {
+    method: 'POST',
+  });
+}
+
+export function refreshJobSeo(jobId: string): Promise<{ job: ProductionJob }> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/seo`, {
+    method: 'POST',
+  });
+}
+
+export function approveJob(jobId: string): Promise<{ job: ProductionJob }> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/approve`, {
+    method: 'POST',
+  });
+}
+
+export function rejectJob(jobId: string): Promise<{ job: ProductionJob }> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/reject`, {
+    method: 'POST',
+  });
+}
+
+export function publishNextJob(
+  jobId?: string,
+  options?: { mode?: 'schedule' | 'publish_now'; publish_at?: string },
+): Promise<{ job: ProductionJob }> {
+  return requestJson('/api/jobs/publish-next', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...(jobId ? { job_id: jobId } : {}),
+      ...(options?.mode ? { mode: options.mode } : {}),
+      ...(options?.publish_at ? { publish_at: options.publish_at } : {}),
+    }),
+  });
+}
+
+export async function uploadCustomVideo(payload: {
+  file: File;
+  title: string;
+  description?: string;
+  content_format: ContentFormat;
+  mode: 'schedule' | 'publish_now' | 'queue_only';
+  publish_at?: string;
+}): Promise<{ job: ProductionJob }> {
+  const params = new URLSearchParams({
+    title: payload.title,
+    description: payload.description ?? '',
+    content_format: payload.content_format,
+    mode: payload.mode,
+    ...(payload.publish_at ? { publish_at: payload.publish_at } : {}),
+  });
+  const headers: Record<string, string> = {
+    'Content-Type': 'video/mp4',
+  };
+  if (activeCsrfToken) {
+    headers['X-CSRF-Token'] = activeCsrfToken;
+  }
+  const res = await fetch(`/api/jobs/upload-custom?${params.toString()}`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: payload.file,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 || res.status === 403) {
+    activeCsrfToken = null;
+    unauthorizedHandler?.();
+  }
+  if (!res.ok) {
+    throw new Error(typeof data.error === 'string' ? data.error : `Upload failed (${res.status})`);
+  }
+  return data as { job: ProductionJob };
+}
+
+export function saveChannel(channel: Partial<ChannelSource> & { channel_id: string }): Promise<void> {
+  return requestJson('/api/channels', {
+    method: 'POST',
+    body: JSON.stringify(channel),
+  });
+}
+
+export function deleteChannel(channelId: string): Promise<void> {
+  return requestJson(`/api/channels/${encodeURIComponent(channelId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function addReferenceCandidate(payload: {
+  title: string;
+  channel_name?: string;
+  url?: string;
+  category?: string;
+  view_count?: number;
+  like_count?: number;
+}): Promise<void> {
+  return requestJson('/api/candidates', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function skipCandidate(videoId: string): Promise<void> {
+  return requestJson(`/api/candidates/${encodeURIComponent(videoId)}/skip`, {
+    method: 'POST',
+  });
+}
+
+export function analyzeSafeClip(videoId: string): Promise<{ plan: SafeClipPlan }> {
+  return requestJson('/api/clips/analyze', {
+    method: 'POST',
+    body: JSON.stringify({ video_id: videoId }),
+  });
+}
+
+export function executeSafeClip(
+  videoId: string,
+  allowHighRiskOverride = false,
+): Promise<{ plan: SafeClipPlan }> {
+  return requestJson('/api/clips/cut', {
+    method: 'POST',
+    body: JSON.stringify({
+      video_id: videoId,
+      allow_high_risk_override: allowHighRiskOverride,
+    }),
+  });
+}
+
+export function updateRuntimeSettings(
+  patch: Partial<PipelineRuntimeSettings>,
+): Promise<void> {
+  return requestJson('/api/settings', {
+    method: 'POST',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function tuneAnalytics(payload: {
+  job_id: string;
+  views: number;
+  likes: number;
+  avg_view_percentage: number;
+  viewed_vs_swiped_rate: number;
+}): Promise<{ content_format: ContentFormat; updated_weight: number }> {
+  return requestJson('/api/analytics/tune', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}

@@ -1,0 +1,47 @@
+{
+  "notes": "YouTube channel IDs (UC...) monitored via 0-quota RSS feeds and low-quota stats enrichment.",
+  "channels": [
+    {
+      "name": "Cocomelon - Nursery Rhymes",
+      "channel_id": "UCbCmjCuTUZos6Inko4u57UQ",
+      "category": "nursery_rhymes",
+      "priority": 1,
+      "enabled": true
+    },
+    {
+      "name": "Super Simple Songs - Kids Songs",
+      "channel_id": "UCLsooMJoIpl_7ux2jvdPB-Q",
+      "category": "nursery_rhymes",
+      "priority": 0.92,
+      "enabled": true
+    },
+    {
+      "name": "ChuChu TV Nursery Rhymes & Kids Songs",
+      "channel_id": "UCBnZ16ahKA2DZ_T5W0FPUXg",
+      "category": "stories_and_rhymes",
+      "priority": 0.88,
+      "enabled": true
+    },
+    {
+      "name": "Pinkfong Baby Shark - Kids Songs & Stories",
+      "channel_id": "UCcdwLMPsaU2ezNSJU1nFoBQ",
+      "category": "interactive_quiz",
+      "priority": 0.9,
+      "enabled": true
+    },
+    {
+      "name": "Little Baby Bum - Nursery Rhymes & Kids Songs",
+      "channel_id": "UCKAqou7V9FAWXpZd9xtOg3Q",
+      "category": "bedtime_lullaby",
+      "priority": 0.85,
+      "enabled": true
+    }
+  ],
+  "trending_seed_keywords": [
+    "kids nursery rhymes shorts",
+    "toddler counting song",
+    "bedtime story for kids animation",
+    "baby animal sounds song",
+    "abc phonics kids shorts"
+  ]
+}

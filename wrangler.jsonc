@@ -1,0 +1,58 @@
+{
+  "name": "kikimootv-kids-pipeline",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-15",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*"
+    ]
+  },
+  "triggers": {
+    "crons": [
+      "*/30 * * * *",
+      "0 */4 * * *"
+    ]
+  },
+  "vars": {
+    "APP_ENV": "production",
+    "PUBLISH_INTERVAL_HOURS": "4",
+    "VIDEOS_PER_DAY": "6",
+    "YOUTUBE_DAILY_QUOTA_LIMIT": "10000",
+    "TARGET_BUFFER_SIZE": "18",
+    "MIN_BUFFER_ALERT": "6",
+    "SCOUT_INTERVAL_MINUTES": "30",
+    "AUTONOMOUS_SCRAPER_ENABLED": "true",
+    "AUTO_PRODUCE_ENABLED": "true",
+    "VIDEO_ENGINE": "gemini_omni",
+    "HUMAN_APPROVAL_REQUIRED": "false",
+    "USE_PRE_SCHEDULED_PUBLISH_AT": "true",
+    "CONTAINS_SYNTHETIC_MEDIA": "true",
+    "DEFAULT_AGE_GROUP": "2-5",
+    "DEFAULT_LANGUAGE": "en",
+    "DRY_RUN": "false"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "kikimootv-pipeline-db",
+      "database_id": "b2c5f6b4-8b52-45ae-bc45-0a1c8dafb3cc"
+    }
+  ]
+}

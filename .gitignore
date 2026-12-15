@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.env
+.dev.vars
+.wrangler/
+data/
+config/client_secrets.json
+config/youtube_token.json

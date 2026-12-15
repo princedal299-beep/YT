@@ -1,0 +1,8 @@
+{
+  "name": "KikiMooTv Kids Pipeline",
+  "description": "Autonomous YouTube Kids Shorts multi-agent studio for trend scouting, original storyboard generation, COPPA QA gating, and 2-hour scheduled publishing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "brand_name": "KikiMooTv",
+  "visual_style_anchor": "Warm, vibrant, ultra-clean 3D CGI animated kids show aesthetic, soft global illumination, rounded toddler-friendly proportions, expressive big eyes, bright pastel and primary colors, playful storybook world, 9:16 vertical framing, no text overlays baked into visuals.",
+  "characters": [
+    {
+      "id": "pip_panda",
+      "name": "Pip",
+      "species": "Baby Panda",
+      "visual_description": "A chubby, cheerful baby giant panda with big sparkling amber eyes, soft plush black-and-white fur, wearing bright yellow overalls with a tiny red star pocket.",
+      "voice_persona": "Bright, curious, playful toddler narrator voice, warm and encouraging.",
+      "personality": "Curious, loves counting objects, always excited to discover colors and animals."
+    },
+    {
+      "id": "milo_elephant",
+      "name": "Milo",
+      "species": "Baby Elephant",
+      "visual_description": "A cute sky-blue baby elephant with floppy ears, a tiny tuft of hair on top, and striped orange sneakers, gentle and bouncy.",
+      "voice_persona": "Friendly, gentle, rhythmic singing and storytelling voice.",
+      "personality": "Kind helper who teaches sharing, manners, and bedtime routines."
+    },
+    {
+      "id": "sunny_star",
+      "name": "Sunny",
+      "species": "Magical Smiling Star",
+      "visual_description": "A glowing golden 5-point cartoon star with rosy cheeks, big joyful eyes, and floating sparkle dust.",
+      "voice_persona": "Upbeat melodic chime-like singing voice.",
+      "personality": "Guides transitions, sings refrains, celebrates when kids answer questions."
+    }
+  ]
+}
