@@ -1,0 +1,391 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import worker from '../worker.ts';
+
+function createMockEnv(overrides = {}) {
+  const sqlite = new DatabaseSync(':memory:');
+  const DB = {
+    prepare(sql) {
+      return {
+        _args: [],
+        bind(...args) {
+          this._args = args;
+          return this;
+        },
+        async first() {
+          return sqlite.prepare(sql).get(...this._args) ?? null;
+        },
+        async all() {
+          return { results: sqlite.prepare(sql).all(...this._args) };
+        },
+        async run() {
+          const r = sqlite.prepare(sql).run(...this._args);
+          return { meta: { changes: Number(r.changes ?? 0) } };
+        },
+      };
+    },
+    async batch(stmts) {
+      const out = [];
+      for (const st of stmts) out.push(await st.run());
+      return out;
+    },
+    async exec(sql) {
+      sqlite.exec(sql);
+    },
+  };
+
+  const env = {
+    DB,
+    ASSETS: {
+      async fetch() {
+        return new Response('<html>SPA</html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      },
+    },
+    GEMINI_API_KEY: 'test-gemini-key',
+    YOUTUBE_API_KEY: 'test-yt-key',
+    YOUTUBE_CLIENT_ID: 'cid',
+    YOUTUBE_CLIENT_SECRET: 'csec',
+    YOUTUBE_REFRESH_TOKEN: 'rtok',
+    ADMIN_EMAIL: 'admin@kikimootv.local',
+    ADMIN_USERNAME: 'admin',
+    ADMIN_PASSWORD: 'SuperStrongAdminPassword_123!',
+    SESSION_SECRET: 'test-session-secret-0123456789abcdef',
+    CRON_AUTH_TOKEN: 'test-cron-token-abcdef',
+    DRY_RUN: 'false',
+    VIDEO_ENGINE: 'flow_hybrid',
+    ...overrides,
+  };
+  const ctx = {
+    waitUntil(p) {
+      return p;
+    },
+    passThroughOnException() {},
+  };
+  const call = (path, init = {}, ip = '10.0.0.10') => {
+    const headers = new Headers(init.headers || {});
+    headers.set('cf-connecting-ip', ip);
+    headers.set('user-agent', 'KikiMooTest/1.0');
+    return worker.fetch(new Request(`https://yt.example.workers.dev${path}`, { ...init, headers }), env, ctx);
+  };
+  return { sqlite, env, ctx, call };
+}
+
+test('db/schema.sql creates all 11 tables cleanly', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('../db/schema.sql', import.meta.url), 'utf8'));
+  const tables = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+    .all()
+    .map((r) => r.name);
+  assert.deepEqual(tables, [
+    'auth_rate_counters',
+    'clip_extractions',
+    'media_chunks',
+    'performance_records',
+    'posted_history',
+    'production_jobs',
+    'quota_usage',
+    'scraper_runs',
+    'security_blocklist',
+    'security_events',
+    'studio_kv',
+    'trending_items',
+  ]);
+});
+
+test('security: health, RBAC 401, sensitive probe 403, 3-strike IP+email auto-block, CSRF enforcement', async () => {
+  const { call } = createMockEnv();
+
+  const h = await call('/api/health');
+  assert.equal(h.status, 200);
+  assert.equal((await h.json()).runtime, 'cloudflare-workers');
+
+  assert.equal((await call('/api/state', {}, '10.0.0.2')).status, 401);
+  assert.equal((await call('/api/../../.env', {}, '10.0.0.3')).status, 403);
+  assert.equal((await call('/api/health', {}, '10.0.0.3')).status, 200);
+  assert.equal((await call('/api/auth/session', {}, '10.0.0.3')).status, 403);
+
+  for (const expected of [401, 401, 403]) {
+    const r = await call(
+      '/api/auth/login',
+      { method: 'POST', body: JSON.stringify({ email: 'attacker@bad.test', password: 'wrong' }) },
+      '10.0.0.4',
+    );
+    assert.equal(r.status, expected);
+  }
+  const blockedEmail = await call(
+    '/api/auth/login',
+    { method: 'POST', body: JSON.stringify({ email: 'attacker@bad.test', password: 'wrong' }) },
+    '10.0.0.5',
+  );
+  assert.equal(blockedEmail.status, 403);
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  assert.equal(login.status, 200);
+  const setCookie = login.headers.get('set-cookie') || '';
+  assert.ok(setCookie.includes('HttpOnly') && setCookie.includes('SameSite=Strict'));
+  const cookie = setCookie.split(';')[0];
+  const { csrf_token: csrf } = await login.json();
+
+  assert.equal(
+    (await call('/api/settings', { method: 'POST', headers: { cookie }, body: '{}' })).status,
+    403,
+  );
+  assert.equal(
+    (
+      await call('/api/settings', {
+        method: 'POST',
+        headers: { cookie, 'x-csrf-token': csrf },
+        body: JSON.stringify({ autonomous_scraper_enabled: false }),
+      })
+    ).status,
+    200,
+  );
+});
+
+test('pipeline: scout, state quota self-heal, produce fallback, custom chunked upload, schedule & YouTube errors', async () => {
+  const { sqlite, call } = createMockEnv();
+  let ytFail = false;
+
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('youtube.com/feeds/videos.xml')) {
+      return new Response(
+        `<feed><entry><yt:videoId>vid123456</yt:videoId><title>Counting Stars #Shorts</title><published>${new Date().toISOString()}</published><media:description>#shorts</media:description></entry></feed>`,
+        { status: 200 },
+      );
+    }
+    if (u.includes('googleapis.com/youtube/v3/videos')) {
+      return new Response(
+        JSON.stringify({ items: [{ id: 'vid123456', statistics: { viewCount: '9000', likeCount: '500' } }] }),
+        { status: 200 },
+      );
+    }
+    if (u.includes('gemini-4-hydrogen')) {
+      return new Response('model unavailable', { status: 404 });
+    }
+    if (u.includes('gemini-2.5-flash:generateContent')) {
+      const text = u && JSON.stringify(init?.body || '').includes('brief')
+        ? JSON.stringify({
+            hook_pattern_0_3s: 'Wave!',
+            core_educational_theme: 'Counting 1-5',
+            emotional_tone: 'happy',
+            bpm_suggestion: 120,
+            color_palette: ['#fff'],
+            pacing_beats: ['intro'],
+            trending_keywords: ['kids'],
+            originality_notes: 'original',
+          })
+        : JSON.stringify({
+            title_working: 'Starry Bunny Hop',
+            hook_line: 'Hop!',
+            moral_or_learning_goal: 'Count stars',
+            music_prompt: 'joyful',
+            bpm: 120,
+            scenes: [
+              {
+                scene_index: 1,
+                duration_seconds: 4,
+                narration_or_lyric: 'One',
+                caption_text: 'One',
+                character_ids: ['kiki'],
+                camera_motion: 'pan',
+                fresh_visual_focus: 'star',
+                visual_prompt: 'cute bunny',
+              },
+            ],
+          });
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), {
+        status: 200,
+      });
+    }
+    if (u.includes('oauth2.googleapis.com/token')) {
+      return new Response(JSON.stringify({ access_token: 'yt-access' }), { status: 200 });
+    }
+    if (u.includes('upload/youtube/v3/videos')) {
+      if (ytFail) {
+        return new Response(JSON.stringify({ error: { message: 'uploadLimitExceeded' } }), { status: 403 });
+      }
+      return new Response('{}', { status: 200, headers: { location: 'https://upload.yt.test/put1' } });
+    }
+    if (u === 'https://upload.yt.test/put1') {
+      assert.ok(init.body instanceof ArrayBuffer);
+      return new Response(JSON.stringify({ id: 'yt_live_001' }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+  const { csrf_token: csrf } = await login.json();
+
+  assert.equal((await call('/api/health')).status, 200);
+  const today = new Date().toISOString().slice(0, 10);
+  sqlite.prepare('INSERT INTO quota_usage (date_utc, used_units) VALUES (?, ?)').run(today, 9600);
+  const st = await (await call('/api/state', { headers: { cookie } })).json();
+  assert.equal(st.quota.used_units, 0);
+
+  // Scout + produce
+  const sc = await call('/api/scout', { method: 'POST', headers: { cookie, 'x-csrf-token': csrf } });
+  assert.equal(sc.status, 200);
+  assert.ok((await sc.json()).new_trends_saved >= 1);
+
+  const pr = await call('/api/jobs/produce', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ video_id: 'vid123456' }),
+  });
+  assert.equal(pr.status, 200);
+  const producedJob = (await pr.json()).job;
+
+  // Missing MP4 returns 400 (never 500)
+  assert.equal(
+    (
+      await call('/api/jobs/publish-next', {
+        method: 'POST',
+        headers: { cookie, 'x-csrf-token': csrf },
+        body: JSON.stringify({ job_id: producedJob.job_id, mode: 'schedule' }),
+      })
+    ).status,
+    400,
+  );
+
+  // Custom multi-chunk MP4 upload + schedule (past -> 400, valid -> 200)
+  const mp4 = Buffer.alloc(520_000, 9);
+  mp4.write('ftypmp42', 4, 'ascii');
+  assert.equal(
+    (
+      await call('/api/jobs/upload-custom?title=BadDate&content_format=nursery_rhyme&mode=schedule&publish_at=2020-01-01T00:00:00Z', {
+        method: 'POST',
+        headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'video/mp4' },
+        body: mp4,
+      })
+    ).status,
+    400,
+  );
+
+  const future = new Date(Date.now() + 7200_000).toISOString();
+  const up = await call(
+    `/api/jobs/upload-custom?title=Valid+Short&content_format=nursery_rhyme&mode=schedule&publish_at=${encodeURIComponent(future)}`,
+    {
+      method: 'POST',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'video/mp4' },
+      body: mp4,
+    },
+  );
+  assert.equal(up.status, 200);
+  const uploadedJob = (await up.json()).job;
+  assert.equal(uploadedJob.status, 'scheduled');
+  assert.equal(uploadedJob.youtube_video_id, 'yt_live_001');
+
+  // Stream back MP4 byte-exact
+  const media = await call(`/api/media/render/${uploadedJob.job_id}.mp4`, { headers: { cookie } });
+  assert.equal(media.status, 200);
+  assert.equal(Buffer.compare(Buffer.from(await media.arrayBuffer()), mp4), 0);
+
+  // YouTube 403 returns 502 JSON without corrupting quota
+  const qOnly = await (
+    await call('/api/jobs/upload-custom?title=QueueTwo&content_format=moral_story&mode=queue_only', {
+      method: 'POST',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'video/mp4' },
+      body: mp4,
+    })
+  ).json();
+  ytFail = true;
+  const failPub = await call('/api/jobs/publish-next', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ job_id: qOnly.job.job_id, mode: 'schedule' }),
+  });
+  assert.equal(failPub.status, 502);
+  assert.ok((await failPub.json()).error.includes('uploadLimitExceeded'));
+
+  // Clips analyze & cut + analytics tune + job actions
+  assert.equal(
+    (
+      await call('/api/clips/analyze', {
+        method: 'POST',
+        headers: { cookie, 'x-csrf-token': csrf },
+        body: JSON.stringify({ video_id: 'vid123456' }),
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await call('/api/clips/cut', {
+        method: 'POST',
+        headers: { cookie, 'x-csrf-token': csrf },
+        body: JSON.stringify({ video_id: 'vid123456' }),
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await call('/api/analytics/tune', {
+        method: 'POST',
+        headers: { cookie, 'x-csrf-token': csrf },
+        body: JSON.stringify({
+          job_id: producedJob.job_id,
+          views: 3000,
+          likes: 200,
+          avg_view_percentage: 90,
+          viewed_vs_swiped_rate: 72,
+        }),
+      })
+    ).status,
+    200,
+  );
+});
+
+test('cooldown: Gemini 429 triggers 2-3 min 503 Retry-After and skips repeat calls + cron', async () => {
+  const { env, ctx, call } = createMockEnv();
+  let geminiHits = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('generativelanguage.googleapis.com')) {
+      geminiHits += 1;
+      return new Response('rate limited', { status: 429, headers: { 'retry-after': '150' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+  const { csrf_token: csrf } = await login.json();
+
+  const r1 = await call('/api/jobs/produce', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ custom_theme: 'Rainy Rainbow' }),
+  });
+  assert.equal(r1.status, 503);
+  const retryAfter = Number(r1.headers.get('retry-after'));
+  assert.ok(retryAfter >= 120 && retryAfter <= 180);
+  assert.equal(geminiHits, 1);
+
+  const r2 = await call('/api/jobs/produce', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ custom_theme: 'Second Attempt' }),
+  });
+  assert.equal(r2.status, 503);
+  assert.equal(geminiHits, 1);
+
+  await worker.scheduled({ cron: '*/30 * * * *', scheduledTime: Date.now() }, env, ctx);
+  assert.equal(geminiHits, 1);
+});

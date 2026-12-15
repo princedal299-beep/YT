@@ -3,7 +3,6 @@
  * Uses Cloudflare D1 (SQL), R2 (MP4/SRT media storage), Workers Assets, and Cron Triggers.
  * Run `npx wrangler types` after installing wrangler to sync generated binding types.
  */
-import crypto from 'node:crypto';
 import defaultChannelsConfig from './config/channels.json' with { type: 'json' };
 import defaultCharacterBible from './config/character_bible.json' with { type: 'json' };
 import type {
@@ -146,7 +145,7 @@ const SECURITY_HEADERS: Record<string, string> = {
     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
 
-let schemaReady = false;
+const initializedDbs = new WeakSet<D1Database>();
 
 const COOLDOWN_DEFAULT_SEC = 150;
 
@@ -236,11 +235,84 @@ function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, 
   });
 }
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function randomHex(byteLen: number): string {
+  return bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(byteLen)));
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(b64u: string): Uint8Array {
+  const pad = b64u.length % 4 === 0 ? '' : '='.repeat(4 - (b64u.length % 4));
+  return base64ToBytes(b64u.replace(/-/g, '+').replace(/_/g, '/') + pad);
+}
+
+function randomBase64Url(byteLen: number): string {
+  return bytesToBase64Url(globalThis.crypto.getRandomValues(new Uint8Array(byteLen)));
+}
+
+function randomIntRange(min: number, max: number): number {
+  const val = globalThis.crypto.getRandomValues(new Uint32Array(1))[0];
+  return min + (val % (max - min));
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', textEncoder.encode(input));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+async function hmacSha256Base64Url(secret: string, data: string): Promise<string> {
+  const key = await globalThis.crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await globalThis.crypto.subtle.sign('HMAC', key, textEncoder.encode(data));
+  return bytesToBase64Url(new Uint8Array(sig));
+}
+
+function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
 function timingSafeEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  return timingSafeEqualBytes(textEncoder.encode(a), textEncoder.encode(b));
 }
 
 function envBool(val: string | undefined, fallback: boolean): boolean {
@@ -278,7 +350,7 @@ function getDefaultSettings(env: Env): PipelineRuntimeSettings {
 }
 
 async function ensureSchema(db: D1Database): Promise<void> {
-  if (schemaReady) return;
+  if (initializedDbs.has(db)) return;
   const ddl = [
     `CREATE TABLE IF NOT EXISTS studio_kv (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS quota_usage (date_utc TEXT PRIMARY KEY, used_units INTEGER NOT NULL DEFAULT 0)`,
@@ -299,7 +371,7 @@ async function ensureSchema(db: D1Database): Promise<void> {
   ];
   await db.batch(ddl.map((sql) => db.prepare(sql)));
   await db.batch(indexes.map((sql) => db.prepare(sql)));
-  schemaReady = true;
+  initializedDbs.add(db);
 }
 
 async function kvGet<T>(db: D1Database, key: string, fallback: T): Promise<T> {
@@ -330,10 +402,10 @@ function getClientIp(req: Request): string {
   );
 }
 
-function getFingerprint(req: Request, ip: string): string {
+async function getFingerprint(req: Request, ip: string): Promise<string> {
   const ua = (req.headers.get('user-agent') ?? 'unknown').slice(0, 200);
   const lang = (req.headers.get('accept-language') ?? '').slice(0, 60);
-  return crypto.createHash('sha256').update(`${ip}|${ua}|${lang}`).digest('hex').slice(0, 24);
+  return (await sha256Hex(`${ip}|${ua}|${lang}`)).slice(0, 24);
 }
 
 function parseCookies(req: Request): Record<string, string> {
@@ -347,23 +419,23 @@ function parseCookies(req: Request): Record<string, string> {
   return out;
 }
 
-function signSession(payload: Record<string, unknown>, secret: string): string {
-  const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', secret).update(b64).digest('base64url');
+async function signSession(payload: Record<string, unknown>, secret: string): Promise<string> {
+  const b64 = bytesToBase64Url(textEncoder.encode(JSON.stringify(payload)));
+  const sig = await hmacSha256Base64Url(secret, b64);
   return `${b64}.${sig}`;
 }
 
-function verifySession(
+async function verifySession(
   token: string,
   secret: string,
-): { sub: string; email: string; role: 'admin'; jti: string; csrf: string; exp: number } | null {
+): Promise<{ sub: string; email: string; role: 'admin'; jti: string; csrf: string; exp: number } | null> {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [b64, sig] = parts;
-  const expected = crypto.createHmac('sha256', secret).update(b64).digest('base64url');
+  const expected = await hmacSha256Base64Url(secret, b64);
   if (!timingSafeEquals(sig, expected)) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8')) as {
+    const parsed = JSON.parse(textDecoder.decode(base64UrlToBytes(b64))) as {
       sub: string;
       email: string;
       role: string;
@@ -426,7 +498,7 @@ async function logSecEvent(
       'INSERT INTO security_events (event_id, event_type, ip_address, email, path, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     )
     .bind(
-      `sec_${crypto.randomBytes(5).toString('hex')}`,
+      `sec_${randomHex(5)}`,
       type,
       ip,
       email,
@@ -443,22 +515,31 @@ async function verifyPasswordEnv(candidate: string, env: Env): Promise<boolean> 
   if (hash && hash.startsWith('scrypt$')) {
     const parts = hash.split('$');
     if (parts.length !== 3) return false;
+    const modName = 'node:' + 'crypto';
+    const nodeCrypto = (await import(modName)) as {
+      scrypt: (p: string, s: string, k: number, cb: (err: Error | null, res: Uint8Array) => void) => void;
+    };
     const derived = await new Promise<string>((resolve, reject) => {
-      crypto.scrypt(candidate, parts[1], 64, (err, key) => (err ? reject(err) : resolve(key.toString('hex'))));
+      nodeCrypto.scrypt(candidate, parts[1], 64, (err, key) => (err ? reject(err) : resolve(bytesToHex(key))));
     });
     return timingSafeEquals(derived, parts[2]);
   }
   const plain = env.ADMIN_PASSWORD?.trim();
   if (!plain) return false;
-  const enc = new TextEncoder();
-  const salt = crypto.randomBytes(16);
-  const k1 = await globalThis.crypto.subtle.importKey('raw', enc.encode(candidate), 'PBKDF2', false, ['deriveBits']);
-  const k2 = await globalThis.crypto.subtle.importKey('raw', enc.encode(plain), 'PBKDF2', false, ['deriveBits']);
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const k1 = await globalThis.crypto.subtle.importKey('raw', textEncoder.encode(candidate), 'PBKDF2', false, ['deriveBits']);
+  const k2 = await globalThis.crypto.subtle.importKey('raw', textEncoder.encode(plain), 'PBKDF2', false, ['deriveBits']);
   const [b1, b2] = await Promise.all([
     globalThis.crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 10000, hash: 'SHA-256' }, k1, 256),
     globalThis.crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 10000, hash: 'SHA-256' }, k2, 256),
   ]);
-  return crypto.timingSafeEqual(new Uint8Array(b1), new Uint8Array(b2));
+  return timingSafeEqualBytes(new Uint8Array(b1), new Uint8Array(b2));
+}
+
+function toStrictArrayBuffer(u8: Uint8Array): ArrayBuffer {
+  const ab = new ArrayBuffer(u8.byteLength);
+  new Uint8Array(ab).set(u8);
+  return ab;
 }
 
 function computeEngagementScore(c: {
@@ -597,7 +678,7 @@ const D1_CHUNK_BYTES = 450_000;
 const MAX_D1_MP4_BYTES = 12 * 1024 * 1024;
 
 async function saveMediaMp4(env: Env, jobId: string, bytes: ArrayBuffer | Uint8Array): Promise<string> {
-  const buf = bytes instanceof Uint8Array ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) : Buffer.from(bytes);
+  const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   const key = `renders/${jobId}.mp4`;
   if (env.MEDIA_BUCKET) {
     await env.MEDIA_BUCKET.put(key, buf, { httpMetadata: { contentType: 'video/mp4' } });
@@ -614,7 +695,7 @@ async function saveMediaMp4(env: Env, jobId: string, bytes: ArrayBuffer | Uint8A
     stmts.push(
       env.DB.prepare(
         'INSERT INTO media_chunks (job_id, chunk_index, total_bytes, data_b64, created_at) VALUES (?, ?, ?, ?, ?)',
-      ).bind(jobId, idx, buf.byteLength, slice.toString('base64'), now),
+      ).bind(jobId, idx, buf.byteLength, bytesToBase64(slice), now),
     );
   }
   if (stmts.length > 0) {
@@ -626,7 +707,7 @@ async function saveMediaMp4(env: Env, jobId: string, bytes: ArrayBuffer | Uint8A
 async function loadMediaMp4(
   env: Env,
   jobId: string,
-): Promise<{ body: ReadableStream | Buffer; size: number } | null> {
+): Promise<{ body: ReadableStream | Uint8Array; size: number } | null> {
   if (env.MEDIA_BUCKET) {
     const obj = await env.MEDIA_BUCKET.get(`renders/${jobId}.mp4`);
     if (obj) return { body: obj.body, size: obj.size };
@@ -637,8 +718,15 @@ async function loadMediaMp4(
     .bind(jobId)
     .all<{ data_b64: string }>();
   if (rows.results.length === 0) return null;
-  const buf = Buffer.concat(rows.results.map((r) => Buffer.from(r.data_b64, 'base64')));
-  return { body: buf, size: buf.byteLength };
+  const parts = rows.results.map((r) => base64ToBytes(r.data_b64));
+  const totalLen = parts.reduce((sum, p) => sum + p.byteLength, 0);
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const p of parts) {
+    out.set(p, pos);
+    pos += p.byteLength;
+  }
+  return { body: out, size: out.byteLength };
 }
 
 async function deleteMediaMp4(env: Env, jobId: string): Promise<void> {
@@ -696,7 +784,7 @@ async function renderOmniVideoToR2(
   };
 
   if (payload.output_video?.data) {
-    return saveMediaMp4(env, jobId, Buffer.from(payload.output_video.data, 'base64'));
+    return saveMediaMp4(env, jobId, base64ToBytes(payload.output_video.data));
   }
 
   const uri = payload.output_video?.uri;
@@ -804,12 +892,10 @@ async function uploadR2JobToYouTube(
     const errTxt = (await initResp.text().catch(() => '')).slice(0, 300);
     throw new ApiHttpError(502, `YouTube upload init failed (${initResp.status}): ${errTxt || 'rejected by YouTube API'}`);
   }
-  const putBody =
-    mediaObj.body instanceof Uint8Array
-      ? new Uint8Array(mediaObj.body.buffer, mediaObj.body.byteOffset, mediaObj.body.byteLength)
-      : mediaObj.body;
+  const putBody: BodyInit =
+    mediaObj.body instanceof Uint8Array ? toStrictArrayBuffer(mediaObj.body) : mediaObj.body;
   const putHeaders: Record<string, string> = { 'Content-Type': 'video/mp4' };
-  if (!(putBody instanceof Uint8Array)) {
+  if (!(putBody instanceof ArrayBuffer)) {
     putHeaders['Content-Length'] = String(mediaObj.size);
   }
   const putResp = await fetch(uploadLoc, {
@@ -940,7 +1026,7 @@ async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') 
   await rebalanceBatchesD1(env.DB, Math.max(1, settings.videos_per_day || 6));
 
   await kvSet(env.DB, 'last_scouted_at', nowIso);
-  const runId = `run_${crypto.randomBytes(5).toString('hex')}`;
+  const runId = `run_${randomHex(5)}`;
   await env.DB.prepare(
     'INSERT INTO scraper_runs (run_id, trigger_type, started_at, finished_at, videos_scanned, new_trends_saved, enriched_with_stats, batch_produced_count, warnings_json) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)',
   )
@@ -993,7 +1079,19 @@ async function checkQuotaD1(db: D1Database, dailyLimit: number, units = 1600): P
     .prepare('SELECT used_units FROM quota_usage WHERE date_utc = ?')
     .bind(today)
     .first<{ used_units: number }>();
-  const used = Number(row?.used_units ?? 0);
+  let used = Number(row?.used_units ?? 0);
+  if (used >= 1600) {
+    const liveRow = await db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM production_jobs WHERE youtube_video_id IS NOT NULL AND youtube_video_id NOT LIKE 'dryrun_%' AND updated_at >= ?",
+      )
+      .bind(`${today}T00:00:00`)
+      .first<{ n: number }>();
+    if ((liveRow?.n ?? 0) === 0) {
+      await db.prepare('UPDATE quota_usage SET used_units = 0 WHERE date_utc = ?').bind(today).run();
+      used = 0;
+    }
+  }
   if (used + units > dailyLimit) {
     throw new ApiHttpError(429, `Daily YouTube API quota limit reached (${used}/${dailyLimit} units).`);
   }
@@ -1092,7 +1190,7 @@ async function produceJobD1(
   );
 
   const brief = {
-    brief_id: `brief_${crypto.randomBytes(5).toString('hex')}`,
+    brief_id: `brief_${randomHex(5)}`,
     source_video_id: cand.video_id,
     target_format: fmt,
     hook_pattern_0_3s: String(briefData.hook_pattern_0_3s ?? ''),
@@ -1141,8 +1239,8 @@ async function produceJobD1(
     },
   );
 
-  const rawScenes = Array.isArray(scriptData.scenes) ? scriptData.scenes : [];
-  const scenes = rawScenes.slice(0, 5).map((s: Record<string, unknown>, i: number) => ({
+  const rawScenes = (Array.isArray(scriptData.scenes) ? scriptData.scenes : []) as Array<Record<string, unknown>>;
+  const scenes = rawScenes.slice(0, 5).map((s, i) => ({
     scene_index: i + 1,
     duration_seconds: Math.max(4, Math.min(8, Number(s.duration_seconds) || 4)),
     narration_or_lyric: String(s.narration_or_lyric ?? ''),
@@ -1152,11 +1250,11 @@ async function produceJobD1(
     fresh_visual_focus: String(s.fresh_visual_focus ?? seed.world),
     visual_prompt: String(s.visual_prompt ?? ''),
     sfx_cue: null,
-    scene_seed: crypto.randomInt(100_000, 999_999_999),
+    scene_seed: randomIntRange(100_000, 999_999_999),
   }));
 
   const script: NonNullable<ProductionJob['script']> = {
-    script_id: `scr_${crypto.randomBytes(5).toString('hex')}`,
+    script_id: `scr_${randomHex(5)}`,
     brief_id: brief.brief_id,
     title_working: String(scriptData.title_working ?? 'KikiMooTv Original Short'),
     content_format: fmt,
@@ -1172,12 +1270,12 @@ async function produceJobD1(
     unique_world: seed.world,
     learning_angle: seed.learning_angle,
     visual_mood: seed.visual_mood,
-    concept_fingerprint: crypto.randomBytes(8).toString('hex'),
+    concept_fingerprint: randomHex(8),
     created_at: new Date().toISOString(),
   };
 
   const uniqueness = evaluateConceptUniqueness(script, existingJobs);
-  const jobId = `job_${crypto.randomBytes(5).toString('hex')}`;
+  const jobId = `job_${randomHex(5)}`;
   const qaReport: QAReport = {
     job_id: jobId,
     passed: uniqueness.unique,
@@ -1271,6 +1369,8 @@ export default {
 
     if (!reqPath.startsWith('/api/')) {
       if (SENSITIVE_PROBE_RE.test(reqPath)) {
+        await ensureSchema(env.DB);
+        await blockTarget(env.DB, 'ip', getClientIp(request), `Sensitive path probe (${reqPath})`);
         return jsonResponse({ error: 'Forbidden' }, 403);
       }
       return env.ASSETS.fetch(request);
@@ -1278,7 +1378,7 @@ export default {
 
     await ensureSchema(env.DB);
     const ip = getClientIp(request);
-    const fp = getFingerprint(request, ip);
+    const fp = await getFingerprint(request, ip);
 
     if (reqPath === '/api/health') {
       return jsonResponse({ ok: true, runtime: 'cloudflare-workers', timestamp: new Date().toISOString() });
@@ -1296,7 +1396,7 @@ export default {
     const sessionSecret = env.SESSION_SECRET?.trim() || '';
     const cookies = parseCookies(request);
     const rawCookie = cookies[COOKIE_NAME] || '';
-    const session = sessionSecret && rawCookie ? verifySession(rawCookie, sessionSecret) : null;
+    const session = sessionSecret && rawCookie ? await verifySession(rawCookie, sessionSecret) : null;
 
     if (reqPath === '/api/auth/session') {
       const configured = Boolean(
@@ -1370,13 +1470,13 @@ export default {
       }
 
       const exp = Math.floor(Date.now() / 1000) + 12 * 3600;
-      const csrf = crypto.randomBytes(24).toString('base64url');
-      const token = signSession(
+      const csrf = randomBase64Url(24);
+      const token = await signSession(
         {
           sub: expectedUser,
           email: expectedEmail,
           role: 'admin',
-          jti: crypto.randomBytes(12).toString('hex'),
+          jti: randomHex(12),
           csrf,
           exp,
         },
@@ -1506,11 +1606,23 @@ export default {
         };
       });
       const candidates = candRows.results.map((r) => ({
-        ...r,
+        ...(r as unknown as TrendCandidate),
         is_short: Boolean(r.is_short),
         processed: Boolean(r.processed),
-      }));
-      const usedUnits = Number(qRow?.used_units ?? 0);
+      })) as TrendCandidate[];
+      let usedUnits = Number(qRow?.used_units ?? 0);
+      if (
+        usedUnits >= 1600 &&
+        !jobs.some(
+          (j) =>
+            j.youtube_video_id &&
+            !j.youtube_video_id.startsWith('dryrun_') &&
+            (j.published_at ?? j.scheduled_publish_at ?? j.updated_at).startsWith(today),
+        )
+      ) {
+        await env.DB.prepare('UPDATE quota_usage SET used_units = 0 WHERE date_utc = ?').bind(today).run();
+        usedUnits = 0;
+      }
       const remaining = Math.max(0, settings.youtube_daily_quota_limit - usedUnits);
       const clipPlans = clipRows.results.map((r) => JSON.parse(r.plan_json) as SafeClipPlan);
       const nextSlotUtc = await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours);
@@ -1689,7 +1801,7 @@ export default {
         : await env.DB.prepare('SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 1').first<TrendCandidate>();
       if (!cand) {
         cand = {
-          video_id: `custom_${crypto.randomBytes(4).toString('hex')}`,
+          video_id: `custom_${randomHex(4)}`,
           channel_id: 'custom_studio',
           channel_name: 'KikiMooTv Creative',
           title: String(body.custom_theme ?? 'Happy Counting Animals #Shorts'),
@@ -1741,13 +1853,15 @@ export default {
       if (buf.byteLength > maxUploadBytes) {
         return jsonResponse({ error: `Custom MP4 upload exceeds ${maxUploadMb} MB limit.` }, 413);
       }
-      if (buf.byteLength < 1024 || Buffer.from(buf.slice(4, 8)).toString('ascii') !== 'ftyp') {
+      const headerBytes = new Uint8Array(buf.slice(4, 8));
+      const ftypMarker = String.fromCharCode(...headerBytes);
+      if (buf.byteLength < 1024 || ftypMarker !== 'ftyp') {
         return jsonResponse({ error: 'Uploaded file must be a valid MP4 video.' }, 400);
       }
       const fmt = (url.searchParams.get('content_format') as ContentFormat) || 'nursery_rhyme';
       const mode = url.searchParams.get('mode') || 'queue_only';
       const publishAt = mode === 'schedule' ? normalizeScheduleIso(url.searchParams.get('publish_at')) : null;
-      const jobId = `job_${crypto.randomBytes(5).toString('hex')}`;
+      const jobId = `job_${randomHex(5)}`;
       const r2Key = await saveMediaMp4(env, jobId, buf);
       const now = new Date().toISOString();
       const job: ProductionJob = {
@@ -1771,6 +1885,9 @@ export default {
           scenes: [],
           full_narration_text: title,
           unique_world: 'Custom Admin Upload',
+          learning_angle: 'Custom Admin Creative',
+          visual_mood: 'Cheerful Studio',
+          concept_fingerprint: (await sha256Hex(title.toLowerCase())).slice(0, 16),
           created_at: now,
         },
         flow_pack_dir: null,
@@ -1781,6 +1898,8 @@ export default {
           technical_ok: true,
           child_safe_score: 1,
           originality_score: 1,
+          uniqueness_score: 1,
+          no_cached_image_reuse: true,
           duration_seconds: 30,
           resolution: '1080x1920',
           reasons: [],
@@ -1811,7 +1930,9 @@ export default {
             ? publishAt || (await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours))
             : null;
         const up = await uploadR2JobToYouTube(env, job, targetTime, settings.default_language);
-        await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+        if (up.uploadMode === 'youtube_live') {
+          await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+        }
         job.youtube_video_id = up.youtubeVideoId;
         job.upload_mode = up.uploadMode;
         job.status = targetTime ? 'scheduled' : 'published';
@@ -1850,7 +1971,9 @@ export default {
         }
       }
       const up = await uploadR2JobToYouTube(env, job, targetAt, settings.default_language);
-      await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+      if (up.uploadMode === 'youtube_live') {
+        await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+      }
       job.youtube_video_id = up.youtubeVideoId;
       job.upload_mode = up.uploadMode;
       job.status = targetAt ? 'scheduled' : 'published';
@@ -1869,10 +1992,8 @@ export default {
       const jobId = filename.replace(/\.(mp4|srt)$/i, '');
       const mediaObj = await loadMediaMp4(env, jobId);
       if (!mediaObj) return jsonResponse({ error: 'Rendered video not found or pruned' }, 404);
-      const respBody =
-        mediaObj.body instanceof Uint8Array
-          ? new Uint8Array(mediaObj.body.buffer, mediaObj.body.byteOffset, mediaObj.body.byteLength)
-          : mediaObj.body;
+      const respBody: BodyInit =
+        mediaObj.body instanceof Uint8Array ? toStrictArrayBuffer(mediaObj.body) : mediaObj.body;
       return new Response(respBody, {
         headers: {
           'Content-Type': filename.endsWith('.srt') ? 'text/plain; charset=utf-8' : 'video/mp4',
@@ -1899,7 +2020,7 @@ export default {
         `${cand.channel_name} ${cand.title}`.toLowerCase().includes(b),
       );
       const plan: SafeClipPlan = {
-        clip_id: `clip_${crypto.randomBytes(5).toString('hex')}`,
+        clip_id: `clip_${randomHex(5)}`,
         source_video_id: cand.video_id,
         source_title: cand.title,
         channel_name: cand.channel_name,
@@ -2001,7 +2122,7 @@ export default {
       if (!title) return jsonResponse({ error: 'Candidate title is required.' }, 400);
       const nowIso = new Date().toISOString();
       const cand: TrendCandidate = {
-        video_id: `ref_${crypto.randomBytes(5).toString('hex')}`,
+        video_id: `ref_${randomHex(5)}`,
         channel_id: 'manual_reference',
         channel_name: String(body.channel_name ?? 'Manual Reference').trim().slice(0, 80) || 'Manual Reference',
         title,
@@ -2114,7 +2235,7 @@ export default {
         'INSERT INTO performance_records (id, youtube_video_id, job_id, content_format, views, likes, avg_view_percentage, viewed_vs_swiped_rate, captured_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
         .bind(
-          `perf_${crypto.randomBytes(5).toString('hex')}`,
+          `perf_${randomHex(5)}`,
           job.youtube_video_id ?? 'pending',
           jobId,
           fmt,
@@ -2248,7 +2369,9 @@ export default {
               ? await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours)
               : null;
             const up = await uploadR2JobToYouTube(env, job, slot, settings.default_language);
-            await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+            if (up.uploadMode === 'youtube_live') {
+              await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+            }
             job.youtube_video_id = up.youtubeVideoId;
             job.upload_mode = up.uploadMode;
             if (slot) {
