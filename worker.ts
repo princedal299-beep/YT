@@ -1147,6 +1147,55 @@ async function publishOrScheduleJobD1(
   return job;
 }
 
+async function syncMaturedScheduledJobsD1(env: Env): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const scheduledRows = await env.DB.prepare(
+    "SELECT payload_json FROM production_jobs WHERE status = 'scheduled' ORDER BY scheduled_publish_at ASC LIMIT 30",
+  ).all<{ payload_json: string }>();
+  if (scheduledRows.results.length === 0) return;
+
+  const jobs = scheduledRows.results.map((r) => JSON.parse(r.payload_json) as ProductionJob);
+  const publicIds = new Set<string>();
+  const ytKey = env.YOUTUBE_API_KEY?.trim();
+  const liveIds = jobs
+    .map((j) => j.youtube_video_id)
+    .filter((id): id is string => Boolean(id && !id.startsWith('dryrun_')));
+
+  if (ytKey && liveIds.length > 0) {
+    const lastSync = await kvGet<number>(env.DB, 'last_yt_status_sync_ms', 0);
+    if (Date.now() - lastSync >= 120_000) {
+      await kvSet(env.DB, 'last_yt_status_sync_ms', Date.now());
+      try {
+        const resp = await fetch(
+          `https://www.googleapis.com/youtube/v3/videos?part=status&id=${encodeURIComponent(liveIds.slice(0, 30).join(','))}&key=${encodeURIComponent(ytKey)}`,
+        );
+        if (resp.ok) {
+          const data = (await resp.json()) as {
+            items?: Array<{ id?: string; status?: { privacyStatus?: string } }>;
+          };
+          for (const item of data.items ?? []) {
+            if (item.id && item.status?.privacyStatus === 'public') {
+              publicIds.add(item.id);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal; timestamp maturity check still promotes due jobs
+      }
+    }
+  }
+
+  for (const job of jobs) {
+    const dueByTime = Boolean(job.scheduled_publish_at && job.scheduled_publish_at <= nowIso);
+    const livePublic = Boolean(job.youtube_video_id && publicIds.has(job.youtube_video_id));
+    if (!dueByTime && !livePublic) continue;
+    job.status = 'published';
+    job.published_at = job.published_at ?? (livePublic ? nowIso : job.scheduled_publish_at ?? nowIso);
+    job.updated_at = nowIso;
+    await saveJobD1(env.DB, job);
+  }
+}
+
 async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') {
   if (trigger === 'cron') {
     const last = await kvGet<string | null>(env.DB, 'last_scouted_at', null);
@@ -1865,6 +1914,7 @@ export default {
 
     // Admin-only routes
     if (reqPath === '/api/state' && request.method === 'GET') {
+      await syncMaturedScheduledJobsD1(env);
       const today = new Date().toISOString().slice(0, 10);
       const [
         settings,
@@ -2611,6 +2661,7 @@ export default {
           return;
         }
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+        await syncMaturedScheduledJobsD1(env);
         console.log(JSON.stringify({ message: 'cron tick started', cron: controller.cron }));
 
         // 1. Autonomous 24/7 trend scout

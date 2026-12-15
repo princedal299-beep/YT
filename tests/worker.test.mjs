@@ -678,3 +678,68 @@ test('OpenRouter fallback + /api/cron/pending-jobs -> /api/cron/upload-render au
   const stored = sqlite.prepare('SELECT status FROM production_jobs WHERE job_id = ?').get(jobs[0].job_id);
   assert.equal(stored.status, 'scheduled');
 });
+
+test('syncMaturedScheduledJobsD1 promotes past-due and YouTube-public scheduled videos to published', async () => {
+  const { call, sqlite } = createMockEnv({ VIDEO_ENGINE: 'flow_hybrid' });
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('googleapis.com/youtube/v3/videos?part=status')) {
+      return new Response(
+        JSON.stringify({ items: [{ id: 'yt_early_pub', status: { privacyStatus: 'public' } }] }),
+        { status: 200 },
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const pastIso = new Date(Date.now() - 600_000).toISOString();
+  const futureIso = new Date(Date.now() + 7200_000).toISOString();
+  const nowIso = new Date().toISOString();
+
+  const dueJob = {
+    job_id: 'job_due111111',
+    source_video_id: 's1',
+    source_title: 'Past Due Scheduled',
+    status: 'scheduled',
+    brief: null,
+    script: null,
+    flow_pack_dir: null,
+    flow_renders_received: 1,
+    qa_report: null,
+    publish_metadata: null,
+    youtube_video_id: 'dryrun_due',
+    scheduled_publish_at: pastIso,
+    published_at: null,
+    error_message: null,
+    created_at: pastIso,
+    updated_at: pastIso,
+  };
+  const liveEarlyJob = {
+    ...dueJob,
+    job_id: 'job_early2222',
+    source_title: 'Published Early On YouTube',
+    youtube_video_id: 'yt_early_pub',
+    scheduled_publish_at: futureIso,
+  };
+  for (const j of [dueJob, liveEarlyJob]) {
+    sqlite
+      .prepare(
+        'INSERT INTO production_jobs (job_id, source_video_id, source_title, status, youtube_video_id, scheduled_publish_at, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(j.job_id, j.source_video_id, j.source_title, j.status, j.youtube_video_id, j.scheduled_publish_at, JSON.stringify(j), nowIso, nowIso);
+  }
+
+  const stRes = await call('/api/state', { headers: { cookie } });
+  assert.equal(stRes.status, 200);
+  const st = await stRes.json();
+  const jDue = st.jobs.find((x) => x.job_id === 'job_due111111');
+  const jEarly = st.jobs.find((x) => x.job_id === 'job_early2222');
+  assert.equal(jDue.status, 'published');
+  assert.equal(jEarly.status, 'published');
+});
