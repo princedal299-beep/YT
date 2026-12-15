@@ -105,6 +105,8 @@ export interface Env {
   DEFAULT_LANGUAGE?: string;
   DRY_RUN?: string;
   GEMINI_TEXT_MODEL?: string;
+  OPENROUTER_API_KEY?: string;
+  OPENROUTER_MODEL?: string;
 }
 
 const CHANNEL_ID_RE = /^UC[A-Za-z0-9_-]{20,26}$/;
@@ -652,13 +654,70 @@ async function discoverGeminiGenerateModels(db: D1Database, apiKey: string): Pro
   return found;
 }
 
+async function callOpenRouterJson<T>(
+  openRouterKey: string,
+  preferredModel: string | undefined,
+  prompt: string,
+  requiredKeys: string[],
+): Promise<T> {
+  const models = Array.from(
+    new Set([
+      ...(preferredModel?.trim() ? [preferredModel.trim()] : []),
+      'google/gemma-3-27b-it:free',
+      'meta-llama/llama-3.3-70b-instruct:free',
+    ]),
+  );
+  let lastErr = 'OpenRouter request failed';
+  for (const model of models) {
+    const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${openRouterKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://kikimootv.workers.dev',
+        'X-Title': 'KikiMooTv Studio',
+      },
+      body: JSON.stringify({
+        model,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content: `Return ONLY valid JSON with these required keys: ${requiredKeys.join(', ')}. No markdown.`,
+          },
+          { role: 'user', content: prompt },
+        ],
+      }),
+    });
+    if (!resp.ok) {
+      lastErr = `OpenRouter ${model} HTTP ${resp.status}`;
+      continue;
+    }
+    const payload = (await resp.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    let raw = (payload.choices?.[0]?.message?.content ?? '{}').trim();
+    if (raw.startsWith('```')) {
+      raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+    }
+    return JSON.parse(raw || '{}') as T;
+  }
+  throw new ApiHttpError(502, lastErr);
+}
+
 async function callGeminiJson<T>(
   db: D1Database,
   apiKey: string,
   models: string | string[],
   prompt: string,
   schema: Record<string, unknown>,
+  openRouterKey?: string,
+  openRouterModel?: string,
 ): Promise<T> {
+  if (!apiKey && openRouterKey) {
+    const reqKeys = Array.isArray(schema.required) ? schema.required.map(String) : [];
+    return callOpenRouterJson<T>(openRouterKey, openRouterModel, prompt, reqKeys);
+  }
   await assertNoApiCooldown(db);
   const queue = Array.from(
     new Set(
@@ -723,6 +782,15 @@ async function callGeminiJson<T>(
       for (const m of liveModels) {
         if (!tried.has(m)) queue.push(m);
       }
+    }
+  }
+
+  if (openRouterKey) {
+    try {
+      const reqKeys = Array.isArray(schema.required) ? schema.required.map(String) : [];
+      return await callOpenRouterJson<T>(openRouterKey, openRouterModel, prompt, reqKeys);
+    } catch {
+      // Fall through to Gemini rate/error reporting
     }
   }
 
@@ -861,12 +929,16 @@ async function renderOmniVideoToR2(
   if (!okResp) {
     if (sawRateLimit) {
       const isZeroQuota = /limit\s*[:=]\s*0|billing/i.test(lastRateErr);
+      if (isZeroQuota) {
+        throw new ApiHttpError(
+          402,
+          'Gemini API key has 0 video quota across Omni video models — enable Google AI Studio billing, switch Cast & Settings to flow_hybrid, or upload .mp4 in 4-Hour Schedule.',
+        );
+      }
       const waitSec = await activateCooldown(env.DB, 'Gemini Omni models busy (429/503)', COOLDOWN_DEFAULT_SEC, 'video_cooldown');
       throw new ApiHttpError(
         503,
-        isZeroQuota
-          ? 'Gemini API key has 0 video quota across Omni video models — enable Google AI Studio billing, switch to flow_hybrid, or upload .mp4 manually.'
-          : `Video generators busy (HTTP 429 across Omni 1.2/1.1/preview). Waiting ${waitSec}s (~2.5 min) before retry.`,
+        `Video generators busy (HTTP 429 across Omni 1.2/1.1/preview). Waiting ${waitSec}s (~2.5 min) before retry.`,
         waitSec,
       );
     }
@@ -1297,9 +1369,10 @@ async function produceJobD1(
   cand: TrendCandidate,
   requestedFormat?: ContentFormat,
 ): Promise<ProductionJob> {
-  const apiKey = env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY secret is not configured in Cloudflare.');
+  const apiKey = env.GEMINI_API_KEY?.trim() || '';
+  const orKey = env.OPENROUTER_API_KEY?.trim() || '';
+  if (!apiKey && !orKey) {
+    throw new ApiHttpError(400, 'Set GEMINI_API_KEY or OPENROUTER_API_KEY secret in Cloudflare.');
   }
   const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
   const existingRows = await env.DB.prepare(
@@ -1340,6 +1413,8 @@ async function produceJobD1(
       },
       required: ['hook_pattern_0_3s', 'core_educational_theme', 'emotional_tone', 'bpm_suggestion', 'trending_keywords', 'originality_notes'],
     },
+    orKey,
+    env.OPENROUTER_MODEL,
   );
 
   const brief = {
@@ -1390,6 +1465,8 @@ async function produceJobD1(
       },
       required: ['title_working', 'hook_line', 'moral_or_learning_goal', 'music_prompt', 'bpm', 'scenes'],
     },
+    orKey,
+    env.OPENROUTER_MODEL,
   );
 
   const rawScenes = (Array.isArray(scriptData.scenes) ? scriptData.scenes : []) as Array<Record<string, unknown>>;
@@ -1649,7 +1726,7 @@ export default {
       );
     }
 
-    if (reqPath === '/api/cron/tick' && request.method === 'POST') {
+    if (reqPath.startsWith('/api/cron/')) {
       const expectedCron = env.CRON_AUTH_TOKEN?.trim();
       if (!expectedCron) {
         return jsonResponse({ error: 'CRON_AUTH_TOKEN is required.' }, 503);
@@ -1660,8 +1737,86 @@ export default {
       if (!timingSafeEquals(bearer, expectedCron) && !timingSafeEquals(headerTok, expectedCron)) {
         return jsonResponse({ error: 'Invalid cron token.' }, 401);
       }
-      const scoutRes = await runScoutD1(env, 'cron');
-      return jsonResponse(scoutRes);
+
+      if (reqPath === '/api/cron/tick' && request.method === 'POST') {
+        const scoutRes = await runScoutD1(env, 'cron');
+        return jsonResponse(scoutRes);
+      }
+
+      if (reqPath === '/api/cron/pending-jobs' && request.method === 'GET') {
+        const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+        let pendingRows = await env.DB.prepare(
+          "SELECT payload_json FROM production_jobs WHERE status = 'awaiting_flow_render' ORDER BY created_at ASC LIMIT 2",
+        ).all<{ payload_json: string }>();
+
+        if (pendingRows.results.length === 0 && settings.auto_produce_enabled && (env.GEMINI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim())) {
+          let cand = await env.DB.prepare(
+            'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 1',
+          ).first<TrendCandidate>();
+          if (!cand) {
+            cand = {
+              video_id: `auto_${randomHex(4)}`,
+              channel_id: 'kikimootv_auto',
+              channel_name: 'KikiMooTv Studio',
+              title: 'Happy Counting Rainbow Friends #Shorts',
+              description: 'Original KikiMooTv automated kids Short',
+              published_at: new Date().toISOString(),
+              url: 'https://www.youtube.com/shorts',
+              duration_seconds: 16,
+              view_count: 0,
+              like_count: 0,
+              velocity_score: 100,
+              category: 'nursery_rhymes',
+              is_short: true,
+              processed: false,
+              discovered_at: new Date().toISOString(),
+            };
+          }
+          const created = await produceJobD1(env, cand);
+          if (created.status === 'awaiting_flow_render') {
+            pendingRows = { results: [{ payload_json: JSON.stringify(created) }] };
+          }
+        }
+        return jsonResponse({
+          jobs: pendingRows.results.map((r) => JSON.parse(r.payload_json) as ProductionJob),
+        });
+      }
+
+      if (reqPath === '/api/cron/upload-render' && request.method === 'POST') {
+        const jobId = url.searchParams.get('job_id')?.trim() || '';
+        if (!JOB_ID_RE.test(jobId) || !request.body) {
+          return jsonResponse({ error: 'Valid job_id and MP4 body are required.' }, 400);
+        }
+        const row = await env.DB.prepare('SELECT payload_json FROM production_jobs WHERE job_id = ?')
+          .bind(jobId)
+          .first<{ payload_json: string }>();
+        if (!row) return jsonResponse({ error: 'Job not found' }, 404);
+        const buf = await request.arrayBuffer();
+        const maxBytes = env.MEDIA_BUCKET ? 50 * 1024 * 1024 : MAX_D1_MP4_BYTES;
+        if (buf.byteLength < 1024 || buf.byteLength > maxBytes) {
+          return jsonResponse({ error: 'Rendered MP4 invalid size.' }, 400);
+        }
+        const marker = String.fromCharCode(...new Uint8Array(buf.slice(4, 8)));
+        if (marker !== 'ftyp') return jsonResponse({ error: 'Body must be valid MP4 (ftyp).' }, 400);
+
+        const mediaKey = await saveMediaMp4(env, jobId, buf);
+        const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+        const job = JSON.parse(row.payload_json) as ProductionJob;
+        job.rendered_video_path = mediaKey;
+        job.render_engine_used = 'local_storybook';
+        job.error_message = null;
+        job.status = settings.human_approval_required ? 'awaiting_human_approval' : 'ready_to_publish';
+        job.updated_at = new Date().toISOString();
+
+        if (!settings.human_approval_required) {
+          const slot = await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours);
+          await publishOrScheduleJobD1(env, job, settings, slot);
+        } else {
+          await saveJobD1(env.DB, job);
+        }
+        return jsonResponse({ job });
+      }
+      return jsonResponse({ error: 'Cron route not found' }, 404);
     }
 
     // Admin RBAC + flood protection + CSRF enforcement for all remaining /api/* endpoints
@@ -2457,7 +2612,7 @@ export default {
         }
 
         // 2. Auto-produce fresh scripts whenever buffer is below target_buffer_size
-        if (settings.auto_produce_enabled && env.GEMINI_API_KEY?.trim()) {
+        if (settings.auto_produce_enabled && (env.GEMINI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim())) {
           const activeCountRow = await env.DB.prepare(
             "SELECT COUNT(*) AS n FROM production_jobs WHERE status IN ('awaiting_flow_render', 'awaiting_human_approval', 'ready_to_publish', 'scheduled')",
           ).first<{ n: number }>();

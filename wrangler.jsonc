@@ -40,7 +40,7 @@
     "SCOUT_INTERVAL_MINUTES": "30",
     "AUTONOMOUS_SCRAPER_ENABLED": "true",
     "AUTO_PRODUCE_ENABLED": "true",
-    "VIDEO_ENGINE": "gemini_omni",
+    "VIDEO_ENGINE": "flow_hybrid",
     "HUMAN_APPROVAL_REQUIRED": "false",
     "USE_PRE_SCHEDULED_PUBLISH_AT": "true",
     "CONTAINS_SYNTHETIC_MEDIA": "true",

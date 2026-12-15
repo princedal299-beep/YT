@@ -614,3 +614,67 @@ test('auto-discovers live Gemini models when preset model IDs return 404', async
   assert.equal(prod.status, 200);
   assert.equal((await prod.json()).job.script.title_working, 'Auto Discovered Short');
 });
+
+test('OpenRouter fallback + /api/cron/pending-jobs -> /api/cron/upload-render auto-schedules hands-free', async () => {
+  const { call, sqlite } = createMockEnv({
+    GEMINI_API_KEY: '',
+    OPENROUTER_API_KEY: 'sk-or-test-key',
+    VIDEO_ENGINE: 'flow_hybrid',
+  });
+
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('openrouter.ai/api/v1/chat/completions')) {
+      const prompt = String(init?.body || '');
+      const content = prompt.includes('brief')
+        ? JSON.stringify({
+            hook_pattern_0_3s: 'Wave!',
+            core_educational_theme: 'Counting 1-5',
+            emotional_tone: 'happy',
+            bpm_suggestion: 120,
+            color_palette: ['#fff'],
+            pacing_beats: ['intro'],
+            trending_keywords: ['kids'],
+            originality_notes: 'original',
+          })
+        : JSON.stringify({
+            title_working: 'OpenRouter Sunny Apples',
+            hook_line: 'Count!',
+            moral_or_learning_goal: 'Learn 1-5',
+            music_prompt: 'bright',
+            bpm: 120,
+            scenes: [{ scene_index: 1, duration_seconds: 16, narration_or_lyric: 'One apple', caption_text: 'One Apple!', character_ids: ['kiki'], camera_motion: 'pan', fresh_visual_focus: 'apple', visual_prompt: 'red apple' }],
+          });
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
+    }
+    if (u.includes('oauth2.googleapis.com/token')) return new Response(JSON.stringify({ access_token: 'yt-tok' }), { status: 200 });
+    if (u.includes('upload/youtube/v3/videos')) return new Response('{}', { status: 200, headers: { location: 'https://upload.yt.test/ci' } });
+    if (u === 'https://upload.yt.test/ci') return new Response(JSON.stringify({ id: 'yt_ci_free_99' }), { status: 200 });
+    return new Response('{}', { status: 404 });
+  };
+
+  // Unauthorized cron blocked
+  assert.equal((await call('/api/cron/pending-jobs')).status, 401);
+
+  // Pending jobs triggers OpenRouter auto-script creation
+  const pendRes = await call('/api/cron/pending-jobs', { headers: { 'x-cron-token': 'test-cron-token-abcdef' } });
+  assert.equal(pendRes.status, 200);
+  const { jobs } = await pendRes.json();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].script.title_working, 'OpenRouter Sunny Apples');
+
+  // Upload rendered MP4 via cron -> auto-schedules immediately to YouTube!
+  const mp4 = Buffer.alloc(4096, 4);
+  mp4.write('ftypmp42', 4, 'ascii');
+  const upRes = await call(`/api/cron/upload-render?job_id=${jobs[0].job_id}`, {
+    method: 'POST',
+    headers: { 'x-cron-token': 'test-cron-token-abcdef', 'content-type': 'video/mp4' },
+    body: mp4,
+  });
+  assert.equal(upRes.status, 200);
+  const finalJob = (await upRes.json()).job;
+  assert.equal(finalJob.status, 'scheduled');
+  assert.equal(finalJob.youtube_video_id, 'yt_ci_free_99');
+  const stored = sqlite.prepare('SELECT status FROM production_jobs WHERE job_id = ?').get(jobs[0].job_id);
+  assert.equal(stored.status, 'scheduled');
+});
