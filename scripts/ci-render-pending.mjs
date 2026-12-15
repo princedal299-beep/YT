@@ -55,10 +55,10 @@ function synthesizeKidsMelodyWav(wavPath, durationSec, bpm = 120) {
 
 function cleanDrawText(str, maxLen = 42) {
   return String(str || '')
-    .replace(/[^a-zA-Z0-9 !?.,-]/g, '')
-    .replace(/:/g, ' -')
+    .replace(/[^a-zA-Z0-9 !?.-]/g, ' ')
+    .replace(/\s+/g, ' ')
     .slice(0, maxLen)
-    .trim();
+    .trim() || 'KikiMooTv Kids';
 }
 
 async function renderJobMp4(job, outDir) {
@@ -81,18 +81,20 @@ async function renderJobMp4(job, outDir) {
   const colors = palettes[script.content_format] || palettes.nursery_rhyme;
   const titleText = cleanDrawText(script.title_working || job.source_title || 'KikiMooTv', 38);
 
-  // Build dynamic per-scene caption overlays
-  const captionFilters = [];
+  const bgBoxes = [];
+  const textDraws = [];
   let tCursor = 0;
   for (let i = 0; i < scenes.length; i += 1) {
     const s = scenes[i];
     const d = Math.max(3, Number(s.duration_seconds) || 4);
     const tEnd = Math.min(duration, tCursor + d);
-    const cap = cleanDrawText(s.caption_text || s.narration_or_lyric || 'Sing & Learn!', 42);
+    const cap = cleanDrawText(s.caption_text || s.narration_or_lyric || 'Sing and Learn!', 42);
     const col = colors[i % colors.length];
-    captionFilters.push(
+    bgBoxes.push(
       `drawbox=x=0:y=0:w=1080:h=1920:color=${col}@0.95:t=fill:enable='between(t,${tCursor},${tEnd})'`,
       `drawbox=x=80:y=560:w=920:h=520:color=white@0.85:t=fill:enable='between(t,${tCursor},${tEnd})'`,
+    );
+    textDraws.push(
       `drawtext=text='${cap}':x=(w-text_w)/2:y=1585:fontsize=42:fontcolor=0x0f172a:enable='between(t,${tCursor},${tEnd})'`,
     );
     tCursor = tEnd;
@@ -100,11 +102,12 @@ async function renderJobMp4(job, outDir) {
 
   const fullFilter = [
     `color=c=${colors[0]}:s=1080x1920:r=30:d=${duration}`,
-    ...captionFilters,
+    ...bgBoxes,
     `drawbox=x=60:y=90:w=520:h=82:color=white@0.94:t=fill`,
     `drawbox=x=60:y=1480:w=960:h=260:color=white@0.94:t=fill`,
     `drawtext=text='KikiMooTv Kids':x=95:y=114:fontsize=38:fontcolor=0x0f172a`,
     `drawtext=text='${titleText}':x=(w-text_w)/2:y=320:fontsize=50:fontcolor=0x0f172a`,
+    ...textDraws,
   ].join(',');
 
   const baseArgs = (vf) => [
@@ -128,8 +131,15 @@ async function renderJobMp4(job, outDir) {
 }
 
 async function main() {
+  if (!WORKER_URL.startsWith('https://') && !WORKER_URL.startsWith('http://')) {
+    throw new Error(`Invalid CLOUDFLARE_WORKER_URL "${WORKER_URL}". Must start with https://`);
+  }
+  const commonHeaders = {
+    'X-Cron-Token': CRON_TOKEN,
+    'User-Agent': 'KikiMooTv-CI-Renderer/1.0',
+  };
   const pendingRes = await fetch(`${WORKER_URL}/api/cron/pending-jobs`, {
-    headers: { 'X-Cron-Token': CRON_TOKEN },
+    headers: commonHeaders,
   });
   if (!pendingRes.ok) {
     throw new Error(`pending-jobs HTTP ${pendingRes.status}: ${await pendingRes.text()}`);
@@ -145,7 +155,7 @@ async function main() {
       const upRes = await fetch(`${WORKER_URL}/api/cron/upload-render?job_id=${encodeURIComponent(job.job_id)}`, {
         method: 'POST',
         headers: {
-          'X-Cron-Token': CRON_TOKEN,
+          ...commonHeaders,
           'Content-Type': 'video/mp4',
         },
         body: mp4Buf,
