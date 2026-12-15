@@ -389,3 +389,72 @@ test('cooldown: Gemini 429 triggers 2-3 min 503 Retry-After and skips repeat cal
   await worker.scheduled({ cron: '*/30 * * * *', scheduledTime: Date.now() }, env, ctx);
   assert.equal(geminiHits, 1);
 });
+
+test('video 429 does not block script production or lock out panel', async () => {
+  const { call } = createMockEnv({ VIDEO_ENGINE: 'gemini_omni' });
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('/v1beta/interactions')) {
+      return new Response('video quota 429', { status: 429 });
+    }
+    if (u.includes('gemini-4-hydrogen:generateContent')) {
+      const text = JSON.stringify(init?.body || '').includes('brief')
+        ? JSON.stringify({
+            hook_pattern_0_3s: 'Wave!',
+            core_educational_theme: 'Counting',
+            emotional_tone: 'happy',
+            bpm_suggestion: 120,
+            color_palette: ['#fff'],
+            pacing_beats: ['a'],
+            trending_keywords: ['kids'],
+            originality_notes: 'original',
+          })
+        : JSON.stringify({
+            title_working: 'Happy Rainbow Song',
+            hook_line: 'Sing!',
+            moral_or_learning_goal: 'Learn colors',
+            music_prompt: 'bright',
+            bpm: 120,
+            scenes: [
+              {
+                scene_index: 1,
+                duration_seconds: 4,
+                narration_or_lyric: 'Red and blue',
+                caption_text: 'Red!',
+                character_ids: ['kiki'],
+                camera_motion: 'zoom',
+                fresh_visual_focus: 'rainbow',
+                visual_prompt: 'rainbow bridge',
+              },
+            ],
+          });
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+  const { csrf_token: csrf } = await login.json();
+
+  const prod = await call('/api/jobs/produce', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ custom_theme: 'Rainbow Song' }),
+  });
+  assert.equal(prod.status, 200);
+  const job = (await prod.json()).job;
+  assert.equal(job.status, 'awaiting_flow_render');
+  assert.ok(job.error_message.includes('HTTP 429'));
+
+  // Explicit render hits separate 503 video cooldown, while /api/state stays responsive
+  const ren = await call(`/api/jobs/${job.job_id}/render`, {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+  });
+  assert.equal(ren.status, 503);
+  assert.equal((await call('/api/state', { headers: { cookie } })).status, 200);
+});

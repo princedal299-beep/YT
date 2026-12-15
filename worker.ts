@@ -159,8 +159,11 @@ class ApiHttpError extends Error {
   }
 }
 
-async function getActiveCooldown(db: D1Database): Promise<{ until_ms: number; reason: string; remaining_sec: number } | null> {
-  const row = await kvGet<{ until_ms?: number; reason?: string } | null>(db, 'api_cooldown', null);
+async function getActiveCooldown(
+  db: D1Database,
+  kvKey = 'api_cooldown',
+): Promise<{ until_ms: number; reason: string; remaining_sec: number } | null> {
+  const row = await kvGet<{ until_ms?: number; reason?: string } | null>(db, kvKey, null);
   if (!row || !row.until_ms || row.until_ms <= Date.now()) return null;
   return {
     until_ms: row.until_ms,
@@ -169,15 +172,20 @@ async function getActiveCooldown(db: D1Database): Promise<{ until_ms: number; re
   };
 }
 
-async function activateCooldown(db: D1Database, reason: string, seconds = COOLDOWN_DEFAULT_SEC): Promise<number> {
+async function activateCooldown(
+  db: D1Database,
+  reason: string,
+  seconds = COOLDOWN_DEFAULT_SEC,
+  kvKey = 'api_cooldown',
+): Promise<number> {
   const clampedSec = Math.max(120, Math.min(180, Math.round(seconds)));
   const untilMs = Date.now() + clampedSec * 1000;
-  await kvSet(db, 'api_cooldown', { until_ms: untilMs, reason: reason.slice(0, 220) });
+  await kvSet(db, kvKey, { until_ms: untilMs, reason: reason.slice(0, 220) });
   return clampedSec;
 }
 
-async function assertNoApiCooldown(db: D1Database): Promise<void> {
-  const active = await getActiveCooldown(db);
+async function assertNoApiCooldown(db: D1Database, kvKey = 'api_cooldown'): Promise<void> {
+  const active = await getActiveCooldown(db, kvKey);
   if (active) {
     throw new ApiHttpError(
       503,
@@ -743,7 +751,7 @@ async function renderOmniVideoToR2(
 ): Promise<string | null> {
   const apiKey = env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
-  await assertNoApiCooldown(env.DB);
+  await assertNoApiCooldown(env.DB, 'video_cooldown');
 
   const duration = Math.max(8, Math.min(15, Math.round(script.total_target_seconds || 15)));
   const slice = duration / Math.max(1, script.scenes.length);
@@ -771,7 +779,7 @@ async function renderOmniVideoToR2(
     }),
   });
   if (resp.status === 429 || resp.status === 503) {
-    const waitSec = await activateCooldown(env.DB, `Gemini Omni HTTP ${resp.status}`, COOLDOWN_DEFAULT_SEC);
+    const waitSec = await activateCooldown(env.DB, `Gemini Omni HTTP ${resp.status}`, COOLDOWN_DEFAULT_SEC, 'video_cooldown');
     throw new ApiHttpError(
       503,
       `Video generator busy (HTTP ${resp.status}). Waiting ${waitSec}s (~2.5 min) before retry.`,
@@ -1291,14 +1299,19 @@ async function produceJobD1(
   };
 
   let r2Key: string | null = null;
+  let renderNote: string | null = null;
   if (qaReport.passed && settings.video_engine === 'gemini_omni') {
-    r2Key = await renderOmniVideoToR2(env, jobId, script);
+    try {
+      r2Key = await renderOmniVideoToR2(env, jobId, script);
+    } catch (err) {
+      renderNote = err instanceof Error ? err.message : 'Video generator busy — retry Render MP4 later or upload custom .mp4';
+    }
   }
 
   const now = new Date().toISOString();
   const status: ProductionJob['status'] = !qaReport.passed
     ? 'qa_failed'
-    : settings.video_engine === 'flow_hybrid'
+    : !r2Key || settings.video_engine === 'flow_hybrid'
       ? 'awaiting_flow_render'
       : settings.human_approval_required
         ? 'awaiting_human_approval'
@@ -1326,7 +1339,7 @@ async function produceJobD1(
     youtube_video_id: null,
     scheduled_publish_at: null,
     published_at: null,
-    error_message: qaReport.passed ? null : qaReport.reasons.join('; '),
+    error_message: !qaReport.passed ? qaReport.reasons.join('; ') : renderNote,
     rendered_video_path: r2Key,
     render_engine_used: r2Key ? 'gemini_omni' : settings.video_engine === 'flow_hybrid' ? 'flow_hybrid' : null,
     upload_mode: null,
