@@ -118,6 +118,12 @@ const VALID_FORMATS: ContentFormat[] = [
   'interactive_quiz',
   'bedtime_lullaby',
 ];
+const DEFAULT_FORMAT_WEIGHTS: Record<ContentFormat, number> = {
+  nursery_rhyme: 1,
+  moral_story: 1,
+  interactive_quiz: 1,
+  bedtime_lullaby: 1,
+};
 const STRICT_TRADEMARK_BRANDS = [
   'cocomelon',
   'jj',
@@ -620,18 +626,56 @@ function parseRssXml(xml: string, ch: ChannelSource): TrendCandidate[] {
   return out;
 }
 
+async function discoverGeminiGenerateModels(db: D1Database, apiKey: string): Promise<string[]> {
+  const cached = await kvGet<{ fetched_at_ms?: number; models?: string[] } | null>(db, 'discovered_gemini_models', null);
+  if (cached?.models?.length && cached.fetched_at_ms && Date.now() - cached.fetched_at_ms < 6 * 3_600_000) {
+    return cached.models;
+  }
+  const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100', {
+    headers: { 'x-goog-api-key': apiKey },
+  });
+  if (!resp.ok) return [];
+  const data = (await resp.json().catch(() => ({}))) as {
+    models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+  };
+  const found = (data.models ?? [])
+    .filter((m) => (m.supportedGenerationMethods ?? []).includes('generateContent'))
+    .map((m) => String(m.name ?? '').replace(/^models\//, '').trim())
+    .filter(
+      (id) =>
+        id.startsWith('gemini-') &&
+        !/(omni|lyria|antigravity|deep-research|nano-banana|embedding|tts|image|transcribe|robotics|computer-use|aqa)/i.test(id),
+    );
+  if (found.length > 0) {
+    await kvSet(db, 'discovered_gemini_models', { fetched_at_ms: Date.now(), models: found });
+  }
+  return found;
+}
+
 async function callGeminiJson<T>(
   db: D1Database,
   apiKey: string,
-  model: string,
+  models: string | string[],
   prompt: string,
   schema: Record<string, unknown>,
 ): Promise<T> {
   await assertNoApiCooldown(db);
-  const tryModels = model === 'gemini-2.5-flash' ? [model] : [model, 'gemini-2.5-flash'];
+  const queue = Array.from(
+    new Set(
+      (Array.isArray(models) ? models : [models, 'gemini-4-neon', 'gemini-3.5-flash-lite']).filter(Boolean),
+    ),
+  );
+  const tried = new Set<string>();
+  let discoveredMerged = false;
   let lastErrMsg = 'Gemini API request failed';
+  let sawRateLimit = false;
+  let retryAfterHint = COOLDOWN_DEFAULT_SEC;
 
-  for (const activeModel of tryModels) {
+  while (queue.length > 0) {
+    const activeModel = queue.shift()!;
+    if (tried.has(activeModel)) continue;
+    tried.add(activeModel);
+
     const resp = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`,
       {
@@ -650,34 +694,45 @@ async function callGeminiJson<T>(
       },
     );
     if (resp.status === 429 || resp.status === 503) {
+      sawRateLimit = true;
       const retryHdr = Number.parseInt(resp.headers.get('retry-after') ?? '', 10);
-      const waitSec = await activateCooldown(
-        db,
-        `Gemini API HTTP ${resp.status} rate/capacity limit`,
-        Number.isFinite(retryHdr) && retryHdr >= 120 && retryHdr <= 180 ? retryHdr : COOLDOWN_DEFAULT_SEC,
-      );
-      throw new ApiHttpError(
-        503,
-        `Gemini service unavailable/rate-limited (HTTP ${resp.status}). Waiting ${waitSec}s (~2.5 min) before retry.`,
-        waitSec,
-      );
-    }
-    if (resp.status === 404 && activeModel !== 'gemini-2.5-flash') {
-      continue;
-    }
-    if (!resp.ok) {
+      if (Number.isFinite(retryHdr) && retryHdr >= 120 && retryHdr <= 180) {
+        retryAfterHint = retryHdr;
+      }
+      lastErrMsg = `Model ${activeModel} returned HTTP ${resp.status}`;
+    } else if (resp.status === 404 || resp.status === 400) {
+      const errTxt = (await resp.text().catch(() => '')).slice(0, 220);
+      lastErrMsg = `${activeModel} HTTP ${resp.status}: ${errTxt || 'unavailable'}`;
+    } else if (!resp.ok) {
       const errTxt = (await resp.text().catch(() => '')).slice(0, 260);
-      lastErrMsg = `Gemini API HTTP ${resp.status}: ${errTxt || 'upstream error'}`;
-      throw new ApiHttpError(502, lastErrMsg);
+      throw new ApiHttpError(502, `Gemini API HTTP ${resp.status}: ${errTxt || 'upstream error'}`);
+    } else {
+      const data = (await resp.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      let raw = (data.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}').trim();
+      if (raw.startsWith('```')) {
+        raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+      }
+      return JSON.parse(raw || '{}') as T;
     }
-    const data = (await resp.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    let raw = (data.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}').trim();
-    if (raw.startsWith('```')) {
-      raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+
+    if (queue.length === 0 && !discoveredMerged) {
+      discoveredMerged = true;
+      const liveModels = await discoverGeminiGenerateModels(db, apiKey).catch(() => []);
+      for (const m of liveModels) {
+        if (!tried.has(m)) queue.push(m);
+      }
     }
-    return JSON.parse(raw || '{}') as T;
+  }
+
+  if (sawRateLimit) {
+    const waitSec = await activateCooldown(db, `All task models rate-limited (${Array.from(tried).join(', ')})`, retryAfterHint);
+    throw new ApiHttpError(
+      503,
+      `Gemini models busy/rate-limited. Waiting ${waitSec}s (~2.5 min) before automatic retry.`,
+      waitSec,
+    );
   }
   throw new ApiHttpError(502, lastErrMsg);
 }
@@ -760,33 +815,64 @@ async function renderOmniVideoToR2(
     ...script.scenes.map((s, i) => `[${Math.round(i * slice)}-${Math.round((i + 1) * slice)}s] ${s.visual_prompt}`),
   ].join('\n');
 
-  const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify({
-      model: 'gemini-omni-1.2-flash',
-      input: [{ type: 'text', text: prompt }],
-      response_format: {
-        type: 'video',
-        delivery: 'uri',
-        aspect_ratio: '9:16',
-        duration: `${duration}s`,
-        resolution: '720p',
-      },
-    }),
-  });
-  if (resp.status === 429 || resp.status === 503) {
-    const waitSec = await activateCooldown(env.DB, `Gemini Omni HTTP ${resp.status}`, COOLDOWN_DEFAULT_SEC, 'video_cooldown');
-    throw new ApiHttpError(
-      503,
-      `Video generator busy (HTTP ${resp.status}). Waiting ${waitSec}s (~2.5 min) before retry.`,
-      waitSec,
-    );
+  const videoModels = ['gemini-omni-1.2-flash', 'gemini-omni-1.1-flash', 'gemini-omni-flash-preview'];
+  const endpoints = [
+    'https://generativelanguage.googleapis.com/v1/interactions',
+    'https://generativelanguage.googleapis.com/v1beta/interactions',
+  ];
+  let okResp: Response | null = null;
+  let lastRateErr = '';
+  let sawRateLimit = false;
+
+  for (const vModel of videoModels) {
+    for (const endpoint of endpoints) {
+      const r = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          model: vModel,
+          input: [{ type: 'text', text: prompt }],
+          response_format: {
+            type: 'video',
+            delivery: 'uri',
+            aspect_ratio: '9:16',
+            duration: `${duration}s`,
+            resolution: '720p',
+          },
+        }),
+      });
+      if (r.ok) {
+        okResp = r;
+        break;
+      }
+      if (r.status === 429 || r.status === 503) {
+        sawRateLimit = true;
+        lastRateErr = (await r.text().catch(() => '')).slice(0, 220);
+        break; // Move to next video model rather than retrying same busy model on v1beta
+      }
+      if (r.status !== 404) break;
+    }
+    if (okResp) break;
   }
-  if (!resp.ok) return null;
+
+  if (!okResp) {
+    if (sawRateLimit) {
+      const isZeroQuota = /limit\s*[:=]\s*0|billing/i.test(lastRateErr);
+      const waitSec = await activateCooldown(env.DB, 'Gemini Omni models busy (429/503)', COOLDOWN_DEFAULT_SEC, 'video_cooldown');
+      throw new ApiHttpError(
+        503,
+        isZeroQuota
+          ? 'Gemini API key has 0 video quota across Omni video models — enable Google AI Studio billing, switch to flow_hybrid, or upload .mp4 manually.'
+          : `Video generators busy (HTTP 429 across Omni 1.2/1.1/preview). Waiting ${waitSec}s (~2.5 min) before retry.`,
+        waitSec,
+      );
+    }
+    return null;
+  }
+  const resp = okResp;
   const payload = (await resp.json()) as {
     output_video?: { uri?: string; data?: string };
   };
@@ -927,6 +1013,63 @@ async function uploadR2JobToYouTube(
   return { youtubeVideoId: uploaded.id, uploadMode: 'youtube_live' };
 }
 
+async function runBatchChunked(db: D1Database, stmts: D1PreparedStatement[], size = 50): Promise<void> {
+  for (let i = 0; i < stmts.length; i += size) {
+    await db.batch(stmts.slice(i, i + size));
+  }
+}
+
+async function saveJobD1(db: D1Database, job: ProductionJob): Promise<void> {
+  await db
+    .prepare(
+      'INSERT OR REPLACE INTO production_jobs (job_id, source_video_id, source_title, status, content_format, youtube_video_id, scheduled_publish_at, published_at, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    .bind(
+      job.job_id,
+      job.source_video_id,
+      job.source_title,
+      job.status,
+      job.script?.content_format ?? job.brief?.target_format ?? 'nursery_rhyme',
+      job.youtube_video_id,
+      job.scheduled_publish_at,
+      job.published_at,
+      JSON.stringify(job),
+      job.created_at,
+      job.updated_at,
+    )
+    .run();
+}
+
+async function publishOrScheduleJobD1(
+  env: Env,
+  job: ProductionJob,
+  settings: PipelineRuntimeSettings,
+  targetSlot: string | null,
+): Promise<ProductionJob> {
+  await checkQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+  if (!job.rendered_video_path && job.script && !envBool(env.DRY_RUN, false)) {
+    const rendered = await renderOmniVideoToR2(env, job.job_id, job.script);
+    if (rendered) {
+      job.rendered_video_path = rendered;
+      job.render_engine_used = 'gemini_omni';
+    }
+  }
+  const up = await uploadR2JobToYouTube(env, job, targetSlot, settings.default_language);
+  if (up.uploadMode === 'youtube_live') {
+    await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+  }
+  const nowIso = new Date().toISOString();
+  job.youtube_video_id = up.youtubeVideoId;
+  job.upload_mode = up.uploadMode;
+  job.status = targetSlot ? 'scheduled' : 'published';
+  if (targetSlot) job.scheduled_publish_at = targetSlot;
+  else job.published_at = nowIso;
+  job.error_message = null;
+  job.updated_at = nowIso;
+  await saveJobD1(env.DB, job);
+  return job;
+}
+
 async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') {
   if (trigger === 'cron') {
     const last = await kvGet<string | null>(env.DB, 'last_scouted_at', null);
@@ -1026,9 +1169,7 @@ async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') 
       ),
     );
   }
-  for (let i = 0; i < upsertStmts.length; i += 50) {
-    await env.DB.batch(upsertStmts.slice(i, i + 50));
-  }
+  await runBatchChunked(env.DB, upsertStmts);
 
   const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
   await rebalanceBatchesD1(env.DB, Math.max(1, settings.videos_per_day || 6));
@@ -1057,9 +1198,7 @@ async function rebalanceBatchesD1(db: D1Database, batchSize: number): Promise<vo
       .prepare('UPDATE trending_items SET batch_number = ?, queue_status = ? WHERE video_id = ?')
       .bind(bNum, bNum === 1 ? 'in_batch' : 'queued', r.video_id);
   });
-  for (let i = 0; i < stmts.length; i += 50) {
-    await db.batch(stmts.slice(i, i + 50));
-  }
+  await runBatchChunked(db, stmts);
 }
 
 async function computeNextSlotUtcD1(db: D1Database, intervalHours: number): Promise<string> {
@@ -1175,11 +1314,17 @@ async function produceJobD1(
   );
   const fmt = requestedFormat && VALID_FORMATS.includes(requestedFormat) ? requestedFormat : 'nursery_rhyme';
 
-  const textModel = env.GEMINI_TEXT_MODEL?.trim() || 'gemini-4-hydrogen';
+  // Distinct verified model chains per task so one model never gets overloaded
+  const briefModels = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.8-flash'];
+  const scriptModels = [
+    env.GEMINI_TEXT_MODEL?.trim() || 'gemini-4-hydrogen',
+    'gemini-4-neon',
+    'gemini-4-carbon',
+  ];
   const briefData = await callGeminiJson<Record<string, unknown>>(
     env.DB,
     apiKey,
-    textModel,
+    briefModels,
     `Deconstruct trending kids video "${cand.title}" into an original ${fmt} brief in world "${seed.world}" with angle "${seed.learning_angle}". Never copy third-party IP.`,
     {
       type: 'OBJECT',
@@ -1215,7 +1360,7 @@ async function produceJobD1(
   const scriptData = await callGeminiJson<Record<string, unknown>>(
     env.DB,
     apiKey,
-    textModel,
+    scriptModels,
     `Write a 4-scene 16s KikiMooTv kids Short script in "${seed.world}" with ${seed.lead_character_id} and ${seed.secondary_character_id}. Theme: ${brief.core_educational_theme}.`,
     {
       type: 'OBJECT',
@@ -1347,23 +1492,7 @@ async function produceJobD1(
     updated_at: now,
   };
 
-  await env.DB.prepare(
-    'INSERT OR REPLACE INTO production_jobs (job_id, source_video_id, source_title, status, content_format, youtube_video_id, scheduled_publish_at, published_at, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-  )
-    .bind(
-      job.job_id,
-      job.source_video_id,
-      job.source_title,
-      job.status,
-      fmt,
-      null,
-      null,
-      null,
-      JSON.stringify(job),
-      now,
-      now,
-    )
-    .run();
+  await saveJobD1(env.DB, job);
 
   await env.DB.prepare(
     "UPDATE trending_items SET processed = 1, queue_status = 'produced', produced_job_id = ?, batch_number = NULL WHERE video_id = ?",
@@ -1594,12 +1723,7 @@ export default {
       ] = await Promise.all([
         kvGet(env.DB, 'settings', getDefaultSettings(env)),
         kvGet(env.DB, 'channels', defaultChannelsConfig.channels),
-        kvGet(env.DB, 'format_weights', {
-          nursery_rhyme: 1,
-          moral_story: 1,
-          interactive_quiz: 1,
-          bedtime_lullaby: 1,
-        }),
+        kvGet(env.DB, 'format_weights', DEFAULT_FORMAT_WEIGHTS),
         kvGet<string | null>(env.DB, 'last_scouted_at', null),
         getActiveCooldown(env.DB),
         env.DB.prepare('SELECT payload_json FROM production_jobs ORDER BY created_at DESC LIMIT 60').all<{ payload_json: string }>(),
@@ -1937,26 +2061,14 @@ export default {
       };
       if (mode === 'schedule' || mode === 'publish_now') {
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
-        await checkQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
         const targetTime =
           mode === 'schedule'
             ? publishAt || (await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours))
             : null;
-        const up = await uploadR2JobToYouTube(env, job, targetTime, settings.default_language);
-        if (up.uploadMode === 'youtube_live') {
-          await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
-        }
-        job.youtube_video_id = up.youtubeVideoId;
-        job.upload_mode = up.uploadMode;
-        job.status = targetTime ? 'scheduled' : 'published';
-        if (targetTime) job.scheduled_publish_at = targetTime;
-        else job.published_at = now;
+        await publishOrScheduleJobD1(env, job, settings, targetTime);
+      } else {
+        await saveJobD1(env.DB, job);
       }
-      await env.DB.prepare(
-        'INSERT OR REPLACE INTO production_jobs (job_id, source_video_id, source_title, status, content_format, youtube_video_id, scheduled_publish_at, published_at, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      )
-        .bind(job.job_id, job.source_video_id, job.source_title, job.status, job.script?.content_format ?? 'nursery_rhyme', job.youtube_video_id, job.scheduled_publish_at, job.published_at, JSON.stringify(job), now, now)
-        .run();
       return jsonResponse({ job });
     }
 
@@ -1968,7 +2080,6 @@ export default {
         : await env.DB.prepare("SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY created_at ASC LIMIT 1").first<{ payload_json: string }>();
       if (!row) return jsonResponse({ error: 'No ready Short found.' }, 404);
       const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
-      await checkQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
       const job = JSON.parse(row.payload_json) as ProductionJob;
       const mode = body.mode === 'publish_now' ? 'publish_now' : 'schedule';
       const customAt = typeof body.publish_at === 'string' ? normalizeScheduleIso(body.publish_at) : null;
@@ -1976,26 +2087,7 @@ export default {
         mode === 'publish_now'
           ? null
           : customAt || (await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours));
-      if (!job.rendered_video_path && job.script && !envBool(env.DRY_RUN, false)) {
-        const rendered = await renderOmniVideoToR2(env, job.job_id, job.script);
-        if (rendered) {
-          job.rendered_video_path = rendered;
-          job.render_engine_used = 'gemini_omni';
-        }
-      }
-      const up = await uploadR2JobToYouTube(env, job, targetAt, settings.default_language);
-      if (up.uploadMode === 'youtube_live') {
-        await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
-      }
-      job.youtube_video_id = up.youtubeVideoId;
-      job.upload_mode = up.uploadMode;
-      job.status = targetAt ? 'scheduled' : 'published';
-      if (targetAt) job.scheduled_publish_at = targetAt;
-      else job.published_at = new Date().toISOString();
-      job.updated_at = new Date().toISOString();
-      await env.DB.prepare('UPDATE production_jobs SET status = ?, youtube_video_id = ?, scheduled_publish_at = ?, published_at = ?, payload_json = ?, updated_at = ? WHERE job_id = ?')
-        .bind(job.status, job.youtube_video_id, job.scheduled_publish_at, job.published_at, JSON.stringify(job), job.updated_at, job.job_id)
-        .run();
+      await publishOrScheduleJobD1(env, job, settings, targetAt);
       return jsonResponse({ job });
     }
 
@@ -2235,10 +2327,7 @@ export default {
       const avgPct = Math.max(0, Math.min(200, Number(body.avg_view_percentage) || 0));
       const vvs = Math.max(0, Math.min(100, Number(body.viewed_vs_swiped_rate) || 0));
       const weights = await kvGet<Record<ContentFormat, number>>(env.DB, 'format_weights', {
-        nursery_rhyme: 1,
-        moral_story: 1,
-        interactive_quiz: 1,
-        bedtime_lullaby: 1,
+        ...DEFAULT_FORMAT_WEIGHTS,
       });
       const delta = avgPct >= 75 && vvs >= 65 ? 0.12 : avgPct < 45 ? -0.08 : 0.03;
       const nextWeight = Number(Math.max(0.4, Math.min(2.5, (weights[fmt] ?? 1) + delta)).toFixed(2));
@@ -2323,9 +2412,7 @@ export default {
         if (job.status === 'awaiting_flow_render') job.status = 'ready_to_publish';
       }
       job.updated_at = new Date().toISOString();
-      await env.DB.prepare('UPDATE production_jobs SET status = ?, payload_json = ?, updated_at = ? WHERE job_id = ?')
-        .bind(job.status, JSON.stringify(job), job.updated_at, jobId)
-        .run();
+      await saveJobD1(env.DB, job);
       return jsonResponse({ job });
     }
 
@@ -2364,40 +2451,81 @@ export default {
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
         console.log(JSON.stringify({ message: 'cron tick started', cron: controller.cron }));
 
+        // 1. Autonomous 24/7 trend scout
         if (settings.autonomous_scraper_enabled) {
           await runScoutD1(env, 'cron');
         }
+
+        // 2. Auto-produce fresh scripts whenever buffer is below target_buffer_size
         if (settings.auto_produce_enabled && env.GEMINI_API_KEY?.trim()) {
-          const rows = await env.DB.prepare('SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 1').all<TrendCandidate>();
-          for (const c of rows.results) {
-            await produceJobD1(env, c);
+          const activeCountRow = await env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM production_jobs WHERE status IN ('awaiting_flow_render', 'awaiting_human_approval', 'ready_to_publish', 'scheduled')",
+          ).first<{ n: number }>();
+          const activeCount = Number(activeCountRow?.n ?? 0);
+          if (activeCount < (settings.target_buffer_size || 18)) {
+            const rows = await env.DB.prepare('SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 1').all<TrendCandidate>();
+            for (const c of rows.results) {
+              await produceJobD1(env, c);
+            }
           }
         }
-        if (!settings.human_approval_required && controller.cron === '0 */4 * * *') {
-          const ready = await env.DB.prepare("SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY created_at ASC LIMIT 1").first<{ payload_json: string }>();
-          if (ready) {
-            await checkQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
-            const job = JSON.parse(ready.payload_json) as ProductionJob;
-            const slot = settings.use_pre_scheduled_publish_at
-              ? await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours)
-              : null;
-            const up = await uploadR2JobToYouTube(env, job, slot, settings.default_language);
-            if (up.uploadMode === 'youtube_live') {
-              await consumeQuotaD1(env.DB, settings.youtube_daily_quota_limit, 1600);
+
+        // 3. Auto-retry rendering 1 pending job when video cooldown is clear
+        if (settings.video_engine === 'gemini_omni' && env.GEMINI_API_KEY?.trim()) {
+          const videoCd = await getActiveCooldown(env.DB, 'video_cooldown');
+          if (!videoCd) {
+            const pending = await env.DB.prepare(
+              "SELECT payload_json FROM production_jobs WHERE status = 'awaiting_flow_render' ORDER BY created_at ASC LIMIT 1",
+            ).first<{ payload_json: string }>();
+            if (pending) {
+              const pJob = JSON.parse(pending.payload_json) as ProductionJob;
+              if (pJob.script) {
+                try {
+                  const key = await renderOmniVideoToR2(env, pJob.job_id, pJob.script);
+                  if (key) {
+                    pJob.rendered_video_path = key;
+                    pJob.render_engine_used = 'gemini_omni';
+                    pJob.error_message = null;
+                    pJob.status = settings.human_approval_required ? 'awaiting_human_approval' : 'ready_to_publish';
+                    pJob.updated_at = new Date().toISOString();
+                    await saveJobD1(env.DB, pJob);
+                  }
+                } catch (err) {
+                  console.log(JSON.stringify({ message: 'cron render deferred', job_id: pJob.job_id, reason: err instanceof Error ? err.message : 'busy' }));
+                }
+              }
             }
-            job.youtube_video_id = up.youtubeVideoId;
-            job.upload_mode = up.uploadMode;
-            if (slot) {
-              job.scheduled_publish_at = slot;
-              job.status = 'scheduled';
-            } else {
-              job.published_at = new Date().toISOString();
-              job.status = 'published';
+          }
+        }
+
+        // 4. Fully automated 4-hour broadcast scheduler: keeps upcoming queue pre-scheduled in YouTube
+        if (!settings.human_approval_required) {
+          const nowIso = new Date().toISOString();
+          const upcomingRow = await env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM production_jobs WHERE status = 'scheduled' AND scheduled_publish_at > ?",
+          )
+            .bind(nowIso)
+            .first<{ n: number }>();
+          const targetScheduled = Math.min(Math.max(2, settings.videos_per_day || 6), 4);
+          let futureScheduledCount = Number(upcomingRow?.n ?? 0);
+
+          if (futureScheduledCount < targetScheduled) {
+            const readyRows = await env.DB.prepare(
+              "SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY created_at ASC LIMIT 2",
+            ).all<{ payload_json: string }>();
+            for (const row of readyRows.results) {
+              if (futureScheduledCount >= targetScheduled) break;
+              const job = JSON.parse(row.payload_json) as ProductionJob;
+              if (!job.rendered_video_path && !envBool(env.DRY_RUN, false)) continue;
+              try {
+                const slot = await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours);
+                await publishOrScheduleJobD1(env, job, settings, slot);
+                futureScheduledCount += 1;
+              } catch (err) {
+                console.log(JSON.stringify({ message: 'cron auto-schedule skipped', job_id: job.job_id, reason: err instanceof Error ? err.message : 'failed' }));
+                break;
+              }
             }
-            job.updated_at = new Date().toISOString();
-            await env.DB.prepare('UPDATE production_jobs SET status = ?, youtube_video_id = ?, scheduled_publish_at = ?, published_at = ?, payload_json = ?, updated_at = ? WHERE job_id = ?')
-              .bind(job.status, job.youtube_video_id, job.scheduled_publish_at, job.published_at, JSON.stringify(job), job.updated_at, job.job_id)
-              .run();
           }
         }
         await pruneD1(env);

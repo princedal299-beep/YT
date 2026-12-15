@@ -60,9 +60,14 @@ function createMockEnv(overrides = {}) {
     VIDEO_ENGINE: 'flow_hybrid',
     ...overrides,
   };
+  const pendingWaitUntil = [];
   const ctx = {
     waitUntil(p) {
+      pendingWaitUntil.push(p);
       return p;
+    },
+    async flush() {
+      await Promise.all(pendingWaitUntil.splice(0));
     },
     passThroughOnException() {},
   };
@@ -169,43 +174,74 @@ test('pipeline: scout, state quota self-heal, produce fallback, custom chunked u
         { status: 200 },
       );
     }
-    if (u.includes('gemini-4-hydrogen')) {
-      return new Response('model unavailable', { status: 404 });
+    if (u.includes('gemini-3.5-flash-lite:generateContent') && JSON.stringify(init?.body || '').includes('brief')) {
+      return new Response('rate limit on lite', { status: 429 });
     }
-    if (u.includes('gemini-2.5-flash:generateContent')) {
-      const text = u && JSON.stringify(init?.body || '').includes('brief')
-        ? JSON.stringify({
-            hook_pattern_0_3s: 'Wave!',
-            core_educational_theme: 'Counting 1-5',
-            emotional_tone: 'happy',
-            bpm_suggestion: 120,
-            color_palette: ['#fff'],
-            pacing_beats: ['intro'],
-            trending_keywords: ['kids'],
-            originality_notes: 'original',
-          })
-        : JSON.stringify({
-            title_working: 'Starry Bunny Hop',
-            hook_line: 'Hop!',
-            moral_or_learning_goal: 'Count stars',
-            music_prompt: 'joyful',
-            bpm: 120,
-            scenes: [
-              {
-                scene_index: 1,
-                duration_seconds: 4,
-                narration_or_lyric: 'One',
-                caption_text: 'One',
-                character_ids: ['kiki'],
-                camera_motion: 'pan',
-                fresh_visual_focus: 'star',
-                visual_prompt: 'cute bunny',
+    if (
+      u.includes('gemini-3.5-flash:generateContent') &&
+      JSON.stringify(init?.body || '').includes('brief')
+    ) {
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      hook_pattern_0_3s: 'Wave!',
+                      core_educational_theme: 'Counting 1-5',
+                      emotional_tone: 'happy',
+                      bpm_suggestion: 120,
+                      color_palette: ['#fff'],
+                      pacing_beats: ['intro'],
+                      trending_keywords: ['kids'],
+                      originality_notes: 'original',
+                    }),
+                  },
+                ],
               },
-            ],
-          });
-      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), {
-        status: 200,
-      });
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.includes('gemini-4-hydrogen:generateContent') || u.includes('gemini-4-neon:generateContent')) {
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      title_working: 'Starry Bunny Hop',
+                      hook_line: 'Hop!',
+                      moral_or_learning_goal: 'Count stars',
+                      music_prompt: 'joyful',
+                      bpm: 120,
+                      scenes: [
+                        {
+                          scene_index: 1,
+                          duration_seconds: 4,
+                          narration_or_lyric: 'One',
+                          caption_text: 'One',
+                          character_ids: ['kiki'],
+                          camera_motion: 'pan',
+                          fresh_visual_focus: 'star',
+                          visual_prompt: 'cute bunny',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
     }
     if (u.includes('oauth2.googleapis.com/token')) {
       return new Response(JSON.stringify({ access_token: 'yt-access' }), { status: 200 });
@@ -354,7 +390,8 @@ test('cooldown: Gemini 429 triggers 2-3 min 503 Retry-After and skips repeat cal
   const { env, ctx, call } = createMockEnv();
   let geminiHits = 0;
   globalThis.fetch = async (url) => {
-    if (String(url).includes('generativelanguage.googleapis.com')) {
+    const u = String(url);
+    if (u.includes(':generateContent')) {
       geminiHits += 1;
       return new Response('rate limited', { status: 429, headers: { 'retry-after': '150' } });
     }
@@ -376,7 +413,8 @@ test('cooldown: Gemini 429 triggers 2-3 min 503 Retry-After and skips repeat cal
   assert.equal(r1.status, 503);
   const retryAfter = Number(r1.headers.get('retry-after'));
   assert.ok(retryAfter >= 120 && retryAfter <= 180);
-  assert.equal(geminiHits, 1);
+  // Multi-model chain tries 3 distinct models before entering 2.5-min cooldown
+  assert.equal(geminiHits, 3);
 
   const r2 = await call('/api/jobs/produce', {
     method: 'POST',
@@ -384,20 +422,21 @@ test('cooldown: Gemini 429 triggers 2-3 min 503 Retry-After and skips repeat cal
     body: JSON.stringify({ custom_theme: 'Second Attempt' }),
   });
   assert.equal(r2.status, 503);
-  assert.equal(geminiHits, 1);
+  assert.equal(geminiHits, 3);
 
   await worker.scheduled({ cron: '*/30 * * * *', scheduledTime: Date.now() }, env, ctx);
-  assert.equal(geminiHits, 1);
+  await ctx.flush();
+  assert.equal(geminiHits, 3);
 });
 
 test('video 429 does not block script production or lock out panel', async () => {
   const { call } = createMockEnv({ VIDEO_ENGINE: 'gemini_omni' });
   globalThis.fetch = async (url, init) => {
     const u = String(url);
-    if (u.includes('/v1beta/interactions')) {
+    if (u.includes('/interactions')) {
       return new Response('video quota 429', { status: 429 });
     }
-    if (u.includes('gemini-4-hydrogen:generateContent')) {
+    if (u.includes(':generateContent')) {
       const text = JSON.stringify(init?.body || '').includes('brief')
         ? JSON.stringify({
             hook_pattern_0_3s: 'Wave!',
@@ -450,11 +489,128 @@ test('video 429 does not block script production or lock out panel', async () =>
   assert.equal(job.status, 'awaiting_flow_render');
   assert.ok(job.error_message.includes('HTTP 429'));
 
-  // Explicit render hits separate 503 video cooldown, while /api/state stays responsive
   const ren = await call(`/api/jobs/${job.job_id}/render`, {
     method: 'POST',
     headers: { cookie, 'x-csrf-token': csrf },
   });
   assert.equal(ren.status, 503);
   assert.equal((await call('/api/state', { headers: { cookie } })).status, 200);
+});
+
+test('cron automates 4-hour broadcast slots and pre-schedules queue hands-free', async () => {
+  const { env, ctx, sqlite, call } = createMockEnv({ VIDEO_ENGINE: 'flow_hybrid' });
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('oauth2.googleapis.com/token')) {
+      return new Response(JSON.stringify({ access_token: 'yt-tok' }), { status: 200 });
+    }
+    if (u.includes('upload/youtube/v3/videos')) {
+      return new Response('{}', { status: 200, headers: { location: 'https://upload.yt.test/cron' } });
+    }
+    if (u === 'https://upload.yt.test/cron') {
+      assert.ok(init.body instanceof ArrayBuffer);
+      return new Response(JSON.stringify({ id: 'yt_auto_' + Math.random().toString(36).slice(2, 7) }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+  const { csrf_token: csrf } = await login.json();
+
+  const mp4 = Buffer.alloc(4096, 3);
+  mp4.write('ftypmp42', 4, 'ascii');
+  for (const t of ['Auto Short 1', 'Auto Short 2']) {
+    const r = await call(`/api/jobs/upload-custom?title=${encodeURIComponent(t)}&content_format=nursery_rhyme&mode=queue_only`, {
+      method: 'POST',
+      headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'video/mp4' },
+      body: mp4,
+    });
+    assert.equal(r.status, 200);
+  }
+
+  // Trigger 30-min cron: must automatically upload & schedule both into sequential 4-hour slots!
+  await worker.scheduled({ cron: '*/30 * * * *', scheduledTime: Date.now() }, env, ctx);
+  await ctx.flush();
+
+  const scheduled = sqlite
+    .prepare("SELECT scheduled_publish_at, youtube_video_id FROM production_jobs WHERE status = 'scheduled' ORDER BY scheduled_publish_at ASC")
+    .all();
+  assert.equal(scheduled.length, 2);
+  assert.ok(scheduled[0].youtube_video_id.startsWith('yt_auto_'));
+  assert.ok(scheduled[1].youtube_video_id.startsWith('yt_auto_'));
+  const gapHours = (Date.parse(scheduled[1].scheduled_publish_at) - Date.parse(scheduled[0].scheduled_publish_at)) / 3600_000;
+  assert.equal(gapHours, 4);
+});
+
+test('auto-discovers live Gemini models when preset model IDs return 404', async () => {
+  const { call } = createMockEnv({ VIDEO_ENGINE: 'flow_hybrid' });
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('/v1beta/models?pageSize=100')) {
+      return new Response(
+        JSON.stringify({
+          models: [
+            { name: 'models/gemini-live-discovered-flash', supportedGenerationMethods: ['generateContent'] },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.includes('gemini-live-discovered-flash:generateContent')) {
+      const text = JSON.stringify(init?.body || '').includes('brief')
+        ? JSON.stringify({
+            hook_pattern_0_3s: 'Wave!',
+            core_educational_theme: 'Counting',
+            emotional_tone: 'happy',
+            bpm_suggestion: 120,
+            color_palette: ['#fff'],
+            pacing_beats: ['a'],
+            trending_keywords: ['kids'],
+            originality_notes: 'original',
+          })
+        : JSON.stringify({
+            title_working: 'Auto Discovered Short',
+            hook_line: 'Sing!',
+            moral_or_learning_goal: 'Learn ABC',
+            music_prompt: 'bright',
+            bpm: 120,
+            scenes: [
+              {
+                scene_index: 1,
+                duration_seconds: 4,
+                narration_or_lyric: 'A B C',
+                caption_text: 'ABC!',
+                character_ids: ['kiki'],
+                camera_motion: 'zoom',
+                fresh_visual_focus: 'abc blocks',
+                visual_prompt: 'blocks',
+              },
+            ],
+          });
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), { status: 200 });
+    }
+    if (u.includes(':generateContent')) {
+      return new Response('model not found', { status: 404 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+  const { csrf_token: csrf } = await login.json();
+
+  const prod = await call('/api/jobs/produce', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ custom_theme: 'ABC Discovered' }),
+  });
+  assert.equal(prod.status, 200);
+  assert.equal((await prod.json()).job.script.title_working, 'Auto Discovered Short');
 });
