@@ -1151,17 +1151,43 @@ async function renderJobSafeClipCut(job, audioBundle, outDir) {
   const startSec = Math.max(0, Number(win.start_sec) || 2);
   const clipDur = Math.max(20, Math.min(30, Number(win.duration_sec) || 24));
 
-  await execFileAsync(
-    'yt-dlp',
-    [
-      '--no-playlist',
-      '-f', 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b',
-      '--merge-output-format', 'mp4',
-      '-o', rawMp4,
-      `https://www.youtube.com/shorts/${job.source_video_id}`,
-    ],
-    { timeout: 90_000 },
-  );
+  const ytUrls = [
+    `https://www.youtube.com/shorts/${job.source_video_id}`,
+    `https://www.youtube.com/watch?v=${job.source_video_id}`,
+  ];
+  let downloaded = false;
+  let lastDlErr = '';
+  for (const ytUrl of ytUrls) {
+    try {
+      await execFileAsync(
+        'yt-dlp',
+        [
+          '--no-playlist',
+          '--force-ipv4',
+          '--geo-bypass',
+          '--extractor-args',
+          'youtube:player_client=android,tv,web',
+          '-f',
+          'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b',
+          '--merge-output-format',
+          'mp4',
+          '-o',
+          rawMp4,
+          ytUrl,
+        ],
+        { timeout: 90_000 },
+      );
+      if (fs.existsSync(rawMp4) && fs.statSync(rawMp4).size > 10_000) {
+        downloaded = true;
+        break;
+      }
+    } catch (dlErr) {
+      lastDlErr = dlErr?.message || String(dlErr);
+    }
+  }
+  if (!downloaded) {
+    throw new Error(`yt-dlp could not fetch ${job.source_video_id}: ${lastDlErr}`);
+  }
 
   // Strip original audio (-an), crop corner channel logos (center 84%), fit 9:16 1080x1920, mix original voice & marimba
   await execFileAsync(

@@ -337,24 +337,29 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
             {activeClipPlan.ffmpeg_command_preview}
           </div>
 
-          {activeClipPlan.execution_status === 'rendered' && activeClipPlan.output_path && (
-            <div className="rounded-xl bg-slate-950 p-4 flex flex-col items-center gap-3">
-              <video
-                controls
-                playsInline
-                preload="metadata"
-                src={`/api/media/clip/${encodeURIComponent(activeClipPlan.clip_id)}.mp4`}
-                className="max-h-[380px] w-auto rounded-lg border border-slate-800"
-              />
-              <a
-                href={`/api/media/clip/${encodeURIComponent(activeClipPlan.clip_id)}.mp4`}
-                download
-                className="text-xs font-medium text-emerald-400 hover:text-emerald-300 underline"
-              >
-                Download Safe Watermark-Free Clip (.mp4)
-              </a>
-            </div>
-          )}
+          {(activeClipPlan.execution_status === 'rendered' || activeClipPlan.execution_status === 'completed') && activeClipPlan.output_path && (() => {
+            const clipSrc = activeClipPlan.output_path.startsWith('/api/')
+              ? activeClipPlan.output_path
+              : `/api/media/clip/${encodeURIComponent(activeClipPlan.clip_id)}.mp4`;
+            return (
+              <div className="rounded-xl bg-slate-950 p-4 flex flex-col items-center gap-3">
+                <video
+                  controls
+                  playsInline
+                  preload="metadata"
+                  src={clipSrc}
+                  className="max-h-[380px] w-auto rounded-lg border border-slate-800"
+                />
+                <a
+                  href={clipSrc}
+                  download
+                  className="text-xs font-medium text-emerald-400 hover:text-emerald-300 underline"
+                >
+                  Download Safe Watermark-Free Clip (.mp4)
+                </a>
+              </div>
+            );
+          })()}
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
             <div className="text-xs text-slate-600">

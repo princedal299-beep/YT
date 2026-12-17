@@ -1770,3 +1770,154 @@ test('/api/state returns produced scraped items even with 65+ queued trends, and
   assert.equal(classifyJobOrigin({ source_video_id: 'auto_1234', render_engine_used: 'hf_wan22_i2v' }).key, 'our_ai');
   assert.equal(classifyJobOrigin({ source_video_id: 'custom_1234', render_engine_used: 'local_storybook' }).key, 'admin_upload');
 });
+
+test('scraper enriches watch details, analyzes real scraped video, and queues/serves Studio cut clips', async () => {
+  const channelsCfg = JSON.parse(fs.readFileSync(new URL('../config/channels.json', import.meta.url), 'utf8'));
+  const seedsText = (channelsCfg.trending_seed_keywords || []).join(' ').toLowerCase();
+  assert.ok(!seedsText.includes('humpty dumpty grocery chase'));
+  assert.ok(!seedsText.includes('playground 123 slide'));
+
+  const { call, sqlite } = createMockEnv({ CRON_AUTH_TOKEN: 'cron_secret_test', DRY_RUN: 'true' });
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+  const csrf = (await login.json()).csrf_token;
+
+  const watchHtml = `<html><head><script>var ytInitialPlayerResponse = ${JSON.stringify({
+    videoDetails: {
+      videoId: 'realTrend99',
+      shortDescription: 'Animated friendly dinosaurs learning traffic light colors red yellow green #Shorts',
+      viewCount: '2400000',
+      lengthSeconds: '27',
+      keywords: ['dinosaurs', 'traffic lights', 'colors', 'kids'],
+    },
+  })};</script></head></html>`;
+
+  const searchHtml = `<html><head><script>var ytInitialData = ${JSON.stringify({
+    contents: {
+      twoColumnSearchResultsRenderer: {
+        primaryContents: {
+          sectionListRenderer: {
+            contents: [
+              {
+                itemSectionRenderer: {
+                  contents: [
+                    {
+                      videoRenderer: {
+                        videoId: 'realTrend99',
+                        title: { runs: [{ text: 'Dinosaur Traffic Lights Colors Song #Shorts' }] },
+                        ownerText: { runs: [{ text: 'NuNu Play Kids' }] },
+                        viewCountText: { simpleText: '2.4M views' },
+                        lengthText: { simpleText: '0:27' },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  })};</script></head></html>`;
+
+  const capturedPrompts = [];
+  globalThis.fetch = async (url, init) => {
+    const s = String(url);
+    if (s.includes('youtube.com/results')) return new Response(searchHtml, { status: 200 });
+    if (s.includes('youtube.com/watch?v=realTrend99')) return new Response(watchHtml, { status: 200 });
+    if (s.includes('youtube.com/')) return new Response('', { status: 404 });
+    if (s.includes('generativelanguage.googleapis.com')) {
+      const body = JSON.parse(String(init?.body || '{}'));
+      const promptText = String(body?.contents?.[0]?.parts?.[0]?.text || '');
+      capturedPrompts.push(promptText);
+      const isBrief = promptText.includes('our_ideas');
+      const payload = isBrief
+        ? {
+            hook_pattern_0_3s: 'Smiling green dinosaur stops toy cars at glowing red traffic light',
+            core_educational_theme: 'Dinosaur Traffic Light Color Safety Song',
+            emotional_tone: 'upbeat',
+            bpm_suggestion: 120,
+            trending_keywords: ['dinosaurs', 'traffic lights', 'colors'],
+            originality_notes: 'Inspired directly by scraped Dinosaur Traffic Lights trend',
+            scraped_relevance_score: 92,
+            scraped_match_reason: 'High-retention dinosaur & traffic colors hook',
+            our_ideas: [
+              {
+                title: 'Dino Red Light Green Light Rhyme',
+                target_format: 'nursery_rhyme',
+                world_setting: 'Sunny Dino Town Crossing',
+                visual_style: '3D CGI kids animation',
+                characters: 'Dino Helper, Kid Cyclist',
+                learning_angle: 'Traffic light red-yellow-green meaning',
+                hook_line: 'Red means STOP little dino!',
+                trend_relevance_score: 80,
+                matched_trend_keywords: ['dinosaurs', 'traffic lights'],
+                reason: 'Aligned to scraped video',
+              },
+            ],
+          }
+        : {
+            title_working: 'Dinosaur Traffic Lights Colors Remix',
+            hook_line: 'Stop and go with baby dinosaur!',
+            moral_or_learning_goal: 'Red stops, green goes with friendly dinosaurs',
+            music_prompt: 'bouncy brass and marimba',
+            bpm: 120,
+            scenes: [
+              {
+                scene_index: 1,
+                duration_seconds: 24,
+                narration_or_lyric: 'Red light STOP little dino car, green light ZOOM away we go!',
+                caption_text: 'Red stops, green goes!',
+                character_ids: ['toddler_kid', 'friendly_helper'],
+                camera_motion: 'wide',
+                fresh_visual_focus: 'Dino waving at colorful traffic signal',
+                visual_prompt: 'Bright 3D animation street scene, zero text',
+              },
+            ],
+          };
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }] }),
+        { status: 200 },
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const scoutRes = await call('/api/scout', { method: 'POST', headers: { cookie, 'x-csrf-token': csrf } });
+  assert.equal(scoutRes.status, 200);
+  const scrapedRow = sqlite.prepare('SELECT * FROM trending_items WHERE video_id = ?').get('realTrend99');
+  assert.ok(scrapedRow);
+  assert.ok(String(scrapedRow.description).includes('dinosaurs learning traffic light colors'));
+
+  const prodRes = await call('/api/jobs/produce', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ video_id: 'realTrend99' }),
+  });
+  assert.equal(prodRes.status, 200);
+  const produced = (await prodRes.json()).job;
+
+  // Prompt sent to AI must contain the real scraped video's description and NOT hardcoded example prompts
+  assert.ok(capturedPrompts.some((p) => p.includes('Animated friendly dinosaurs learning traffic light colors')));
+  assert.ok(!capturedPrompts.some((p) => p.includes('humpty dumpty grocery')));
+
+  // Safe non-trademarked high-engagement trend automatically queues clip_cut_ci into Studio clip_plans
+  assert.equal(produced.render_engine_used, 'clip_cut_ci');
+  assert.ok(produced.clip_plan);
+
+  const mp4 = Buffer.alloc(4096, 0);
+  mp4.write('ftypmp42', 4);
+  const upRes = await call(`/api/cron/upload-render?job_id=${produced.job_id}&engine=clip_cut_ci`, {
+    method: 'POST',
+    headers: { 'X-Cron-Token': 'cron_secret_test', 'Content-Type': 'video/mp4' },
+    body: mp4,
+  });
+  assert.equal(upRes.status, 200);
+
+  const clipStream = await call(`/api/media/clip/${produced.clip_plan.clip_id}.mp4`, { headers: { cookie } });
+  assert.equal(clipStream.status, 200);
+  assert.equal(clipStream.headers.get('content-type'), 'video/mp4');
+});

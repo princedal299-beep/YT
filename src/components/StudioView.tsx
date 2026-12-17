@@ -8,6 +8,7 @@ import {
   Film,
   Loader2,
   RefreshCw,
+  Scissors,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -65,6 +66,16 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const [customScheduleAt, setCustomScheduleAt] = useState('');
 
   const jobsList = Array.isArray(data?.jobs) ? data.jobs : [];
+  const clipPlansList = Array.isArray(data?.clip_plans) ? data.clip_plans : [];
+  const originCounts: Record<JobOriginKey, number> = {
+    ai_from_scraped: 0,
+    clip_cut: 0,
+    our_ai: 0,
+    admin_upload: 0,
+  };
+  for (const job of jobsList) {
+    originCounts[classifyJobOrigin(job).key] += 1;
+  }
   const filteredJobs = jobsList.filter((job) => {
     const jobFmt = job.script?.content_format ?? job.brief?.target_format;
     if (formatFilter !== 'all' && jobFmt !== formatFilter) {
@@ -236,10 +247,10 @@ export const StudioView: React.FC<StudioViewProps> = ({
           </button>
           {(
             [
-              ['ai_from_scraped', 'From Scraped YT'],
-              ['clip_cut', 'Cut Clips'],
-              ['our_ai', 'Our AI'],
-              ['admin_upload', 'Uploads'],
+              ['ai_from_scraped', `From Scraped (${originCounts.ai_from_scraped})`],
+              ['clip_cut', `Cut Clips (${originCounts.clip_cut})`],
+              ['our_ai', `Our AI (${originCounts.our_ai})`],
+              ['admin_upload', `Uploads (${originCounts.admin_upload})`],
             ] as const
           ).map(([ok, olabel]) => (
             <button
@@ -654,6 +665,28 @@ export const StudioView: React.FC<StudioViewProps> = ({
               )}
             </div>
 
+            {activeJob.clip_plan && (
+              <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-amber-950">
+                    <Scissors className="w-4 h-4 text-amber-700" />
+                    <span>Safe Cut Clip Extraction Plan (yt-dlp + FFmpeg Center Crop)</span>
+                  </div>
+                  <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-mono text-[11px] font-semibold">
+                    {activeJob.clip_plan.execution_status.replace(/_/g, ' ')}
+                  </span>
+                </div>
+                <p className="text-xs text-amber-900">
+                  Source: <span className="font-semibold">{activeJob.clip_plan.source_title}</span> ({activeJob.clip_plan.channel_name}) · Original audio stripped (<span className="font-mono">-an</span>) &amp; replaced with KikiMooTv voiceover.
+                </p>
+                {activeJob.clip_plan.recommended_clips[0] && (
+                  <p className="text-[11px] font-mono text-amber-800">
+                    Window: {activeJob.clip_plan.recommended_clips[0].start_sec}s-&gt;{activeJob.clip_plan.recommended_clips[0].end_sec}s ({activeJob.clip_plan.recommended_clips[0].duration_sec}s) · {activeJob.clip_plan.recommended_clips[0].crop_region}
+                  </p>
+                )}
+              </div>
+            )}
+
             {activeJob.script && (
               <ErrorBoundary
                 fallbackTitle="Interactive 3D Stage Fallback (AI MP4 Rendering Continues Normally)"
@@ -667,13 +700,15 @@ export const StudioView: React.FC<StudioViewProps> = ({
               </ErrorBoundary>
             )}
 
-            {/* Rendered 9:16 3D Video Preview */}
+            {/* Rendered 9:16 Video Preview (Cut Clip or AI 3D Short) */}
             {activeJob.rendered_video_url && (
               <div className="bg-white border border-slate-200 rounded-xl p-6">
                 <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
                   <div>
                     <h3 className="text-base font-semibold text-slate-900">
-                      Rendered 9:16 3D Short MP4 (KikiMooTv)
+                      {activeJob.render_engine_used === 'clip_cut_ci' || activeJob.clip_plan
+                        ? 'Cut & Remixed YouTube Clip (1080×1920 MP4)'
+                        : 'Rendered 9:16 3D Short MP4 (KikiMooTv)'}
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
                       1080×1920 H.264 MP4 + AAC audio
@@ -1011,6 +1046,92 @@ export const StudioView: React.FC<StudioViewProps> = ({
             </div>
           </>
         )}
+
+        {/* Studio Cut Clips Gallery (from Scraped YouTube Trends) */}
+        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                <div className="flex items-center gap-2">
+                  <Scissors className="w-4 h-4 text-amber-700" />
+                  <h3 className="text-base font-semibold text-slate-900">
+                    Cut Clips in Studio ({clipPlansList.length})
+                  </h3>
+                </div>
+                <span className="text-xs text-slate-500">
+                  Safe center-cropped clips with original audio stripped &amp; KikiMooTv narration mixed
+                </span>
+              </div>
+
+              {clipPlansList.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No cut clip extractions queued yet. Click <span className="font-semibold text-slate-700">Run 24/7 Agent Now</span> or <span className="font-semibold text-slate-700">Cut Safe Clip (FFmpeg)</span> in 24/7 Trend DB &amp; Clips to queue safe YouTube clip cuts into Studio.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {clipPlansList.slice(0, 8).map((plan) => {
+                    const linkedJob = jobsList.find(
+                      (j) => j.clip_plan?.clip_id === plan.clip_id || j.source_video_id === plan.source_video_id,
+                    );
+                    const clipMediaUrl =
+                      linkedJob?.rendered_video_url ||
+                      (plan.output_path && plan.output_path.startsWith('/api/')
+                        ? plan.output_path
+                        : plan.execution_status === 'rendered'
+                          ? `/api/media/clip/${encodeURIComponent(plan.clip_id)}.mp4`
+                          : null);
+                    const seg = plan.recommended_clips[0];
+                    return (
+                      <div key={plan.clip_id} className="border border-slate-200 rounded-xl p-4 space-y-2.5 bg-slate-50/50">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-slate-900 truncate" title={plan.source_title}>
+                              {plan.source_title}
+                            </p>
+                            <p className="text-[11px] text-slate-500 truncate">
+                              {plan.channel_name} · {seg ? `${seg.start_sec}s–${seg.end_sec}s (${seg.duration_sec}s)` : '24s crop'}
+                            </p>
+                          </div>
+                          <span className="shrink-0 px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-mono text-[10px] font-semibold">
+                            {plan.execution_status.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                        {clipMediaUrl ? (
+                          <video
+                            controls
+                            playsInline
+                            preload="metadata"
+                            src={clipMediaUrl}
+                            className="w-full max-h-[220px] rounded-lg bg-slate-950 border border-slate-200"
+                          />
+                        ) : (
+                          <p className="text-[11px] text-slate-500 italic">
+                            Waiting for Cloud Runner (yt-dlp + FFmpeg) to finish cutting MP4.
+                          </p>
+                        )}
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <a
+                            href={`https://www.youtube.com/watch?v=${encodeURIComponent(plan.source_video_id)}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-slate-600 underline hover:text-slate-900"
+                          >
+                            Scraped YT Source
+                          </a>
+                          {linkedJob && (
+                            <button
+                              type="button"
+                              onClick={() => onSelectJob(linkedJob.job_id)}
+                              className="font-semibold text-indigo-700 hover:underline"
+                            >
+                              Inspect Cut Job ({linkedJob.job_id}) -&gt;
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+        </div>
       </section>
     </div>
   );
