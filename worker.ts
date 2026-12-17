@@ -3109,7 +3109,9 @@ export default {
         lastScoutedAt,
         cooldown,
         jobRows,
-        candRows,
+        queuedCandRows,
+        producedCandRows,
+        trendCountsRow,
         qRow,
         blocks,
         events,
@@ -3124,7 +3126,9 @@ export default {
         kvGet<string | null>(env.DB, 'last_scouted_at', null),
         getActiveCooldown(env.DB),
         env.DB.prepare('SELECT payload_json FROM production_jobs ORDER BY created_at DESC LIMIT 60').all<{ payload_json: string }>(),
-        env.DB.prepare('SELECT * FROM trending_items ORDER BY processed ASC, COALESCE(batch_number, 9999) ASC, engagement_score DESC LIMIT 60').all<Record<string, unknown>>(),
+        env.DB.prepare('SELECT * FROM trending_items WHERE processed = 0 ORDER BY COALESCE(batch_number, 9999) ASC, engagement_score DESC LIMIT 60').all<Record<string, unknown>>(),
+        env.DB.prepare('SELECT * FROM trending_items WHERE processed = 1 ORDER BY discovered_at DESC LIMIT 30').all<Record<string, unknown>>(),
+        env.DB.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN processed = 0 THEN 1 ELSE 0 END) AS queued, SUM(CASE WHEN processed = 1 THEN 1 ELSE 0 END) AS produced FROM trending_items').first<{ total: number; queued: number; produced: number }>(),
         env.DB.prepare('SELECT used_units FROM quota_usage WHERE date_utc = ?').bind(today).first<{ used_units: number }>(),
         env.DB.prepare('SELECT * FROM security_blocklist ORDER BY blocked_at DESC LIMIT 50').all(),
         env.DB.prepare('SELECT * FROM security_events ORDER BY created_at DESC LIMIT 30').all(),
@@ -3140,11 +3144,18 @@ export default {
           rendered_video_url: j.rendered_video_path ? `/api/media/render/${j.job_id}.mp4` : null,
         };
       });
-      const candidates = candRows.results.map((r) => ({
-        ...(r as unknown as TrendCandidate),
-        is_short: Boolean(r.is_short),
-        processed: Boolean(r.processed),
-      })) as TrendCandidate[];
+      const seenCand = new Set<string>();
+      const candidates: TrendCandidate[] = [];
+      for (const r of [...queuedCandRows.results, ...producedCandRows.results]) {
+        const vid = String(r.video_id ?? '');
+        if (!vid || seenCand.has(vid)) continue;
+        seenCand.add(vid);
+        candidates.push({
+          ...(r as unknown as TrendCandidate),
+          is_short: Boolean(r.is_short),
+          processed: Boolean(r.processed),
+        });
+      }
       let usedUnits = Number(qRow?.used_units ?? 0);
       if (
         usedUnits >= 1600 &&
@@ -3266,11 +3277,11 @@ export default {
           cached_frame_reuse_allowed: false,
         },
         db_stats: {
-          total_trends: candidates.length,
-          queued_trends: candidates.filter((c) => !c.processed).length,
+          total_trends: Number(trendCountsRow?.total ?? candidates.length),
+          queued_trends: Number(trendCountsRow?.queued ?? candidates.filter((c) => !c.processed).length),
           in_batch_trends: candidates.filter((c) => !c.processed && c.batch_number === 1).length,
-          produced_trends: candidates.filter((c) => c.processed).length,
-          total_batches: Math.ceil(candidates.filter((c) => !c.processed).length / Math.max(1, settings.videos_per_day || 6)),
+          produced_trends: Number(trendCountsRow?.produced ?? candidates.filter((c) => c.processed).length),
+          total_batches: Math.ceil(Number(trendCountsRow?.queued ?? candidates.filter((c) => !c.processed).length) / Math.max(1, settings.videos_per_day || 6)),
           total_scraper_runs: runs.results.length,
           total_clip_plans: clipPlans.length,
           total_generated_videos: Number(totalJobCountRow?.cnt ?? jobs.length),

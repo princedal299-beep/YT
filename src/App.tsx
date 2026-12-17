@@ -927,6 +927,7 @@ export default function App() {
                   onExecuteClip={handleExecuteClip}
                   onSaveChannel={handleSaveChannel}
                   onDeleteChannel={handleDeleteChannel}
+                  onInspectJob={(jobId) => handleNavigate('studio', jobId)}
                   onAddCandidate={handleAddCandidate}
                 />
               )}

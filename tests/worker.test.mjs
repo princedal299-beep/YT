@@ -1741,3 +1741,32 @@ test('creating an interactive_quiz preserves interactive_quiz format and display
     assert.ok(['day', 'sunset', 'night'].includes(proj.timeOfDay));
   }
 });
+
+test('/api/state returns produced scraped items even with 65+ queued trends, and classifyJobOrigin distinguishes all 4 sources', async () => {
+  const { call, sqlite } = createMockEnv();
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const nowIso = new Date().toISOString();
+  const insTrend = sqlite.prepare(
+    'INSERT INTO trending_items (video_id, channel_id, channel_name, title, description, published_at, url, duration_seconds, view_count, like_count, velocity_score, engagement_score, category, is_short, processed, produced_job_id, discovered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  for (let i = 0; i < 65; i += 1) {
+    insTrend.run(`qvid_${i}`, 'UC_q', 'Scout', `Queued ${i}`, 'd', nowIso, 'https://www.youtube.com/shorts/x', 24, 10000 + i, 500, 100, 200 + i, 'nursery_rhymes', 1, 0, null, nowIso);
+  }
+  insTrend.run('prodScraped1', 'UC_p', 'NuNu Tv', 'Scraped Source That Generated Video #Shorts', 'd', nowIso, 'https://www.youtube.com/shorts/prodScraped1', 24, 999999, 50000, 9000, 99000, 'nursery_rhymes', 1, 1, 'job_gen_001', nowIso);
+
+  const st = await (await call('/api/state', { headers: { cookie } })).json();
+  assert.ok(st.db_stats.produced_trends >= 1);
+  assert.ok(st.db_stats.queued_trends >= 65);
+  assert.ok(st.candidates.some((c) => c.video_id === 'prodScraped1' && c.processed === true));
+
+  const { classifyJobOrigin } = await import('../src/utils/studioProgress.ts');
+  assert.equal(classifyJobOrigin({ source_video_id: 'prodScraped1', render_engine_used: 'clip_cut_ci' }).key, 'clip_cut');
+  assert.equal(classifyJobOrigin({ source_video_id: 'prodScraped1', render_engine_used: 'hf_wan22_i2v' }).key, 'ai_from_scraped');
+  assert.equal(classifyJobOrigin({ source_video_id: 'auto_1234', render_engine_used: 'hf_wan22_i2v' }).key, 'our_ai');
+  assert.equal(classifyJobOrigin({ source_video_id: 'custom_1234', render_engine_used: 'local_storybook' }).key, 'admin_upload');
+});

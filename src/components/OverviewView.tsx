@@ -13,7 +13,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { FORMAT_LABELS, STATUS_LABELS, type ContentFormat, type PipelineSnapshot } from '../types';
-import { computeStudioPipelineProgress } from '../utils/studioProgress';
+import { classifyJobOrigin, computeStudioPipelineProgress, type JobOriginKey } from '../utils/studioProgress';
 
 interface OverviewViewProps {
   data: PipelineSnapshot;
@@ -90,6 +90,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [customTheme, setCustomTheme] = useState('');
   const [targetFormat, setTargetFormat] = useState<ContentFormat>('nursery_rhyme');
   const [queueFormatFilter, setQueueFormatFilter] = useState<'all' | ContentFormat>('all');
+  const [queueOriginFilter, setQueueOriginFilter] = useState<'all' | JobOriginKey>('all');
 
   const enabledChannels = data.channels.filter((c) => c.enabled).length;
   const readyCount = data.jobs.filter((j) => j.status === 'ready_to_publish').length;
@@ -109,12 +110,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     : null;
   const aiModels = data.ai_models;
   const jobsList = Array.isArray(data?.jobs) ? data.jobs : [];
-  const filteredQueueJobs =
-    queueFormatFilter === 'all'
-      ? jobsList
-      : jobsList.filter(
-          (j) => (j.script?.content_format ?? j.brief?.target_format) === queueFormatFilter,
-        );
+  const filteredQueueJobs = jobsList.filter((j) => {
+    if (queueFormatFilter !== 'all' && (j.script?.content_format ?? j.brief?.target_format) !== queueFormatFilter) {
+      return false;
+    }
+    if (queueOriginFilter !== 'all' && classifyJobOrigin(j).key !== queueOriginFilter) {
+      return false;
+    }
+    return true;
+  });
 
   const handleQuickProduce = (e: React.FormEvent) => {
     e.preventDefault();
@@ -438,14 +442,53 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 })}
               </div>
 
+              <div className="flex flex-wrap items-center gap-1.5 pb-2 border-b border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setQueueOriginFilter('all')}
+                  className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                    queueOriginFilter === 'all'
+                      ? 'bg-slate-800 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  All Sources
+                </button>
+                {(
+                  [
+                    ['ai_from_scraped', 'AI from Scraped YT'],
+                    ['clip_cut', 'Cut Clips'],
+                    ['our_ai', 'Our AI Original'],
+                    ['admin_upload', 'Custom Uploads'],
+                  ] as const
+                ).map(([ok, olabel]) => {
+                  const ocnt = jobsList.filter((j) => classifyJobOrigin(j).key === ok).length;
+                  return (
+                    <button
+                      key={ok}
+                      type="button"
+                      onClick={() => setQueueOriginFilter(ok)}
+                      className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                        queueOriginFilter === ok
+                          ? 'bg-teal-700 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {olabel} ({ocnt})
+                    </button>
+                  );
+                })}
+              </div>
+
               {filteredQueueJobs.length === 0 ? (
                 <p className="py-8 text-center text-xs text-slate-500">
-                  No {FORMAT_LABELS[queueFormatFilter as ContentFormat]} videos yet — select it on the left and click Run Production Pipeline.
+                  No videos match the selected format / source filter.
                 </p>
               ) : (
                 <div className="divide-y divide-slate-100 mt-1">
                   {filteredQueueJobs.slice(0, 6).map((job) => {
                 const prog = computeStudioPipelineProgress(job, data.ai_models);
+                const origin = classifyJobOrigin(job);
                 return (
                   <button
                     key={job.job_id}
@@ -454,9 +497,14 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     className="w-full py-3.5 flex items-center justify-between gap-4 text-left hover:bg-slate-50 px-2 -mx-2 rounded-lg transition-colors"
                   >
                     <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium text-slate-900 truncate">
-                        {job.script?.title_working ?? job.source_title}
-                      </p>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <p className="text-sm font-medium text-slate-900 truncate">
+                          {job.script?.title_working ?? job.source_title}
+                        </p>
+                        <span className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${origin.badgeClass}`}>
+                          {origin.shortLabel}
+                        </span>
+                      </div>
                       <p className="text-xs text-slate-500 mt-0.5 truncate">
                         {job.script ? FORMAT_LABELS[job.script.content_format] : 'Draft'}
                         {' · '}

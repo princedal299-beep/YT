@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { fetchFlowPack } from '../api';
 import { FORMAT_LABELS, STATUS_LABELS, type ContentFormat, type PipelineSnapshot, type ProductionJob } from '../types';
-import { computeStudioPipelineProgress } from '../utils/studioProgress';
+import { classifyJobOrigin, computeStudioPipelineProgress, type JobOriginKey } from '../utils/studioProgress';
 import { ErrorBoundary } from './ErrorBoundary';
 import { Stage3DPreview } from './Stage3DPreview';
 
@@ -58,6 +58,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
 }) => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'published'>('all');
   const [formatFilter, setFormatFilter] = useState<'all' | ContentFormat>('all');
+  const [originFilter, setOriginFilter] = useState<'all' | JobOriginKey>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
   const [uploadMode, setUploadMode] = useState<'schedule' | 'publish_now'>('schedule');
@@ -67,6 +68,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const filteredJobs = jobsList.filter((job) => {
     const jobFmt = job.script?.content_format ?? job.brief?.target_format;
     if (formatFilter !== 'all' && jobFmt !== formatFilter) {
+      return false;
+    }
+    if (originFilter !== 'all' && classifyJobOrigin(job).key !== originFilter) {
       return false;
     }
     if (statusFilter === 'active') {
@@ -218,6 +222,37 @@ export const StudioView: React.FC<StudioViewProps> = ({
           ))}
         </div>
 
+        <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={() => setOriginFilter('all')}
+            className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+              originFilter === 'all' ? 'bg-slate-800 text-white' : 'bg-slate-100 text-slate-600'
+            }`}
+          >
+            All Origins
+          </button>
+          {(
+            [
+              ['ai_from_scraped', 'From Scraped YT'],
+              ['clip_cut', 'Cut Clips'],
+              ['our_ai', 'Our AI'],
+              ['admin_upload', 'Uploads'],
+            ] as const
+          ).map(([ok, olabel]) => (
+            <button
+              key={ok}
+              type="button"
+              onClick={() => setOriginFilter(ok)}
+              className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                originFilter === ok ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {olabel}
+            </button>
+          ))}
+        </div>
+
         {filteredJobs.length === 0 ? (
           <div className="py-10 text-center">
             <Film className="w-7 h-7 text-slate-300 mx-auto mb-2" />
@@ -230,6 +265,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
           <div className="divide-y divide-slate-100 max-h-[70vh] overflow-y-auto">
             {filteredJobs.map((job) => {
               const selected = activeJob?.job_id === job.job_id;
+              const origin = classifyJobOrigin(job);
               return (
                 <button
                   key={job.job_id}
@@ -243,22 +279,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     <p className="text-sm font-medium truncate">
                       {job.script?.title_working ?? job.source_title}
                     </p>
-                    <span
-                      className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                        job.render_engine_used === 'clip_cut_ci' || Boolean(job.clip_plan)
-                          ? 'bg-amber-100 text-amber-800'
-                          : (job.source_video_id || '').startsWith('custom_') &&
-                              job.render_engine_used === 'local_storybook'
-                            ? 'bg-purple-100 text-purple-800'
-                            : 'bg-sky-100 text-sky-800'
-                      }`}
-                    >
-                      {job.render_engine_used === 'clip_cut_ci' || Boolean(job.clip_plan)
-                        ? 'Clip Cut'
-                        : (job.source_video_id || '').startsWith('custom_') &&
-                            job.render_engine_used === 'local_storybook'
-                          ? 'Custom'
-                          : 'AI Video'}
+                    <span className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${origin.badgeClass}`}>
+                      {origin.shortLabel}
                     </span>
                   </div>
                   <div
@@ -451,16 +473,30 @@ export const StudioView: React.FC<StudioViewProps> = ({
                   <h2 className="text-xl font-semibold text-slate-900 mt-1">
                     {activeJob.script?.title_working ?? activeJob.source_title}
                   </h2>
-                  <p className="text-xs text-slate-500 mt-1">
-                    {activeJob.render_engine_used === 'clip_cut_ci' || Boolean(activeJob.clip_plan)
-                      ? 'Creation Source: Cut from Scraper (yt-dlp + FFmpeg)'
-                      : (activeJob.source_video_id || '').startsWith('custom_') &&
-                          activeJob.render_engine_used === 'local_storybook'
-                        ? 'Creation Source: Custom Admin Upload'
-                        : 'Creation Source: AI Generated'}
-                    {' · '}
-                    Inspired by trend: {activeJob.source_title}
-                  </p>
+                  <div className="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-2">
+                    {(() => {
+                      const origin = classifyJobOrigin(activeJob);
+                      return (
+                        <>
+                          <span className={`px-2 py-0.5 rounded font-semibold text-[11px] ${origin.badgeClass}`}>
+                            {origin.label}
+                          </span>
+                          {origin.scrapedUrl ? (
+                            <a
+                              href={origin.scrapedUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="underline text-slate-700 hover:text-slate-900"
+                            >
+                              Scraped YT Source: {activeJob.source_title}
+                            </a>
+                          ) : (
+                            <span>Topic / Source: {activeJob.source_title}</span>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
                   {activeJob.trend_comparison && (
                     <div className="mt-2 inline-flex flex-wrap items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] text-emerald-950">
                       <span className="font-semibold">

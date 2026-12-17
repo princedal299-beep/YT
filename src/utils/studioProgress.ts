@@ -19,6 +19,58 @@ export interface StudioPipelineProgress {
   stages: StudioStageStatus[];
 }
 
+export type JobOriginKey = 'clip_cut' | 'ai_from_scraped' | 'our_ai' | 'admin_upload';
+
+export interface JobOriginInfo {
+  key: JobOriginKey;
+  label: string;
+  shortLabel: string;
+  badgeClass: string;
+  scrapedUrl: string | null;
+}
+
+export function classifyJobOrigin(
+  job: Pick<ProductionJob, 'render_engine_used' | 'clip_plan' | 'source_video_id'>,
+): JobOriginInfo {
+  const srcId = job.source_video_id || '';
+  if (job.render_engine_used === 'clip_cut_ci' || Boolean(job.clip_plan)) {
+    return {
+      key: 'clip_cut',
+      label: 'Cut Clip (Scraped YT)',
+      shortLabel: 'Cut Clip',
+      badgeClass: 'bg-amber-100 text-amber-800 border border-amber-200',
+      scrapedUrl: srcId && !srcId.startsWith('custom_') && !srcId.startsWith('auto_')
+        ? `https://www.youtube.com/shorts/${srcId}`
+        : null,
+    };
+  }
+  if (srcId.startsWith('custom_') && job.render_engine_used === 'local_storybook') {
+    return {
+      key: 'admin_upload',
+      label: 'Admin Custom Upload',
+      shortLabel: 'Custom',
+      badgeClass: 'bg-purple-100 text-purple-800 border border-purple-200',
+      scrapedUrl: null,
+    };
+  }
+  if (srcId && !srcId.startsWith('custom_') && !srcId.startsWith('auto_')) {
+    return {
+      key: 'ai_from_scraped',
+      label: 'AI Generated from Scraped YT',
+      shortLabel: 'From Scraped',
+      badgeClass: 'bg-teal-100 text-teal-800 border border-teal-200',
+      scrapedUrl: `https://www.youtube.com/shorts/${srcId}`,
+    };
+  }
+  return {
+    key: 'our_ai',
+    label: 'Our AI Original',
+    shortLabel: 'Our AI',
+    badgeClass: 'bg-indigo-100 text-indigo-800 border border-indigo-200',
+    scrapedUrl: null,
+  };
+}
+
 export function resolveRenderEngineLabel(
   job: Pick<ProductionJob, 'render_engine_used' | 'clip_plan' | 'source_video_id' | 'script' | 'source_title'>,
   aiModels?: AiModelsInventory,

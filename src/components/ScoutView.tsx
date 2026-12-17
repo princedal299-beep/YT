@@ -29,6 +29,7 @@ interface ScoutViewProps {
   onExecuteClip: (videoId: string, allowOverride?: boolean) => Promise<SafeClipPlan | null>;
   onSaveChannel: (channel: Partial<ChannelSource> & { channel_id: string }) => void;
   onDeleteChannel: (channelId: string) => void;
+  onInspectJob?: (jobId: string) => void;
   onAddCandidate: (payload: {
     title: string;
     channel_name?: string;
@@ -58,10 +59,11 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
   onExecuteClip,
   onSaveChannel,
   onDeleteChannel,
+  onInspectJob,
   onAddCandidate,
 }) => {
   const [filterMode, setFilterMode] = useState<
-    'all' | 'batch1' | 'batch_next' | 'shorts' | 'unprocessed'
+    'all' | 'batch1' | 'batch_next' | 'shorts' | 'unprocessed' | 'produced'
   >('all');
   const [query, setQuery] = useState('');
   const [showAddForm, setShowAddForm] = useState(false);
@@ -112,6 +114,7 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
       if (filterMode === 'batch_next' && (!c.batch_number || c.batch_number < 2)) return false;
       if (filterMode === 'shorts' && !c.is_short) return false;
       if (filterMode === 'unprocessed' && c.processed) return false;
+      if (filterMode === 'produced' && !c.processed) return false;
       if (q && !c.title.toLowerCase().includes(q) && !c.channel_name.toLowerCase().includes(q)) {
         return false;
       }
@@ -591,7 +594,8 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
                   ['batch1', `Batch #1 (${dailyGoal})`],
                   ['batch_next', 'Batch #2+'],
                   ['shorts', 'Shorts'],
-                  ['unprocessed', 'Unprocessed'],
+                  ['unprocessed', 'Scraped Queue'],
+                  ['produced', 'Generated Videos'],
                 ] as const
               ).map(([mode, label]) => (
                 <button
@@ -704,6 +708,12 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
                 {filteredCandidates.slice(0, 40).map((cand) => {
                   const scoreVal = Number(cand.engagement_score ?? cand.velocity_score ?? 0);
                   const safeScore = Number.isFinite(scoreVal) ? scoreVal : 0;
+                  const linkedJob = data.jobs.find(
+                    (j) =>
+                      j.job_id === cand.produced_job_id ||
+                      j.source_video_id === cand.video_id,
+                  );
+                  const isClipCut = linkedJob?.render_engine_used === 'clip_cut_ci' || Boolean(linkedJob?.clip_plan);
                   const sourceLabel =
                     cand.source_method === 'youtube_api'
                       ? 'YT API'
@@ -751,11 +761,35 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
                         {formatCompactCount(cand.like_count)} likes
                       </span>
                     </td>
-                    <td className="py-3 px-4 text-xs whitespace-nowrap">
-                      {cand.processed ? (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 font-medium">
-                          Produced
-                        </span>
+                    <td className="py-3 px-4 text-xs">
+                      {cand.processed || linkedJob ? (
+                        <div className="space-y-1">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-md font-semibold text-[11px] ${
+                              isClipCut
+                                ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                : 'bg-teal-100 text-teal-800 border border-teal-200'
+                            }`}
+                          >
+                            {isClipCut ? 'Cut Clip (Scraped YT)' : 'AI Video from Scraped'}
+                          </span>
+                          {linkedJob && (
+                            <div className="flex items-center gap-2">
+                              <span className="text-[11px] text-slate-700 truncate max-w-[180px]" title={linkedJob.script?.title_working ?? linkedJob.job_id}>
+                                {linkedJob.script?.title_working ?? linkedJob.job_id}
+                              </span>
+                              {onInspectJob && (
+                                <button
+                                  type="button"
+                                  onClick={() => onInspectJob(linkedJob.job_id)}
+                                  className="text-[11px] font-semibold text-indigo-700 hover:underline whitespace-nowrap"
+                                >
+                                  Open -&gt;
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       ) : cand.queue_status === 'skipped' ? (
                         <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 text-slate-400">
                           Skipped
