@@ -24,6 +24,14 @@ import {
   evaluateConceptUniqueness,
   STORYBOOK_WORLDS,
 } from './server/uniqueness.ts';
+import {
+  hasDirtyPublicText,
+  sanitizePublicKidsDescription,
+  sanitizePublicKidsTags,
+  sanitizePublicKidsTitle,
+  sanitizePublishMetadata,
+  sanitizeScriptPublicFields,
+} from './server/metadataSanitizer.ts';
 
 interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
@@ -1400,8 +1408,12 @@ async function publishReelToInstagramD1(
   const sig = await hmacSha256Base64Url(signingSecret, `${job.job_id}:${exp}`);
   const videoUrl = `${origin.replace(/\/+$/, '')}/api/media/ig-pull/${job.job_id}.mp4?exp=${exp}&sig=${encodeURIComponent(sig)}`;
 
-  const title = job.publish_metadata?.title ?? job.script?.title_working ?? job.source_title;
-  const desc = job.publish_metadata?.description ?? job.script?.moral_or_learning_goal ?? '';
+  const title = sanitizePublicKidsTitle(
+    job.publish_metadata?.title ?? job.script?.title_working ?? job.source_title,
+  );
+  const desc = sanitizePublicKidsDescription(
+    job.publish_metadata?.description ?? job.script?.moral_or_learning_goal ?? '',
+  );
   const caption = (
     customCaption?.trim() ||
     `${title}\n\n${desc}\n\n#Reels #InstagramReels #KidsLearning #KidsSongs #KikiMooTv`
@@ -1537,10 +1549,12 @@ async function uploadR2JobToYouTube(
   }
 
   const meta = job.publish_metadata;
-  const cleanTags = (meta?.tags ?? ['kids shorts', 'kikimootv'])
-    .map((t) => String(t).replace(/[<>]/g, '').trim().slice(0, 30))
-    .filter(Boolean)
-    .slice(0, 15);
+  const safeMeta = sanitizePublishMetadata(
+    meta,
+    job.script?.title_working ?? job.source_title,
+    job.script?.moral_or_learning_goal ?? 'Watch, sing, and learn together with KikiMooTv!',
+  );
+  const cleanTags = sanitizePublicKidsTags(safeMeta.tags);
   const initResp = await fetch(
     'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
     {
@@ -1553,8 +1567,8 @@ async function uploadR2JobToYouTube(
       },
       body: JSON.stringify({
         snippet: {
-          title: (meta?.title || `${job.script?.title_working ?? job.source_title} #Shorts`).slice(0, 100),
-          description: (meta?.description || `${job.source_title}\n\n#Shorts #KikiMooTv`).slice(0, 5000),
+          title: safeMeta.title.slice(0, 100),
+          description: safeMeta.description.slice(0, 5000),
           tags: cleanTags.length > 0 ? cleanTags : ['kikimootv', 'kids shorts'],
           categoryId: '1',
           defaultLanguage: lang,
@@ -1751,6 +1765,39 @@ async function unblockCutClipsD1(db: D1Database, settings: PipelineRuntimeSettin
           : 'ready_to_publish'
         : 'awaiting_flow_render';
       job.error_message = null;
+      job.updated_at = nowIso;
+      await saveJobD1(db, job);
+    } catch {
+      // Ignore malformed rows
+    }
+  }
+
+  // Ensure no queued/ready/scheduled jobs carry third-party channel handles, brand names, or "Remix" labels in public metadata
+  const activeJobs = await db
+    .prepare(
+      "SELECT payload_json FROM production_jobs WHERE status IN ('awaiting_flow_render', 'awaiting_human_approval', 'ready_to_publish', 'scheduled', 'qa_failed') ORDER BY updated_at DESC LIMIT 30",
+    )
+    .all<{ payload_json: string }>()
+    .catch(() => ({ results: [] as Array<{ payload_json: string }> }));
+  for (const row of activeJobs.results) {
+    try {
+      const job = JSON.parse(row.payload_json) as ProductionJob;
+      const dirty =
+        hasDirtyPublicText(job.script?.title_working) ||
+        hasDirtyPublicText(job.script?.moral_or_learning_goal) ||
+        hasDirtyPublicText(job.publish_metadata?.title) ||
+        hasDirtyPublicText(job.publish_metadata?.description);
+      if (!dirty) continue;
+      if (job.script) {
+        job.script = sanitizeScriptPublicFields(job.script);
+      }
+      if (job.publish_metadata) {
+        job.publish_metadata = sanitizePublishMetadata(
+          job.publish_metadata,
+          job.script?.title_working ?? job.source_title,
+          job.script?.moral_or_learning_goal ?? 'Watch, sing, and learn together with KikiMooTv!',
+        );
+      }
       job.updated_at = nowIso;
       await saveJobD1(db, job);
     } catch {
@@ -2733,9 +2780,9 @@ async function produceJobD1(
 
   scoredIdeas.sort((a, b) => b.finalIdeaScore - a.finalIdeaScore);
   const bestIdea = scoredIdeas[0] ?? {
-    title: brief.core_educational_theme || `${cand.title.slice(0, 48)} Original`,
+    title: sanitizePublicKidsTitle(brief.core_educational_theme || cand.title, 'KikiMooTv Joyful Kids Song'),
     target_format: defaultFmt,
-    world_setting: `${cand.title.slice(0, 40)} Inspired World`,
+    world_setting: `${sanitizePublicKidsTitle(cand.title, 'Storybook').slice(0, 40)} Inspired World`,
     visual_style: `${brief.emotional_tone || 'Vibrant'} 3D animated & photorealistic Short`,
     characters: 'Trend-matched expressive lead character & toddler narrator',
     learning_angle: brief.core_educational_theme || 'Creative discovery',
@@ -2786,8 +2833,8 @@ async function produceJobD1(
 
   const chosenPrompt =
     winnerSource === 'scraped_yt_trend'
-      ? `Create a fresh 5-scene 24s transformative commentary & rhyming voiceover script (${fmt}, strictly between 20 and 30 seconds total) directly matching the scraped YouTube video "${cand.title}" (${cand.description.slice(0, 240)}). Include varied expressive voice roles across character_ids (e.g. ["toddler_kid"], ["friendly_helper"], ["playful_singer"]) so multiple voices bring the rhyme and dialogue to life.${quizGuidance} Hook: ${brief.hook_pattern_0_3s}. Theme: ${brief.core_educational_theme}.`
-      : `Write a 5-scene 24s viral KikiMooTv Short script (${fmt}, strictly between 20 and 30 seconds total) faithfully inspired by the analyzed scraped YouTube video "${cand.title}" (${cand.description.slice(0, 220)}) using adaptation: "${bestIdea.title}". Setting/World: ${bestIdea.world_setting}. Visual Style: ${bestIdea.visual_style}. Cast/Characters: ${bestIdea.characters}. Hook: ${bestIdea.hook_line}. Learning/Story Angle: ${bestIdea.learning_angle}. Matched trend signals: ${trendComparison.matched_trend_keywords.join(', ')}. Avoid recent titles: ${recentTitles.slice(0, 6).join('; ')}.${quizGuidance} Keep the scene actions, rhyme rhythm, and visual style closely aligned with the analyzed YouTube trend, with varied character_ids voice roles across scenes (mix ["toddler_kid"], ["friendly_helper"], ["playful_singer"]), upbeat music_prompt for music accompaniment, and richly detailed 3D CGI visual_prompt per scene (zero text in image).`;
+      ? `Create a fresh 5-scene 24s playful rhyming kids voiceover script (${fmt}, strictly between 20 and 30 seconds total) inspired by the theme of "${cand.title}" (${cand.description.slice(0, 240)}). Include varied expressive voice roles across character_ids (e.g. ["toddler_kid"], ["friendly_helper"], ["playful_singer"]) so multiple voices bring the rhyme and dialogue to life.${quizGuidance} Hook: ${brief.hook_pattern_0_3s}. Theme: ${brief.core_educational_theme}. IMPORTANT: For title_working, hook_line, moral_or_learning_goal, narration_or_lyric, and caption_text, use clean KikiMooTv kids wording ONLY — NEVER mention any other YouTube channel name, @handle, trademarked brand (such as CoComelon, Pinkfong, ChuChu, Baby Shark, NuNu, LuLu), or words like "Remix", "Cut Clip", "Transformative", or "Commentary".`
+      : `Write a 5-scene 24s viral KikiMooTv Short script (${fmt}, strictly between 20 and 30 seconds total) faithfully inspired by the analyzed scraped YouTube video "${cand.title}" (${cand.description.slice(0, 220)}) using adaptation: "${bestIdea.title}". Setting/World: ${bestIdea.world_setting}. Visual Style: ${bestIdea.visual_style}. Cast/Characters: ${bestIdea.characters}. Hook: ${bestIdea.hook_line}. Learning/Story Angle: ${bestIdea.learning_angle}. Matched trend signals: ${trendComparison.matched_trend_keywords.join(', ')}. Avoid recent titles: ${recentTitles.slice(0, 6).join('; ')}.${quizGuidance} Keep the scene actions, rhyme rhythm, and visual style closely aligned with the analyzed YouTube trend, with varied character_ids voice roles across scenes (mix ["toddler_kid"], ["friendly_helper"], ["playful_singer"]), upbeat music_prompt for music accompaniment, and richly detailed 3D CGI visual_prompt per scene (zero text in image). IMPORTANT: Never mention any third-party channel names, @handles, trademarked brands, or words like "Remix" in title_working, hook_line, moral_or_learning_goal, narration_or_lyric, or caption_text.`;
 
   const scriptData = await callGeminiJson<Record<string, unknown>>(
     env.DB,
@@ -2858,7 +2905,7 @@ async function produceJobD1(
     }
   }
 
-  const script: NonNullable<ProductionJob['script']> = {
+  const script: NonNullable<ProductionJob['script']> = sanitizeScriptPublicFields({
     script_id: `scr_${randomHex(5)}`,
     brief_id: brief.brief_id,
     title_working: String(scriptData.title_working ?? bestIdea.title),
@@ -2877,7 +2924,7 @@ async function produceJobD1(
     visual_mood: bestIdea.visual_style,
     concept_fingerprint: randomHex(8),
     created_at: new Date().toISOString(),
-  };
+  });
 
   const uniqueness = evaluateConceptUniqueness(script, existingJobs);
   const jobId = `job_${randomHex(5)}`;
@@ -2954,15 +3001,19 @@ async function produceJobD1(
     flow_pack_dir: `r2://flow_packs/${jobId}`,
     flow_renders_received: r2Key ? scenes.length : 0,
     qa_report: qaReport,
-    publish_metadata: {
-      title: `${script.title_working.slice(0, 75)} #Shorts`,
-      description: `${script.moral_or_learning_goal}\n\n#Shorts #KikiMooTv`,
-      tags: Array.from(new Set([...trendComparison.matched_trend_keywords, ...brief.trending_keywords])).slice(0, 8),
-      hashtags: ['#Shorts', '#KikiMooTv'],
-      self_declared_made_for_kids: true,
-      contains_synthetic_media: settings.contains_synthetic_media,
-      publish_at_utc: null,
-    },
+    publish_metadata: sanitizePublishMetadata(
+      {
+        title: `${script.title_working.slice(0, 75)} #Shorts`,
+        description: `${script.moral_or_learning_goal}\n\n#Shorts #KikiMooTv`,
+        tags: Array.from(new Set([...trendComparison.matched_trend_keywords, ...brief.trending_keywords])).slice(0, 8),
+        hashtags: ['#Shorts', '#KikiMooTv'],
+        self_declared_made_for_kids: true,
+        contains_synthetic_media: settings.contains_synthetic_media,
+        publish_at_utc: null,
+      },
+      script.title_working,
+      script.moral_or_learning_goal,
+    ),
     youtube_video_id: null,
     scheduled_publish_at: null,
     published_at: null,
@@ -4106,6 +4157,8 @@ export default {
         .bind(videoId)
         .first<TrendCandidate>();
 
+      const cleanClipTitle = sanitizePublicKidsTitle(plan.source_title, 'KikiMooTv Joyful Kids Song');
+      const clipLearningGoal = 'Playful kids learning fun with KikiMooTv!';
       const job: ProductionJob = {
         job_id: jobId,
         source_video_id: videoId,
@@ -4115,12 +4168,12 @@ export default {
         script: {
           script_id: `scr_${randomHex(4)}`,
           brief_id: `br_${randomHex(4)}`,
-          title_working: `${plan.source_title.slice(0, 48)} Remix`,
+          title_working: cleanClipTitle.slice(0, 60),
           content_format: 'interactive_quiz',
           age_group: '2-5',
           language: 'en',
           hook_line: 'Let us play and count together on KikiMooTv!',
-          moral_or_learning_goal: 'Safe transformative kids remix with KikiMooTv narration',
+          moral_or_learning_goal: clipLearningGoal,
           music_prompt: 'Cheerful marimba melody',
           bpm: 112,
           total_target_seconds: Math.max(20, Math.min(30, plan.recommended_clips[0]?.duration_sec || 24)),
@@ -4132,14 +4185,14 @@ export default {
               caption_text: 'Let us learn and play together!',
               character_ids: ['pip_panda', 'sunny_star'],
               camera_motion: 'wide',
-              fresh_visual_focus: 'Center-safe watermark-free transformative kids clip',
+              fresh_visual_focus: 'Bright cheerful kids learning world',
               visual_prompt: 'Bright joyful kids playful moment',
               sfx_cue: null,
               scene_seed: 1001,
             },
           ],
           full_narration_text: `Look at this fun playful moment on KikiMooTv! Can you spot all the happy colors together?`,
-          unique_world: 'KikiMooTv Safe Clip Studio',
+          unique_world: 'KikiMooTv Playful Kids Studio',
           learning_angle: 'Playful observation',
           visual_mood: 'Bright daylight',
           concept_fingerprint: randomHex(6),
@@ -4160,15 +4213,19 @@ export default {
           reasons: [],
           checked_at: now,
         },
-        publish_metadata: {
-          title: `${plan.source_title.slice(0, 72)} #Shorts`,
-          description: `KikiMooTv transformative kids learning clip!\n\n#Shorts #KikiMooTv #KidsLearning`,
-          tags: ['kids shorts', 'kikimootv', 'kids learning'],
-          hashtags: ['#Shorts', '#KikiMooTv', '#KidsLearning'],
-          self_declared_made_for_kids: true,
-          contains_synthetic_media: true,
-          publish_at_utc: null,
-        },
+        publish_metadata: sanitizePublishMetadata(
+          {
+            title: `${cleanClipTitle.slice(0, 72)} #Shorts`,
+            description: `Watch, sing, and learn together with KikiMooTv!\n\n#Shorts #KikiMooTv #KidsLearning`,
+            tags: ['kids shorts', 'kikimootv', 'kids learning'],
+            hashtags: ['#Shorts', '#KikiMooTv', '#KidsLearning'],
+            self_declared_made_for_kids: true,
+            contains_synthetic_media: true,
+            publish_at_utc: null,
+          },
+          cleanClipTitle,
+          clipLearningGoal,
+        ),
         youtube_video_id: null,
         scheduled_publish_at: null,
         published_at: null,
@@ -4298,7 +4355,7 @@ export default {
       const manifest = {
         job_id: job.job_id,
         channel: 'KikiMooTv',
-        title: job.script?.title_working ?? job.source_title,
+        title: sanitizePublicKidsTitle(job.script?.title_working ?? job.source_title),
         world: job.script?.unique_world ?? 'Storybook Meadow',
         scenes: job.script?.scenes ?? [],
       };
@@ -4557,15 +4614,20 @@ export default {
         if (!qaPassed) job.status = 'qa_failed';
         else if (job.status === 'qa_failed') job.status = job.rendered_video_path ? 'ready_to_publish' : 'awaiting_flow_render';
       } else if (action === 'seo' && job.script) {
-        job.publish_metadata = {
-          title: `${job.script.title_working.slice(0, 75)} #Shorts`,
-          description: `${job.script.moral_or_learning_goal}\n\nWatch KikiMooTv for joyful kids songs and stories!\n#Shorts #KikiMooTv #KidsLearning`,
-          tags: ['kikimootv', 'kids shorts', job.script.content_format.replace(/_/g, ' '), ...(job.brief?.trending_keywords.slice(0, 5) ?? [])],
-          hashtags: ['#Shorts', '#KikiMooTv', '#KidsSongs'],
-          self_declared_made_for_kids: true,
-          contains_synthetic_media: job.publish_metadata?.contains_synthetic_media ?? true,
-          publish_at_utc: job.publish_metadata?.publish_at_utc ?? null,
-        };
+        job.script = sanitizeScriptPublicFields(job.script);
+        job.publish_metadata = sanitizePublishMetadata(
+          {
+            title: `${job.script.title_working.slice(0, 75)} #Shorts`,
+            description: `${job.script.moral_or_learning_goal}\n\nWatch KikiMooTv for joyful kids songs and stories!\n#Shorts #KikiMooTv #KidsLearning`,
+            tags: ['kikimootv', 'kids shorts', job.script.content_format.replace(/_/g, ' '), ...(job.brief?.trending_keywords.slice(0, 5) ?? [])],
+            hashtags: ['#Shorts', '#KikiMooTv', '#KidsSongs'],
+            self_declared_made_for_kids: true,
+            contains_synthetic_media: job.publish_metadata?.contains_synthetic_media ?? true,
+            publish_at_utc: job.publish_metadata?.publish_at_utc ?? null,
+          },
+          job.script.title_working,
+          job.script.moral_or_learning_goal,
+        );
       } else if (action === 'render' && job.script) {
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
         let key: string | null = await renderHfVideoToR2(env, jobId, job.script);

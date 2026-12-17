@@ -16,6 +16,10 @@ import {
   generateSceneSeed,
   type FreshConceptSeed,
 } from './uniqueness.ts';
+import {
+  sanitizePublishMetadata,
+  sanitizeScriptPublicFields,
+} from './metadataSanitizer.ts';
 
 const BLOCKED_TERMS = new Set([
   'blood',
@@ -350,7 +354,7 @@ export async function generateKidsScript(
   const totalSec = scenes.reduce((sum: number, s: { duration_seconds: number }) => sum + s.duration_seconds, 0);
   const fullNarration = scenes.map((s: { narration_or_lyric: string }) => s.narration_or_lyric).join(' ');
 
-  const scriptDraft: KidsScript = {
+  const scriptDraft: KidsScript = sanitizeScriptPublicFields({
     script_id: `scr_${crypto.randomBytes(5).toString('hex')}`,
     brief_id: brief.brief_id,
     title_working: String(parsed.title_working ?? 'KikiMooTv Original Short'),
@@ -369,7 +373,7 @@ export async function generateKidsScript(
     visual_mood: conceptSeed.visual_mood,
     concept_fingerprint: '',
     created_at: new Date().toISOString(),
-  };
+  });
 
   scriptDraft.concept_fingerprint = computeConceptFingerprint(scriptDraft);
   return scriptDraft;
@@ -484,6 +488,7 @@ export async function generateTrendingSeo(
   const prompt = [
     'You are Agent 7 (Trending Kids YouTube Shorts SEO Strategist).',
     'Generate compliant YouTube Made-for-Kids Shorts metadata with zero keyword stuffing, natural parent-friendly tone, and 3 to 5 trending hashtags.',
+    'NEVER include third-party channel names, @handles, trademarked brands (such as CoComelon, Pinkfong, ChuChu, Baby Shark), or words like "Remix", "Cut Clip", or "Transformative" in title, description, tags, or hashtags.',
     '',
     `Working Title: ${script.title_working}`,
     `Format: ${script.content_format}`,
@@ -527,15 +532,19 @@ export async function generateTrendingSeo(
     description = `${description}\n\n${missingTags.join(' ')}`;
   }
 
-  return {
-    title: String(parsed.title ?? `${script.title_working} #Shorts`).slice(0, 100),
-    description: description.slice(0, 5000),
-    tags: Array.isArray(parsed.tags) ? parsed.tags.map(String).slice(0, 15) : trendTerms,
-    hashtags,
-    self_declared_made_for_kids: true,
-    contains_synthetic_media: containsSyntheticMedia,
-    publish_at_utc: publishAtUtc,
-  };
+  return sanitizePublishMetadata(
+    {
+      title: String(parsed.title ?? `${script.title_working} #Shorts`).slice(0, 100),
+      description: description.slice(0, 5000),
+      tags: Array.isArray(parsed.tags) ? parsed.tags.map(String).slice(0, 15) : trendTerms,
+      hashtags,
+      self_declared_made_for_kids: true,
+      contains_synthetic_media: containsSyntheticMedia,
+      publish_at_utc: publishAtUtc,
+    },
+    script.title_working,
+    script.moral_or_learning_goal,
+  );
 }
 
 export async function generateVoicePreviewWav(script: KidsScript): Promise<{

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ProductionJob } from './types.ts';
+import { sanitizePublishMetadata } from './metadataSanitizer.ts';
 
 let cachedAccessToken: string | null = null;
 let cachedTokenExpiresAt = 0;
@@ -97,15 +98,14 @@ export async function uploadShortToYouTube(
   const accessToken = await getYouTubeAccessToken();
 
   const meta = job.publish_metadata;
-  const title = (meta?.title || `${job.script?.title_working ?? job.source_title} #Shorts`).slice(
-    0,
-    100,
+  const safeMeta = sanitizePublishMetadata(
+    meta,
+    job.script?.title_working ?? job.source_title,
+    job.script?.moral_or_learning_goal ?? 'Watch, sing, and learn together with KikiMooTv!',
   );
-  const description = (
-    meta?.description ||
-    `${job.script?.moral_or_learning_goal ?? 'KikiMooTv Kids Short'}\n\n#Shorts #KikiMooTv`
-  ).slice(0, 5000);
-  const tags = (meta?.tags ?? ['kids shorts', 'kikimootv']).slice(0, 15);
+  const title = safeMeta.title.slice(0, 100);
+  const description = safeMeta.description.slice(0, 5000);
+  const tags = safeMeta.tags.slice(0, 15);
 
   const snippet = {
     title,

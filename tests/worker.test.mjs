@@ -2110,3 +2110,102 @@ test('repairs unterminated truncated LLM JSON and produces exact 6-video mix (2 
   assert.ok(aiFormats.has('interactive_quiz'));
   assert.ok(aiFormats.has('bedtime_lullaby'));
 });
+
+test('metadataSanitizer strips third-party handles, brands, Remix, and clip-cutting wording across cut clips, produce, SEO, and D1 self-heal', async () => {
+  const { call, sqlite } = createMockEnv({
+    CRON_AUTH_TOKEN: 'cron_secret_test',
+    GEMINI_API_KEY: 'gem_test_key',
+  });
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const { csrf_token: csrf } = await login.json();
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const nowIso = new Date().toISOString();
+  sqlite
+    .prepare(
+      'INSERT INTO trending_items (video_id, channel_id, channel_name, title, description, published_at, url, duration_seconds, view_count, like_count, velocity_score, engagement_score, category, is_short, processed, discovered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)',
+    )
+    .run(
+      'cocoBaa01',
+      'UCbCmjCuTUZos6Inko4u57UQ',
+      'Cocomelon - Nursery Rhymes',
+      'Baa Baa Black Sheep | @CoComelon Nursery Rhymes Remix',
+      'Sing along with @CoComelon! #cocomelon #nurseryrhymes',
+      nowIso,
+      'https://www.youtube.com/shorts/cocoBaa01',
+      24,
+      900000,
+      45000,
+      95,
+      95,
+      'nursery_rhymes',
+      nowIso,
+    );
+
+  // 1. Direct /api/clips/analyze + /api/clips/cut must strip @CoComelon, CoComelon, Remix, and transformative clip wording
+  const anRes = await call('/api/clips/analyze', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ video_id: 'cocoBaa01' }),
+  });
+  assert.equal(anRes.status, 200);
+
+  const cutRes = await call('/api/clips/cut', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ video_id: 'cocoBaa01', allow_high_risk: true }),
+  });
+  assert.equal(cutRes.status, 202);
+  const cutJob = (await cutRes.json()).job;
+
+  assert.equal(cutJob.script.title_working, 'Baa Baa Black Sheep');
+  assert.equal(cutJob.publish_metadata.title, 'Baa Baa Black Sheep #Shorts');
+  assert.ok(!/cocomelon|@|remix|transformative|cut clip/i.test(cutJob.script.title_working));
+  assert.ok(!/cocomelon|@|remix|transformative|cut clip/i.test(cutJob.script.moral_or_learning_goal));
+  assert.ok(!/cocomelon|@|remix|transformative|cut clip/i.test(cutJob.publish_metadata.title));
+  assert.ok(!/cocomelon|@|remix|transformative|cut clip/i.test(cutJob.publish_metadata.description));
+
+  // 2. Existing dirty job in D1 is automatically sanitized on /api/state
+  const dirtyJob = {
+    ...cutJob,
+    job_id: 'job_dirty01',
+    status: 'ready_to_publish',
+    script: {
+      ...cutJob.script,
+      title_working: 'Baa Baa Black Sheep | @CoComelon Nursery Rhymes Remix',
+      moral_or_learning_goal: 'Safe transformative kids remix from @CoComelon',
+    },
+    publish_metadata: {
+      ...cutJob.publish_metadata,
+      title: 'Baa Baa Black Sheep | @CoComelon Nursery Rhymes Remix #Shorts',
+      description: 'Cutting the videos from @CoComelon Remix!\n\n#Shorts #CoComelon #KikiMooTv',
+    },
+  };
+  sqlite
+    .prepare(
+      'INSERT INTO production_jobs (job_id, source_video_id, source_title, status, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    )
+    .run(
+      'job_dirty01',
+      'cocoBaa01',
+      dirtyJob.source_title,
+      'ready_to_publish',
+      JSON.stringify(dirtyJob),
+      nowIso,
+      nowIso,
+    );
+
+  const stateRes = await call('/api/state', { headers: { cookie } });
+  assert.equal(stateRes.status, 200);
+  const stateData = await stateRes.json();
+  const cleaned = stateData.jobs.find((j) => j.job_id === 'job_dirty01');
+  assert.ok(cleaned);
+  assert.equal(cleaned.script.title_working, 'Baa Baa Black Sheep');
+  assert.equal(cleaned.publish_metadata.title, 'Baa Baa Black Sheep #Shorts');
+  assert.ok(!/cocomelon|@|remix|transformative|cutting/i.test(cleaned.publish_metadata.description));
+  assert.ok(cleaned.publish_metadata.description.includes('#Shorts'));
+  assert.ok(cleaned.publish_metadata.description.includes('#KikiMooTv'));
+});
