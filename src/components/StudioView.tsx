@@ -32,6 +32,7 @@ interface StudioViewProps {
     jobId: string,
     options?: { mode?: 'schedule' | 'publish_now'; publish_at?: string },
   ) => void;
+  onPublishInstagram?: (jobId: string) => void;
 }
 
 export const StudioView: React.FC<StudioViewProps> = ({
@@ -48,6 +49,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
   onApprove,
   onReject,
   onPublishJob,
+  onPublishInstagram,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'published'>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -269,10 +271,25 @@ export const StudioView: React.FC<StudioViewProps> = ({
                       : activeJob.source_video_id.startsWith('custom_') &&
                           activeJob.render_engine_used === 'local_storybook'
                         ? 'Creation Source: Custom Admin Upload'
-                        : 'Creation Source: AI 3D Generated'}
+                        : 'Creation Source: AI Generated'}
                     {' · '}
                     Inspired by trend: {activeJob.source_title}
                   </p>
+                  {activeJob.trend_comparison && (
+                    <div className="mt-2 inline-flex flex-wrap items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] text-emerald-950">
+                      <span className="font-semibold">
+                        Winner:{' '}
+                        {activeJob.trend_comparison.winner_source === 'scraped_yt_trend'
+                          ? `Scraped YT Video (${activeJob.trend_comparison.winner_score}/100)`
+                          : `Our AI Idea (${activeJob.trend_comparison.winner_score}/100)`}
+                      </span>
+                      <span className="text-emerald-800">
+                        Scraped YT: {activeJob.trend_comparison.scraped_score}/100 vs Our AI:{' '}
+                        {activeJob.trend_comparison.original_idea_score}/100
+                      </span>
+                      <span className="text-slate-600">— {activeJob.trend_comparison.reason}</span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -289,6 +306,21 @@ export const StudioView: React.FC<StudioViewProps> = ({
                         : activeJob.rendered_video_url
                           ? 'Re-render 3D MP4'
                           : 'Render 3D MP4'}
+                    </button>
+                  )}
+
+                  {activeJob.rendered_video_url && onPublishInstagram && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => onPublishInstagram(activeJob.job_id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-pink-200 bg-pink-50 text-xs font-medium text-pink-800 hover:bg-pink-100 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {busyAction === `ig-${activeJob.job_id}`
+                        ? 'Posting Reel...'
+                        : activeJob.instagram_media_id
+                          ? 'Repost IG Reel'
+                          : 'Post to IG Reels'}
                     </button>
                   )}
 

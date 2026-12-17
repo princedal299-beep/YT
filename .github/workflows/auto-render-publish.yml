@@ -8,6 +8,7 @@ on:
 jobs:
   render-and-schedule:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,19 +23,21 @@ jobs:
           npm install --no-audit --no-fund
           npm run build
 
-      - name: Install FFmpeg, neural kids TTS fallback, and headless Chromium WebGL
+      - name: Install FFmpeg, neural kids TTS, Hugging Face SDK, yt-dlp, and headless Chromium
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pip
           pip3 install --break-system-packages -q edge-tts yt-dlp || true
-          npm install --no-save --no-audit --no-fund playwright
+          npm install --no-save --no-audit --no-fund @huggingface/inference playwright
           npx playwright install chromium
           npx playwright install-deps chromium || true
 
-      - name: Render Real 3D Three.js Shorts with Expressive Voice & Schedule
+      - name: Render High-Quality AI Diffusion Video / Pixar Keyframes + Expressive Voice & Schedule
         env:
           CLOUDFLARE_WORKER_URL: ${{ secrets.CLOUDFLARE_WORKER_URL }}
           CRON_AUTH_TOKEN: ${{ secrets.CRON_AUTH_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_READ_TOKEN: ${{ secrets.HF_READ_TOKEN }}
         run: node scripts/ci-render-pending.mjs

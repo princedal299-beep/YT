@@ -3,6 +3,7 @@ import {
   CalendarClock,
   Film,
   History,
+  Instagram,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -28,6 +29,7 @@ import {
   produceShort,
   produceTrendingBatch,
   publishNextJob,
+  publishToInstagram,
   refreshJobSeo,
   rejectJob,
   renderJobVideo,
@@ -47,6 +49,7 @@ import {
 } from './api';
 import { AdminLoginView } from './components/AdminLoginView';
 import { HistoryView } from './components/HistoryView';
+import { InstagramView } from './components/InstagramView';
 import { OverviewView } from './components/OverviewView';
 import { ScheduleView } from './components/ScheduleView';
 import { ScoutView } from './components/ScoutView';
@@ -60,13 +63,14 @@ import type {
   PipelineSnapshot,
 } from './types';
 
-type TabKey = 'overview' | 'scout' | 'studio' | 'schedule' | 'history' | 'settings';
+type TabKey = 'overview' | 'scout' | 'studio' | 'schedule' | 'instagram' | 'history' | 'settings';
 
 const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { key: 'overview', label: 'Pipeline Overview', icon: LayoutDashboard },
   { key: 'scout', label: '24/7 Trend DB & Clips', icon: Radio },
   { key: 'studio', label: 'Flow Studio & QA', icon: Film },
   { key: 'schedule', label: '4-Hour Schedule', icon: CalendarClock },
+  { key: 'instagram', label: 'Instagram Reels', icon: Instagram },
   { key: 'history', label: 'Posted History & Audit', icon: History },
   { key: 'settings', label: 'Cast & Settings', icon: SlidersHorizontal },
 ];
@@ -265,7 +269,9 @@ export default function App() {
       await refreshState();
       showNotice(
         'success',
-        `Rendered 9:16 3D MP4 video using ${res.job.render_engine_used ?? 'Three.js 3D Stage'}.`,
+        res.queued_for_ci
+          ? res.message || 'Queued for Hugging Face Wan2.2 + Pixar Cloud Renderer.'
+          : `Rendered 9:16 3D MP4 video using ${res.job.render_engine_used ?? 'Three.js 3D Stage'}.`,
       );
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Video rendering failed.');
@@ -283,6 +289,19 @@ export default function App() {
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Failed to save 3D video.');
       throw err;
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handlePublishToInstagram = async (jobId: string, caption?: string) => {
+    setBusyAction(`ig-${jobId}`);
+    try {
+      const res = await publishToInstagram(jobId, caption);
+      await refreshState();
+      showNotice('success', `Published Reel to Instagram (ID: ${res.instagram_media_id}).`);
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Instagram Reels publish failed.');
     } finally {
       setBusyAction(null);
     }
@@ -922,6 +941,7 @@ export default function App() {
                   onApprove={handleApprove}
                   onReject={handleReject}
                   onPublishJob={(jobId, options) => handlePublishNext(jobId, options)}
+                  onPublishInstagram={(jobId) => handlePublishToInstagram(jobId)}
                 />
               )}
               {activeTab === 'schedule' && (
@@ -931,6 +951,15 @@ export default function App() {
                   onPublishNext={(jobId, options) => handlePublishNext(jobId, options)}
                   onUploadCustomVideo={handleUploadCustomVideo}
                   onTuneAnalytics={handleTuneAnalytics}
+                />
+              )}
+              {activeTab === 'instagram' && (
+                <InstagramView
+                  data={data}
+                  busyAction={busyAction}
+                  onSaveSettings={handleSaveSettings}
+                  onPublishToInstagram={handlePublishToInstagram}
+                  onInspectJob={(jobId) => handleNavigate('studio', jobId)}
                 />
               )}
               {activeTab === 'history' && (

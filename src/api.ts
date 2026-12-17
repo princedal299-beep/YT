@@ -161,9 +161,21 @@ export function markFlowComplete(jobId: string): Promise<{ job: ProductionJob }>
   });
 }
 
-export function renderJobVideo(jobId: string): Promise<{ job: ProductionJob }> {
+export function renderJobVideo(
+  jobId: string,
+): Promise<{ job: ProductionJob; queued_for_ci?: boolean; message?: string }> {
   return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/render`, {
     method: 'POST',
+  });
+}
+
+export function publishToInstagram(
+  jobId: string,
+  caption?: string,
+): Promise<{ job: ProductionJob; instagram_media_id: string; instagram_permalink: string | null }> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/instagram`, {
+    method: 'POST',
+    body: JSON.stringify(caption ? { caption } : {}),
   });
 }
 

@@ -19,6 +19,7 @@ const execFileAsync = promisify(execFile);
 const WORKER_URL = (process.env.CLOUDFLARE_WORKER_URL || '').replace(/\/+$/, '');
 const CRON_TOKEN = (process.env.CRON_AUTH_TOKEN || '').trim();
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const HF_TOKEN = (process.env.HF_TOKEN || process.env.HF_READ_TOKEN || '').trim();
 const FPS = 30;
 
 if (!WORKER_URL || !CRON_TOKEN) {
@@ -33,9 +34,22 @@ const IMAGE_MODELS = [
   'gemini-nano-banana-2.1',
 ];
 
+const HF_I2V_MODELS = [
+  'Wan-AI/Wan2.2-I2V-A14B',
+  'Lightricks/LTX-2.3',
+  'Wan-AI/Wan2.1-I2V-14B-720P',
+];
+
+const HF_T2V_MODELS = [
+  'Wan-AI/Wan2.2-TI2V-5B',
+  'Wan-AI/Wan2.1-T2V-14B',
+  'zai-org/CogVideoX-5b',
+];
+
 const TTS_MODELS = [
-  'gemini-3.8-flash-lite-tts',
+  'gemini-2.5-pro-preview-tts',
   'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
   'gemini-2.5-flash-preview-tts',
 ];
 
@@ -353,12 +367,22 @@ function mapJobToStageProject(job) {
       id: `${job.job_id}-v${idx + 1}`,
       lyric: sc.caption_text || sc.narration_or_lyric || script.title_working || 'KikiMooTv!',
       spokenText: sc.narration_or_lyric || sc.caption_text || script.hook_line || 'KikiMooTv!',
-      durationSec: Math.max(4.0, Number(sc.duration_seconds) || 4.5),
+      durationSec: Math.max(4.5, Number(sc.duration_seconds) || 5.0),
       choreography,
       cameraPreset,
       visualPrompt: sc.visual_prompt || sc.fresh_visual_focus || '',
     };
   });
+
+  // Guarantee total video length stays within 20 to 30 seconds
+  const rawTotalSec = verses.reduce((sum, v) => sum + v.durationSec, 0);
+  if (verses.length > 0 && rawTotalSec < 20) {
+    const scale = 22.0 / Math.max(1, rawTotalSec);
+    for (const v of verses) v.durationSec = Number((v.durationSec * scale).toFixed(2));
+  } else if (verses.length > 0 && rawTotalSec > 30) {
+    const scale = 29.0 / rawTotalSec;
+    for (const v of verses) v.durationSec = Math.max(3.5, Number((v.durationSec * scale).toFixed(2)));
+  }
 
   return {
     id: job.job_id,
@@ -487,40 +511,281 @@ async function probeDurationSec(filePath, fallback = 4.5) {
   }
 }
 
-async function generateScene3DImageFallback(verse, project, outPath) {
-  if (!GEMINI_KEY) return false;
-  const fullPrompt = [
-    'Pixar Disney 3D CGI animated children film still, vertical 9:16 composition, rounded plush 3D cartoon textures, warm volumetric sunlight, vibrant colors, expressive friendly eyes, NO text, NO captions.',
-    `Scene: ${verse.visualPrompt || verse.lyric || project.title}.`,
-  ].join(' ');
+function cleanSubtitle(str, maxLen = 58) {
+  return (
+    String(str || '')
+      .replace(/[^a-zA-Z0-9 !?.,-]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .slice(0, maxLen)
+      .trim() || 'KikiMooTv Kids'
+  );
+}
 
-  for (const model of IMAGE_MODELS) {
-    try {
-      const r = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-        {
+function buildPhotorealPixarPrompt(verse, project) {
+  return [
+    'Ultra-detailed cinematic 9:16 vertical frame, photorealistic cute expressive toddler kids or Disney Pixar 3D CGI animated talking character/food with huge glossy eyes, natural hair/skin/plush textures, warm golden daylight, shallow bokeh background, vibrant kid-safe colors, NO text, NO captions, NO watermarks.',
+    `Story: ${project.title}.`,
+    `Scene action: ${verse.visualPrompt || verse.lyric}.`,
+  ].join(' ');
+}
+
+let cachedHfClient = null;
+async function getHfClient() {
+  if (!HF_TOKEN) return null;
+  if (cachedHfClient !== null) return cachedHfClient || null;
+  try {
+    const mod = await import('@huggingface/inference');
+    const Client = mod.InferenceClient || mod.HfInference;
+    cachedHfClient = Client ? new Client(HF_TOKEN) : false;
+  } catch {
+    cachedHfClient = false;
+  }
+  return cachedHfClient || null;
+}
+
+async function generateSceneKeyframe(verse, project, outPath, hfState) {
+  const fullPrompt = buildPhotorealPixarPrompt(verse, project);
+
+  if (GEMINI_KEY) {
+    for (const model of IMAGE_MODELS) {
+      try {
+        const r = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
           body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: fullPrompt }] }],
-            generationConfig: { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '9:16' } },
+            model,
+            input: fullPrompt,
+            response_modalities: ['image'],
+            response_format: { type: 'image', aspect_ratio: '9:16', mime_type: 'image/png' },
           }),
-        },
-      );
-      if (r.ok) {
-        const d = await r.json();
-        const parts = d.candidates?.[0]?.content?.parts || [];
-        const imgPart = parts.find((p) => p.inlineData?.data);
-        if (imgPart?.inlineData?.data) {
-          fs.writeFileSync(outPath, Buffer.from(imgPart.inlineData.data, 'base64'));
+        });
+        if (r.ok) {
+          const d = await r.json();
+          const b64 =
+            d.output_image?.data ||
+            (d.steps || []).flatMap((s) => s.content || []).find((c) => c.type === 'image' && c.data)?.data;
+          if (b64) {
+            fs.writeFileSync(outPath, Buffer.from(b64, 'base64'));
+            return true;
+          }
+        }
+      } catch {
+        // fall through
+      }
+
+      try {
+        const r = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts: [{ text: fullPrompt }] }],
+              generationConfig: { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '9:16' } },
+            }),
+          },
+        );
+        if (r.ok) {
+          const d = await r.json();
+          const parts = d.candidates?.[0]?.content?.parts || [];
+          const imgPart = parts.find((p) => p.inlineData?.data);
+          if (imgPart?.inlineData?.data) {
+            fs.writeFileSync(outPath, Buffer.from(imgPart.inlineData.data, 'base64'));
+            return true;
+          }
+        }
+      } catch {
+        // next model
+      }
+    }
+  }
+
+  if (HF_TOKEN && !hfState.exhausted) {
+    const hf = await getHfClient();
+    if (hf) {
+      try {
+        const imgBlob = await hf.textToImage(
+          {
+            model: 'black-forest-labs/FLUX.1-schnell',
+            provider: 'auto',
+            inputs: fullPrompt,
+            parameters: { width: 720, height: 1280 },
+          },
+          { signal: AbortSignal.timeout(90_000) },
+        );
+        const buf = Buffer.from(await imgBlob.arrayBuffer());
+        if (buf.byteLength > 8000) {
+          fs.writeFileSync(outPath, buf);
           return true;
         }
+      } catch (err) {
+        const msg = err?.message || String(err);
+        if (/402|403|credit|quota|payment/i.test(msg)) hfState.exhausted = true;
       }
-    } catch {
-      // try next
     }
   }
   return false;
+}
+
+async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hfState) {
+  if (!HF_TOKEN || hfState.exhausted) return false;
+  const hf = await getHfClient();
+  if (!hf) return false;
+
+  const motionPrompt = [
+    `Smooth lively animated video, ${verse.visualPrompt || verse.lyric}, natural facial expressions, smiling talking lips, cute animated gestures, gentle cinematic camera push-in, bright warm lighting`,
+  ].join(' ');
+
+  if (keyframePath && fs.existsSync(keyframePath)) {
+    const imgBlob = new Blob([fs.readFileSync(keyframePath)], { type: 'image/png' });
+    for (const model of HF_I2V_MODELS) {
+      try {
+        console.log(`Animating scene with HF I2V (${model})...`);
+        const vidBlob = await hf.imageToVideo(
+          {
+            model,
+            provider: 'auto',
+            inputs: imgBlob,
+            parameters: { prompt: motionPrompt },
+          },
+          { signal: AbortSignal.timeout(180_000) },
+        );
+        const buf = Buffer.from(await vidBlob.arrayBuffer());
+        if (buf.byteLength > 15_000) {
+          fs.writeFileSync(outMp4Path, buf);
+          return model;
+        }
+      } catch (err) {
+        const msg = err?.message || String(err);
+        console.warn(`HF I2V ${model} skipped: ${msg.slice(0, 140)}`);
+        if (/402|403|credit|quota|payment/i.test(msg)) {
+          hfState.exhausted = true;
+          return false;
+        }
+      }
+    }
+  }
+
+  for (const model of HF_T2V_MODELS) {
+    try {
+      console.log(`Generating scene with HF T2V (${model})...`);
+      const vidBlob = await hf.textToVideo(
+        {
+          model,
+          provider: 'auto',
+          inputs: buildPhotorealPixarPrompt(verse, project) + ' ' + motionPrompt,
+        },
+        { signal: AbortSignal.timeout(180_000) },
+      );
+      const buf = Buffer.from(await vidBlob.arrayBuffer());
+      if (buf.byteLength > 15_000) {
+        fs.writeFileSync(outMp4Path, buf);
+        return model;
+      }
+    } catch (err) {
+      const msg = err?.message || String(err);
+      console.warn(`HF T2V ${model} skipped: ${msg.slice(0, 140)}`);
+      if (/402|403|credit|quota|payment/i.test(msg)) {
+        hfState.exhausted = true;
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState) {
+  const { verseTimings, totalDur, voiceFullWav, bgmWav } = audioBundle;
+  const segList = [];
+  let hfCount = 0;
+  let keyframeCount = 0;
+
+  for (let i = 0; i < verseTimings.length; i += 1) {
+    const v = verseTimings[i];
+    const pngPath = path.join(outDir, `${project.id}_kf_${i}.png`);
+    const rawVidPath = path.join(outDir, `${project.id}_hf_${i}.mp4`);
+    const segPath = path.join(outDir, `${project.id}_aiseg_${i}.mp4`);
+
+    const hasKeyframe = await generateSceneKeyframe(v, project, pngPath, hfState);
+    if (hasKeyframe) keyframeCount += 1;
+
+    const hfModel = await generateSceneHfVideo(v, project, hasKeyframe ? pngPath : null, rawVidPath, hfState);
+    if (hfModel) hfCount += 1;
+
+    if (!hfModel && !hasKeyframe) {
+      return null;
+    }
+
+    const subText = cleanSubtitle(v.lyric, 42).replace(/'/g, '');
+    const captionVf = `drawbox=x=54:y=1530:w=972:h=160:color=0x0f172a@0.72:t=fill,drawtext=text='${subText}':x=(w-text_w)/2:y=1590:fontsize=40:fontcolor=white`;
+
+    if (hfModel) {
+      const baseVf = `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=${FPS}`;
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', `${baseVf},${captionVf}`, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '22', segPath],
+          { timeout: 90_000 },
+        );
+      } catch {
+        await execFileAsync(
+          'ffmpeg',
+          ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', baseVf, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '23', segPath],
+          { timeout: 90_000 },
+        );
+      }
+    } else {
+      const frames = Math.round(v.actualDur * FPS);
+      const panExpr = i % 2 === 0 ? "iw/2-(iw/zoom/2)+on*0.35" : "iw/2-(iw/zoom/2)-on*0.35";
+      const baseVf = `scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='min(zoom+0.0012,1.14)':x='${panExpr}':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=${FPS}`;
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          ['-y', '-i', pngPath, '-vf', `${baseVf},${captionVf}`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '22', '-t', v.actualDur.toFixed(3), segPath],
+          { timeout: 90_000 },
+        );
+      } catch {
+        await execFileAsync(
+          'ffmpeg',
+          ['-y', '-i', pngPath, '-vf', baseVf, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '23', '-t', v.actualDur.toFixed(3), segPath],
+          { timeout: 90_000 },
+        );
+      }
+    }
+
+    segList.push(`file '${segPath.replace(/'/g, "'\\''")}'`);
+  }
+
+  const listTxt = path.join(outDir, `${project.id}_ailist.txt`);
+  const videoOnly = path.join(outDir, `${project.id}_aiv.mp4`);
+  const finalMp4 = path.join(outDir, `${project.id}_ai.mp4`);
+  fs.writeFileSync(listTxt, segList.join('\n'));
+  await execFileAsync('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', listTxt, '-c', 'copy', videoOnly], { timeout: 60_000 });
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y', '-i', videoOnly, '-i', voiceFullWav, '-i', bgmWav,
+      '-filter_complex', '[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
+      '-map', '0:v', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-t', totalDur.toFixed(3), '-movflags', '+faststart', finalMp4,
+    ],
+    { timeout: 60_000 },
+  );
+
+  if (fs.existsSync(finalMp4) && fs.statSync(finalMp4).size > 11.5 * 1024 * 1024) {
+    const compact = path.join(outDir, `${project.id}_ai_compact.mp4`);
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', '-i', finalMp4, '-c:v', 'libx264', '-preset', 'fast', '-crf', '27', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', compact],
+      { timeout: 60_000 },
+    );
+    fs.renameSync(compact, finalMp4);
+  }
+
+  return {
+    mp4Path: finalMp4,
+    engineKey: hfCount > 0 ? 'hf_wan22_i2v' : 'gemini_pixar_motion',
+    summary: hfCount > 0 ? `HF Diffusion Video (${hfCount}/${verseTimings.length} scenes) + Gemini/FLUX Pixar (${keyframeCount})` : `Gemini/FLUX Photoreal Pixar Motion (${keyframeCount}/${verseTimings.length} scenes)`,
+  };
 }
 
 function startStaticDistServer(distDir) {
@@ -564,8 +829,12 @@ async function prepareSyncedAudio(project, outDir) {
     const padWav = path.join(outDir, `${project.id}_vpad_${i}.wav`);
 
     const hasVoice = await generateSceneVoice(v.spokenText, project.voice, rawWav);
+    if (i < project.verses.length - 1) {
+      await new Promise((r) => setTimeout(r, 350));
+    }
     const voiceDur = hasVoice ? await probeDurationSec(rawWav, 3.8) : 0;
-    const dur = Math.max(v.durationSec, voiceDur + 0.55, 4.0);
+    const minShare = Math.max(4.0, 20.5 / Math.max(1, project.verses.length));
+    const dur = Math.max(v.durationSec, voiceDur + 0.55, minShare);
 
     console.log(`Verse ${i + 1}: tts_voice=${hasVoice}, spoken_dur=${voiceDur.toFixed(2)}s, verse_dur=${dur.toFixed(2)}s`);
 
@@ -615,7 +884,7 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     '-i', 'pipe:0',
     '-i', voiceFullWav,
     '-i', bgmWav,
-    '-filter_complex', '[1:a]volume=1.65[v];[2:a]volume=0.18[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
+    '-filter_complex', '[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
     '-map', '0:v',
     '-map', '[aout]',
     '-c:v', 'libx264',
@@ -699,25 +968,12 @@ async function renderJobImageFallback(project, audioBundle, outDir) {
 
   for (let i = 0; i < verseTimings.length; i += 1) {
     const v = verseTimings[i];
-    const pngPath = path.join(outDir, `${project.id}_fb_${i}.png`);
     const segPath = path.join(outDir, `${project.id}_fbseg_${i}.mp4`);
-    const hasImg = await generateScene3DImageFallback(v, project, pngPath);
-    const frames = Math.round(v.actualDur * FPS);
-
-    if (hasImg) {
-      const vf = `scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='min(zoom+0.0012,1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=${FPS}`;
-      await execFileAsync(
-        'ffmpeg',
-        ['-y', '-i', pngPath, '-vf', vf, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '22', '-t', v.actualDur.toFixed(3), segPath],
-        { timeout: 90_000 },
-      );
-    } else {
-      await execFileAsync(
-        'ffmpeg',
-        ['-y', '-f', 'lavfi', '-i', `color=c=${bgPalette[i % bgPalette.length]}:s=1080x1920:r=${FPS}:d=${v.actualDur.toFixed(3)}`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', segPath],
-        { timeout: 60_000 },
-      );
-    }
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', '-f', 'lavfi', '-i', `color=c=${bgPalette[i % bgPalette.length]}:s=1080x1920:r=${FPS}:d=${v.actualDur.toFixed(3)}`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', segPath],
+      { timeout: 60_000 },
+    );
     segList.push(`file '${segPath.replace(/'/g, "'\\''")}'`);
   }
 
@@ -730,7 +986,7 @@ async function renderJobImageFallback(project, audioBundle, outDir) {
     'ffmpeg',
     [
       '-y', '-i', videoOnly, '-i', voiceFullWav, '-i', bgmWav,
-      '-filter_complex', '[1:a]volume=1.65[v];[2:a]volume=0.18[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
+      '-filter_complex', '[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
       '-map', '0:v', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-t', totalDur.toFixed(3), '-movflags', '+faststart', finalMp4,
     ],
     { timeout: 60_000 },
@@ -740,12 +996,12 @@ async function renderJobImageFallback(project, audioBundle, outDir) {
 
 async function renderJobSafeClipCut(job, audioBundle, outDir) {
   const plan = job.clip_plan;
-  const win = plan?.recommended_clips?.[0] || { start_sec: 5, end_sec: 15, duration_sec: 10 };
+  const win = plan?.recommended_clips?.[0] || { start_sec: 2, end_sec: 26, duration_sec: 24 };
   const rawMp4 = path.join(outDir, `${job.job_id}_yt_raw.mp4`);
   const outMp4 = path.join(outDir, `${job.job_id}_clipcut.mp4`);
   const { voiceFullWav, bgmWav } = audioBundle;
-  const startSec = Math.max(0, Number(win.start_sec) || 5);
-  const clipDur = Math.max(4, Math.min(20, Number(win.duration_sec) || 10));
+  const startSec = Math.max(0, Number(win.start_sec) || 2);
+  const clipDur = Math.max(20, Math.min(30, Number(win.duration_sec) || 24));
 
   await execFileAsync(
     'yt-dlp',
@@ -764,6 +1020,7 @@ async function renderJobSafeClipCut(job, audioBundle, outDir) {
     'ffmpeg',
     [
       '-y',
+      '-stream_loop', '-1',
       '-ss', String(startSec),
       '-t', String(clipDur),
       '-i', rawMp4,
@@ -851,33 +1108,55 @@ async function main() {
   console.log(`Found ${jobs.length} pending job(s) to render.`);
   if (jobs.length === 0) return;
 
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimootv-3d-'));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimootv-ai-'));
   let stageCtx = null;
+  const hfState = { exhausted: false };
   try {
-    stageCtx = await openPlaywrightStage().catch((err) => {
-      console.warn('Could not start headless WebGL 3D stage, falling back:', err?.message || err);
-      return null;
-    });
-
     for (const job of jobs) {
       const project = mapJobToStageProject(job);
       const audioBundle = await prepareSyncedAudio(project, outDir);
 
       let mp4Path = null;
-      let usedEngine = stageCtx ? 'Three.js 3D' : 'Image Fallback';
+      let engineKey = 'threejs_3d';
+      let usedEngine = 'Three.js 3D';
+
       if (job.render_engine_used === 'clip_cut_ci' && job.clip_plan) {
         try {
           mp4Path = await renderJobSafeClipCut(job, audioBundle, outDir);
+          engineKey = 'clip_cut_ci';
           usedEngine = 'Safe Clip Cut (yt-dlp + FFmpeg)';
         } catch (clipErr) {
-          console.warn(`Safe clip cut fallback to 3D for ${job.job_id}:`, clipErr?.message || clipErr);
+          console.warn(`Safe clip cut fallback to AI video for ${job.job_id}:`, clipErr?.message || clipErr);
         }
       }
+
       if (!mp4Path) {
+        const aiRes = await renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState).catch((err) => {
+          console.warn(`AI diffusion/Pixar step fallback for ${job.job_id}:`, err?.message || err);
+          return null;
+        });
+        if (aiRes?.mp4Path) {
+          mp4Path = aiRes.mp4Path;
+          engineKey = aiRes.engineKey;
+          usedEngine = aiRes.summary;
+        }
+      }
+
+      if (!mp4Path) {
+        if (!stageCtx) {
+          stageCtx = await openPlaywrightStage().catch((err) => {
+            console.warn('Could not start headless WebGL 3D stage, falling back:', err?.message || err);
+            return null;
+          });
+        }
         if (stageCtx?.page) {
           mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir);
+          engineKey = 'threejs_3d';
+          usedEngine = 'Three.js 3D';
         } else {
           mp4Path = await renderJobImageFallback(project, audioBundle, outDir);
+          engineKey = 'threejs_3d';
+          usedEngine = 'Pastel Fallback';
         }
       }
 
@@ -885,11 +1164,14 @@ async function main() {
       const sizeMb = (mp4Buf.byteLength / (1024 * 1024)).toFixed(2);
       console.log(`Rendered ${job.job_id}: ${sizeMb} MB (${usedEngine})`);
 
-      const upRes = await fetch(`${WORKER_URL}/api/cron/upload-render?job_id=${encodeURIComponent(job.job_id)}`, {
-        method: 'POST',
-        headers: { ...commonHeaders, 'Content-Type': 'video/mp4' },
-        body: mp4Buf,
-      });
+      const upRes = await fetch(
+        `${WORKER_URL}/api/cron/upload-render?job_id=${encodeURIComponent(job.job_id)}&engine=${encodeURIComponent(engineKey)}`,
+        {
+          method: 'POST',
+          headers: { ...commonHeaders, 'Content-Type': 'video/mp4' },
+          body: mp4Buf,
+        },
+      );
       const upData = await upRes.json().catch(() => ({}));
       if (!upRes.ok) {
         console.error(`Failed upload for ${job.job_id} (${upRes.status}):`, upData);

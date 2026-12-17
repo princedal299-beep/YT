@@ -306,7 +306,7 @@ export async function generateKidsScript(
     moral_or_learning_goal: String(parsed.moral_or_learning_goal ?? brief.core_educational_theme),
     music_prompt: String(parsed.music_prompt ?? ''),
     bpm: Math.max(60, Math.min(150, Number(parsed.bpm) || brief.bpm_suggestion)),
-    total_target_seconds: Math.max(15, Math.min(58, totalSec || 24)),
+    total_target_seconds: Math.max(20, Math.min(30, totalSec || 24)),
     scenes,
     full_narration_text: fullNarration,
     unique_world: conceptSeed.world,
@@ -336,9 +336,9 @@ export async function runCoppaAndOriginalityQA(
     reasons.push(...uniquenessEval.reasons);
   }
 
-  const durationOk = script.total_target_seconds >= 15 && script.total_target_seconds <= 58;
+  const durationOk = script.total_target_seconds >= 20 && script.total_target_seconds <= 58;
   if (!durationOk) {
-    reasons.push(`Shorts duration out of 15-58s bounds (${script.total_target_seconds}s)`);
+    reasons.push(`Shorts duration out of 20-58s bounds (${script.total_target_seconds}s)`);
   }
 
   const decisionsAi = getBetaAiClient();

@@ -10,6 +10,7 @@ import type {
   CharacterBible,
   ContentFormat,
   DailyPostingSummary,
+  KidsScript,
   PipelineRuntimeSettings,
   PostedHistoryEntry,
   ProductionJob,
@@ -17,9 +18,9 @@ import type {
   SafeClipPlan,
   ScraperRunRecord,
   TrendCandidate,
+  TrendComparisonResult,
 } from './server/types.ts';
 import {
-  buildFreshConceptSeed,
   evaluateConceptUniqueness,
   STORYBOOK_WORLDS,
 } from './server/uniqueness.ts';
@@ -107,6 +108,10 @@ export interface Env {
   GEMINI_TEXT_MODEL?: string;
   OPENROUTER_API_KEY?: string;
   OPENROUTER_MODEL?: string;
+  HF_TOKEN?: string;
+  HF_READ_TOKEN?: string;
+  INSTAGRAM_ACCESS_TOKEN?: string;
+  INSTAGRAM_IG_USER_ID?: string;
 }
 
 const CHANNEL_ID_RE = /^UC[A-Za-z0-9_-]{20,26}$/;
@@ -362,6 +367,10 @@ function getDefaultSettings(env: Env): PipelineRuntimeSettings {
     youtube_daily_quota_limit: envInt(env.YOUTUBE_DAILY_QUOTA_LIMIT, 10000, 1600, 200000),
     default_age_group: env.DEFAULT_AGE_GROUP?.trim() || '2-5',
     default_language: env.DEFAULT_LANGUAGE?.trim() || 'en',
+    instagram_enabled: envBool(env.INSTAGRAM_ACCESS_TOKEN, Boolean(env.INSTAGRAM_IG_USER_ID?.trim())),
+    instagram_account_id: env.INSTAGRAM_IG_USER_ID?.trim() || '',
+    instagram_handle: '@kikimootv',
+    instagram_auto_post: false,
   };
 }
 
@@ -1131,7 +1140,7 @@ async function renderOmniVideoToR2(
   if (!apiKey) return null;
   await assertNoApiCooldown(env.DB, 'video_cooldown');
 
-  const duration = Math.max(8, Math.min(15, Math.round(script.total_target_seconds || 15)));
+  const duration = Math.max(20, Math.min(30, Math.round(script.total_target_seconds || 24)));
   const slice = duration / Math.max(1, script.scenes.length);
   const prompt = [
     `3D CGI animated kids Short for KikiMooTv, 9:16 vertical, pastel storybook world (${script.unique_world ?? 'meadow'}), cheerful motion, NO text baked in.`,
@@ -1228,6 +1237,191 @@ async function renderOmniVideoToR2(
     }
   }
   return null;
+}
+
+async function renderHfVideoToR2(env: Env, jobId: string, script: KidsScript): Promise<string | null> {
+  const hfToken = env.HF_TOKEN?.trim();
+  if (!hfToken) return null;
+  const sceneText = script.scenes
+    .slice(0, 3)
+    .map((s) => s.visual_prompt)
+    .join(' ')
+    .slice(0, 420);
+  const prompt = `Photorealistic 3D Pixar-quality kids animated vertical Short 9:16, expressive smiling toddler and friendly characters, ${script.unique_world ?? 'storybook world'}, cinematic warm lighting, smooth motion. ${sceneText}`;
+  const models = ['Wan-AI/Wan2.2-TI2V-5B', 'Wan-AI/Wan2.1-T2V-14B'];
+  for (const model of models) {
+    try {
+      const resp = await fetch(`https://router.huggingface.co/hf-inference/models/${model}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${hfToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ inputs: prompt }),
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!resp.ok) continue;
+      const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+      const buf = await resp.arrayBuffer();
+      if (buf.byteLength < 4096) continue;
+      const marker = String.fromCharCode(...new Uint8Array(buf.slice(4, 8)));
+      if (ctype.includes('video/') || marker === 'ftyp') {
+        return saveMediaMp4(env, jobId, buf);
+      }
+    } catch {
+      // Timeout or cold-start: GitHub Actions cloud renderer handles long 60-90s Wan2.2 renders cleanly
+    }
+  }
+  return null;
+}
+
+function getIgSigningSecrets(env: Env): string[] {
+  return Array.from(
+    new Set(
+      [
+        env.SESSION_SECRET?.trim(),
+        env.CRON_AUTH_TOKEN?.trim(),
+        env.INSTAGRAM_ACCESS_TOKEN?.trim(),
+      ].filter((s): s is string => Boolean(s)),
+    ),
+  );
+}
+
+async function publishReelToInstagramD1(
+  env: Env,
+  job: ProductionJob,
+  settings: PipelineRuntimeSettings,
+  origin: string,
+  customCaption?: string,
+): Promise<{ instagram_media_id: string; instagram_permalink: string | null; dry_run: boolean }> {
+  const mediaObj = await loadMediaMp4(env, job.job_id);
+  if (!mediaObj) {
+    throw new ApiHttpError(
+      400,
+      `No rendered MP4 video found for ${job.job_id}. Render or upload the video before posting to Instagram Reels.`,
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const dryRun = envBool(env.DRY_RUN, false);
+  const token = env.INSTAGRAM_ACCESS_TOKEN?.trim() || '';
+  const igUserId = (settings.instagram_account_id?.trim() || env.INSTAGRAM_IG_USER_ID?.trim() || '');
+
+  if (dryRun) {
+    const mediaId = `dryrun_ig_${job.job_id.slice(-8)}`;
+    const permalink = `https://www.instagram.com/reel/${mediaId}/`;
+    job.instagram_media_id = mediaId;
+    job.instagram_published_at = nowIso;
+    job.instagram_permalink = permalink;
+    job.updated_at = nowIso;
+    await saveJobD1(env.DB, job);
+    return { instagram_media_id: mediaId, instagram_permalink: permalink, dry_run: true };
+  }
+
+  if (!token || !/^\d{5,32}$/.test(igUserId)) {
+    throw new ApiHttpError(
+      400,
+      'Instagram Reels publishing requires INSTAGRAM_ACCESS_TOKEN and a numeric INSTAGRAM_IG_USER_ID (set secret in Cloudflare and/or Account ID in Instagram Reels settings).',
+    );
+  }
+
+  const signingSecret = getIgSigningSecrets(env)[0];
+  if (!signingSecret) {
+    throw new ApiHttpError(503, 'Missing signing secret for Instagram media pull.');
+  }
+
+  const exp = Math.floor(Date.now() / 1000) + 900;
+  const sig = await hmacSha256Base64Url(signingSecret, `${job.job_id}:${exp}`);
+  const videoUrl = `${origin.replace(/\/+$/, '')}/api/media/ig-pull/${job.job_id}.mp4?exp=${exp}&sig=${encodeURIComponent(sig)}`;
+
+  const title = job.publish_metadata?.title ?? job.script?.title_working ?? job.source_title;
+  const desc = job.publish_metadata?.description ?? job.script?.moral_or_learning_goal ?? '';
+  const caption = (
+    customCaption?.trim() ||
+    `${title}\n\n${desc}\n\n#Reels #InstagramReels #KidsLearning #KidsSongs #KikiMooTv`
+  ).slice(0, 2000);
+
+  const createResp = await fetch(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        media_type: 'REELS',
+        video_url: videoUrl,
+        caption,
+        share_to_feed: 'true',
+        access_token: token,
+      }).toString(),
+    },
+  );
+  const createData = (await createResp.json().catch(() => ({}))) as {
+    id?: string;
+    error?: { message?: string };
+  };
+  if (!createResp.ok || !createData.id) {
+    throw new ApiHttpError(
+      502,
+      `Instagram container creation failed (${createResp.status}): ${createData.error?.message || 'check token permissions (instagram_content_publish) & IG User ID'}`,
+    );
+  }
+
+  const creationId = createData.id;
+  for (let poll = 0; poll < 8; poll += 1) {
+    const statusResp = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(creationId)}?fields=status_code&access_token=${encodeURIComponent(token)}`,
+    );
+    if (statusResp.ok) {
+      const sData = (await statusResp.json().catch(() => ({}))) as { status_code?: string };
+      if (sData.status_code === 'FINISHED') break;
+      if (sData.status_code === 'ERROR' || sData.status_code === 'EXPIRED') {
+        throw new ApiHttpError(502, `Instagram rejected Reels video processing (status: ${sData.status_code}).`);
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+
+  const pubResp = await fetch(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media_publish`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        creation_id: creationId,
+        access_token: token,
+      }).toString(),
+    },
+  );
+  const pubData = (await pubResp.json().catch(() => ({}))) as {
+    id?: string;
+    error?: { message?: string };
+  };
+  if (!pubResp.ok || !pubData.id) {
+    throw new ApiHttpError(
+      502,
+      `Instagram Reel publish failed (${pubResp.status}): ${pubData.error?.message || 'media container still processing or rejected'}`,
+    );
+  }
+
+  let permalink: string | null = null;
+  try {
+    const infoResp = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(pubData.id)}?fields=permalink&access_token=${encodeURIComponent(token)}`,
+    );
+    if (infoResp.ok) {
+      const info = (await infoResp.json().catch(() => ({}))) as { permalink?: string };
+      if (info.permalink) permalink = info.permalink;
+    }
+  } catch {
+    // Non-fatal if permalink lookup fails
+  }
+
+  job.instagram_media_id = pubData.id;
+  job.instagram_published_at = nowIso;
+  job.instagram_permalink = permalink;
+  job.updated_at = nowIso;
+  await saveJobD1(env.DB, job);
+  return { instagram_media_id: pubData.id, instagram_permalink: permalink, dry_run: false };
 }
 
 async function uploadR2JobToYouTube(
@@ -1608,8 +1802,27 @@ async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') 
     }),
   );
 
-  // Trending seed keyword scraping (0-quota search HTML)
-  const seedKeywords = (defaultChannelsConfig.trending_seed_keywords ?? []).slice(0, 2);
+  // Trending search queries: combine rotated seed topics with live extracted phrases from top recent scraped hits
+  const recentTopRows = await env.DB.prepare(
+    'SELECT title FROM trending_items ORDER BY engagement_score DESC LIMIT 6',
+  )
+    .all<{ title: string }>()
+    .catch(() => ({ results: [] as Array<{ title: string }> }));
+  const dynamicPhrases = recentTopRows.results
+    .map((r) =>
+      r.title
+        .replace(/#\w+/g, '')
+        .replace(/[^\w\s]/g, ' ')
+        .trim()
+        .split(/\s+/)
+        .slice(0, 4)
+        .join(' '),
+    )
+    .filter((p) => p.length >= 6);
+  const allSeeds = defaultChannelsConfig.trending_seed_keywords ?? [];
+  const startIdx = allSeeds.length > 0 ? Math.floor(Date.now() / 1_800_000) % allSeeds.length : 0;
+  const rotatedSeeds = allSeeds.length > 0 ? [...allSeeds.slice(startIdx), ...allSeeds.slice(0, startIdx)] : [];
+  const seedKeywords = Array.from(new Set([...dynamicPhrases.slice(0, 1), ...rotatedSeeds])).slice(0, 3);
   await Promise.all(
     seedKeywords.map(async (kw) => {
       try {
@@ -1895,16 +2108,117 @@ async function pruneD1(env: Env): Promise<void> {
     'DELETE FROM clip_extractions WHERE clip_id NOT IN (SELECT clip_id FROM clip_extractions ORDER BY created_at DESC LIMIT 100)',
   ).run();
 
-  const staleJobs = await env.DB.prepare(
-    "SELECT job_id FROM production_jobs WHERE status IN ('published', 'rejected', 'qa_failed') AND job_id NOT IN (SELECT job_id FROM production_jobs ORDER BY created_at DESC LIMIT 150)",
-  ).all<{ job_id: string }>();
-  for (const row of staleJobs.results) {
-    await deleteMediaMp4(env, row.job_id);
-    await env.DB.prepare('DELETE FROM production_jobs WHERE job_id = ?').bind(row.job_id).run();
+  const jobCountRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM production_jobs').first<{ cnt: number }>();
+  const totalJobs = Number(jobCountRow?.cnt ?? 0);
+  if (totalJobs >= 1000) {
+    const pruneLimit = Math.max(1, totalJobs - 500);
+    const staleJobs = await env.DB.prepare(
+      `SELECT job_id FROM production_jobs
+       WHERE job_id NOT IN (SELECT job_id FROM production_jobs ORDER BY created_at DESC LIMIT 500)
+       ORDER BY CASE WHEN status IN ('published', 'rejected', 'qa_failed') THEN 0 ELSE 1 END ASC, created_at ASC
+       LIMIT ?`,
+    )
+      .bind(pruneLimit)
+      .all<{ job_id: string }>();
+    for (const row of staleJobs.results) {
+      await deleteMediaMp4(env, row.job_id);
+      await env.DB.prepare('DELETE FROM production_jobs WHERE job_id = ?').bind(row.job_id).run();
+    }
   }
+  await env.DB.prepare('DELETE FROM media_chunks WHERE job_id NOT IN (SELECT job_id FROM production_jobs)').run();
   await env.DB.prepare(
-    'DELETE FROM media_chunks WHERE job_id NOT IN (SELECT job_id FROM media_chunks GROUP BY job_id ORDER BY MAX(created_at) DESC LIMIT 6)',
+    'DELETE FROM media_chunks WHERE job_id NOT IN (SELECT job_id FROM media_chunks GROUP BY job_id ORDER BY MAX(created_at) DESC LIMIT 12)',
   ).run();
+}
+
+function isTrademarkedTrend(channelName: string, title: string): boolean {
+  const hay = `${channelName} ${title}`.toLowerCase();
+  return STRICT_TRADEMARK_BRANDS.some((b) => hay.includes(b));
+}
+
+function buildSafeClipPlanForCandidate(cand: TrendCandidate, hasCiTools: boolean): SafeClipPlan {
+  const tm = isTrademarkedTrend(cand.channel_name, cand.title);
+  return {
+    clip_id: `clip_${randomHex(5)}`,
+    source_video_id: cand.video_id,
+    source_title: cand.title,
+    channel_name: cand.channel_name,
+    view_count: cand.view_count,
+    like_count: cand.like_count,
+    trademark_detected: tm,
+    strike_risk_level: tm ? 'high' : 'medium',
+    strike_risk_score: tm ? 88 : 38,
+    recommended_strategy: tm ? 'recreate_original_ai_only' : 'safe_transformative_clip',
+    compliance_warning: tm
+      ? 'Commercial IP detected: recreate 100% original AI scene rather than clipping source.'
+      : 'Trim intro/outro, crop corner logos, and replace audio with original AI voiceover.',
+    excluded_zones: [
+      { start_sec: 0, end_sec: 5, hazard_type: 'channel_intro', reason: 'Channel intro logo sting' },
+    ],
+    recommended_clips: [
+      {
+        start_sec: 2,
+        end_sec: 26,
+        duration_sec: 24,
+        crop_region: 'Center-safe 84% -> 1080x1920',
+        ffmpeg_crop_filter: 'crop=iw*0.84:ih*0.84:iw*0.08:ih*0.08,scale=1080:1920',
+        audio_action: 'strip_and_replace_original_tts',
+        visual_transform: 'Original audio stripped + 9:16 crop',
+        reason_safe: 'Mid-video 24s window without branding',
+      },
+    ],
+    ffmpeg_command_preview: 'ffmpeg -ss 2 -t 24 -an -vf crop=iw*0.84:ih*0.84:iw*0.08:ih*0.08 ...',
+    execution_status: tm ? 'blocked_high_risk' : hasCiTools ? 'planned' : 'tools_missing',
+    output_path: null,
+    tools_available: { ffmpeg: hasCiTools, ytdlp: hasCiTools },
+    created_at: new Date().toISOString(),
+  };
+}
+
+async function resolveNextTrendCandidateD1(
+  env: Env,
+  explicitVideoId?: string,
+  customTheme?: string,
+): Promise<TrendCandidate> {
+  if (explicitVideoId) {
+    const exact = await env.DB.prepare('SELECT * FROM trending_items WHERE video_id = ?')
+      .bind(explicitVideoId)
+      .first<TrendCandidate>();
+    if (exact) return exact;
+  }
+  let cand = await env.DB.prepare(
+    'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC, velocity_score DESC LIMIT 1',
+  ).first<TrendCandidate>();
+  if (cand) return cand;
+
+  if (!customTheme?.trim()) {
+    await runScoutD1(env, 'manual').catch(() => null);
+    cand = await env.DB.prepare(
+      'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC, velocity_score DESC LIMIT 1',
+    ).first<TrendCandidate>();
+    if (cand) return cand;
+  }
+
+  return {
+    video_id: `${customTheme?.trim() ? 'custom' : 'auto'}_${randomHex(4)}`,
+    channel_id: customTheme?.trim() ? 'custom_studio' : 'ai_trend_scout',
+    channel_name: customTheme?.trim() ? 'KikiMooTv Studio' : 'AI Live Trend Radar',
+    title: customTheme?.trim() || 'Live AI Trend Discovery #Shorts',
+    description: customTheme?.trim()
+      ? `Original Shorts direction: ${customTheme.trim()}`
+      : 'AI-generated concept synchronized to current YouTube Shorts engagement trends',
+    published_at: new Date().toISOString(),
+    url: 'https://www.youtube.com/shorts',
+    duration_seconds: 16,
+    view_count: 0,
+    like_count: 0,
+    velocity_score: 100,
+    engagement_score: 100,
+    category: 'trending_ai',
+    is_short: true,
+    processed: false,
+    discovered_at: new Date().toISOString(),
+  };
 }
 
 async function produceJobD1(
@@ -1918,17 +2232,21 @@ async function produceJobD1(
     throw new ApiHttpError(400, 'Set GEMINI_API_KEY or OPENROUTER_API_KEY secret in Cloudflare.');
   }
   const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
-  const existingRows = await env.DB.prepare(
-    'SELECT payload_json FROM production_jobs ORDER BY created_at DESC LIMIT 50',
-  ).all<{ payload_json: string }>();
+  const [existingRows, topScrapedRows] = await Promise.all([
+    env.DB.prepare('SELECT payload_json FROM production_jobs ORDER BY created_at DESC LIMIT 50').all<{ payload_json: string }>(),
+    env.DB.prepare('SELECT * FROM trending_items ORDER BY engagement_score DESC, velocity_score DESC LIMIT 6').all<TrendCandidate>(),
+  ]);
   const existingJobs = existingRows.results.map((r) => JSON.parse(r.payload_json) as ProductionJob);
+  const recentTitles = existingJobs
+    .map((j) => j.script?.title_working ?? j.source_title)
+    .filter(Boolean)
+    .slice(0, 12);
+  const liveTrendSummary = topScrapedRows.results
+    .slice(0, 5)
+    .map((t) => `"${t.title}" (${t.view_count} views, velocity ${Math.round(t.velocity_score)})`)
+    .join('; ');
 
-  const bible = defaultCharacterBible as CharacterBible;
-  const seed = buildFreshConceptSeed(
-    existingJobs,
-    bible.characters.map((c) => c.id),
-  );
-  const fmt =
+  const defaultFmt =
     requestedFormat && VALID_FORMATS.includes(requestedFormat)
       ? requestedFormat
       : VALID_FORMATS[existingJobs.length % VALID_FORMATS.length];
@@ -1940,11 +2258,20 @@ async function produceJobD1(
     'gemini-4-neon',
     'gemini-4-carbon',
   ];
-  const briefData = await callGeminiJson<Record<string, unknown>>(
+
+  // Step 1: Deconstruct the scraped YT video brief AND generate fresh competing AI ideas from live YouTube trends
+  const briefAndCompareData = await callGeminiJson<Record<string, unknown>>(
     env.DB,
     apiKey,
     briefModels,
-    `Deconstruct trending kids video "${cand.title}" into an original ${fmt} brief in world "${seed.world}" with angle "${seed.learning_angle}". Never copy third-party IP.`,
+    [
+      `Analyze the scraped YouTube trend brief "${cand.title}" (views=${cand.view_count}, velocity=${cand.velocity_score}).`,
+      liveTrendSummary ? `Current live scraped YouTube trends right now: ${liveTrendSummary}.` : '',
+      recentTitles.length > 0 ? `Avoid repeating recent produced videos: ${recentTitles.join(' | ')}.` : '',
+      `Score how strongly this scraped YT video matches today's viral Shorts wave (scraped_relevance_score 0-100), AND invent 2 completely original, un-templated KikiMooTv AI video ideas in our_ideas (do NOT force generic counting/animals if current trends favor talking food, photorealistic baby comedy, Pixar adventures, or catchy rhythms). Give each idea its own trend_relevance_score (0-100), matched_trend_keywords, world_setting, visual_style, characters, learning_angle, and hook_line.`,
+    ]
+      .filter(Boolean)
+      .join(' '),
     {
       type: 'OBJECT',
       properties: {
@@ -1956,8 +2283,35 @@ async function produceJobD1(
         pacing_beats: { type: 'ARRAY', items: { type: 'STRING' } },
         trending_keywords: { type: 'ARRAY', items: { type: 'STRING' } },
         originality_notes: { type: 'STRING' },
+        scraped_relevance_score: { type: 'INTEGER' },
+        scraped_match_reason: { type: 'STRING' },
+        our_ideas: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              title: { type: 'STRING' },
+              target_format: { type: 'STRING' },
+              world_setting: { type: 'STRING' },
+              visual_style: { type: 'STRING' },
+              characters: { type: 'STRING' },
+              learning_angle: { type: 'STRING' },
+              hook_line: { type: 'STRING' },
+              trend_relevance_score: { type: 'INTEGER' },
+              matched_trend_keywords: { type: 'ARRAY', items: { type: 'STRING' } },
+              reason: { type: 'STRING' },
+            },
+          },
+        },
       },
-      required: ['hook_pattern_0_3s', 'core_educational_theme', 'emotional_tone', 'bpm_suggestion', 'trending_keywords', 'originality_notes'],
+      required: [
+        'hook_pattern_0_3s',
+        'core_educational_theme',
+        'emotional_tone',
+        'bpm_suggestion',
+        'trending_keywords',
+        'originality_notes',
+      ],
     },
     orKey,
     env.OPENROUTER_MODEL,
@@ -1966,23 +2320,136 @@ async function produceJobD1(
   const brief = {
     brief_id: `brief_${randomHex(5)}`,
     source_video_id: cand.video_id,
-    target_format: fmt,
-    hook_pattern_0_3s: String(briefData.hook_pattern_0_3s ?? ''),
-    core_educational_theme: String(briefData.core_educational_theme ?? ''),
-    emotional_tone: String(briefData.emotional_tone ?? 'joyful'),
-    bpm_suggestion: Number(briefData.bpm_suggestion) || 118,
-    color_palette: Array.isArray(briefData.color_palette) ? briefData.color_palette.map(String) : [],
-    pacing_beats: Array.isArray(briefData.pacing_beats) ? briefData.pacing_beats.map(String) : [],
-    trending_keywords: Array.isArray(briefData.trending_keywords) ? briefData.trending_keywords.map(String) : [],
-    originality_notes: String(briefData.originality_notes ?? ''),
+    target_format: defaultFmt,
+    hook_pattern_0_3s: String(briefAndCompareData.hook_pattern_0_3s ?? ''),
+    core_educational_theme: String(briefAndCompareData.core_educational_theme ?? ''),
+    emotional_tone: String(briefAndCompareData.emotional_tone ?? 'joyful'),
+    bpm_suggestion: Number(briefAndCompareData.bpm_suggestion) || 118,
+    color_palette: Array.isArray(briefAndCompareData.color_palette) ? briefAndCompareData.color_palette.map(String) : [],
+    pacing_beats: Array.isArray(briefAndCompareData.pacing_beats) ? briefAndCompareData.pacing_beats.map(String) : [],
+    trending_keywords: Array.isArray(briefAndCompareData.trending_keywords) ? briefAndCompareData.trending_keywords.map(String) : [],
+    originality_notes: String(briefAndCompareData.originality_notes ?? ''),
     created_at: new Date().toISOString(),
   };
+
+  // Step 2: Relevance & Trend-Match Comparison (Scraped YT Candidate vs. Our Generated AI Ideas)
+  const tmRisk = isTrademarkedTrend(cand.channel_name, cand.title);
+  const canClipCut = Boolean(env.CRON_AUTH_TOKEN?.trim());
+  const isSyntheticCand = cand.video_id.startsWith('auto_') || cand.video_id.startsWith('custom_');
+  const ytVelocitySignal = isSyntheticCand
+    ? 0
+    : Math.min(40, Math.round(Math.log10(Math.max(10, cand.view_count + cand.velocity_score * 10 + 100)) * 7));
+  const aiScrapedRel = Math.max(20, Math.min(100, Number(briefAndCompareData.scraped_relevance_score) || 58));
+  const scrapedScore = Math.max(
+    1,
+    Math.min(
+      100,
+      Math.round(aiScrapedRel * 0.55 + ytVelocitySignal + (tmRisk ? -30 : canClipCut && !isSyntheticCand ? 15 : 0)),
+    ),
+  );
+
+  const rawIdeas = Array.isArray(briefAndCompareData.our_ideas)
+    ? (briefAndCompareData.our_ideas as Array<Record<string, unknown>>)
+    : [];
+  const scoredIdeas = rawIdeas.map((idea) => {
+    const title = String(idea.title ?? '').trim() || brief.core_educational_theme || 'Original Trending Short';
+    const world = String(idea.world_setting ?? '').trim() || 'Dynamic Contemporary Kids World';
+    const angle = String(idea.learning_angle ?? '').trim() || brief.core_educational_theme || 'Playful discovery';
+    const hook = String(idea.hook_line ?? '').trim() || brief.hook_pattern_0_3s;
+    const visualStyle = String(idea.visual_style ?? '').trim() || 'Cinematic Pixar 3D / photorealistic toddler short';
+    const characters = String(idea.characters ?? '').trim() || 'Expressive animated characters';
+    const aiRel = Math.max(30, Math.min(100, Number(idea.trend_relevance_score) || 78));
+    const draftScript = {
+      script_id: 'cmp',
+      brief_id: brief.brief_id,
+      title_working: title,
+      content_format: defaultFmt,
+      age_group: settings.default_age_group,
+      language: settings.default_language,
+      hook_line: hook,
+      moral_or_learning_goal: angle,
+      music_prompt: '',
+      bpm: brief.bpm_suggestion,
+      total_target_seconds: 16,
+      scenes: [],
+      full_narration_text: `${title} ${hook} ${angle}`,
+      unique_world: world,
+      learning_angle: angle,
+      visual_mood: visualStyle,
+      concept_fingerprint: '',
+      created_at: new Date().toISOString(),
+    };
+    const uniq = evaluateConceptUniqueness(draftScript, existingJobs);
+    // Score combines AI trend relevance (65%) + originality/non-repetition vs history (20%) + zero-IP-risk bonus (15%)
+    const finalIdeaScore = Math.max(
+      1,
+      Math.min(100, Math.round(aiRel * 0.65 + (uniq.unique ? uniq.uniqueness_score * 20 : -15) + 15)),
+    );
+    const ideaFmtRaw = String(idea.target_format ?? '');
+    const ideaFmt = VALID_FORMATS.includes(ideaFmtRaw as ContentFormat) ? (ideaFmtRaw as ContentFormat) : defaultFmt;
+    return {
+      title,
+      target_format: requestedFormat && VALID_FORMATS.includes(requestedFormat) ? requestedFormat : ideaFmt,
+      world_setting: world,
+      visual_style: visualStyle,
+      characters,
+      learning_angle: angle,
+      hook_line: hook,
+      matched_trend_keywords: Array.isArray(idea.matched_trend_keywords)
+        ? idea.matched_trend_keywords.map(String)
+        : brief.trending_keywords.slice(0, 5),
+      reason: String(idea.reason ?? 'High original trend relevance & zero copyright strike risk'),
+      finalIdeaScore,
+    };
+  });
+
+  scoredIdeas.sort((a, b) => b.finalIdeaScore - a.finalIdeaScore);
+  const bestIdea = scoredIdeas[0] ?? {
+    title: brief.core_educational_theme || `${cand.title.slice(0, 48)} Original`,
+    target_format: defaultFmt,
+    world_setting: `${cand.title.slice(0, 40)} Inspired World`,
+    visual_style: `${brief.emotional_tone || 'Vibrant'} 3D animated & photorealistic Short`,
+    characters: 'Trend-matched expressive lead character & toddler narrator',
+    learning_angle: brief.core_educational_theme || 'Creative discovery',
+    hook_line: brief.hook_pattern_0_3s || 'Look what happens next!',
+    matched_trend_keywords: brief.trending_keywords.slice(0, 5),
+    reason: 'Original concept inspired by live YouTube trend',
+    finalIdeaScore: isSyntheticCand ? 85 : Math.min(100, Math.round(aiScrapedRel * 0.72 + 20)),
+  };
+
+  const winnerSource: TrendComparisonResult['winner_source'] =
+    scrapedScore > bestIdea.finalIdeaScore && !tmRisk && canClipCut && !isSyntheticCand
+      ? 'scraped_yt_trend'
+      : 'our_ai_idea';
+  const trendComparison: TrendComparisonResult = {
+    winner_source: winnerSource,
+    winner_score: winnerSource === 'scraped_yt_trend' ? scrapedScore : bestIdea.finalIdeaScore,
+    scraped_score: scrapedScore,
+    original_idea_score: bestIdea.finalIdeaScore,
+    scraped_video_id: isSyntheticCand ? null : cand.video_id,
+    scraped_title: isSyntheticCand ? null : cand.title,
+    original_idea_title: bestIdea.title,
+    matched_trend_keywords: Array.from(new Set([...bestIdea.matched_trend_keywords, ...brief.trending_keywords])).slice(0, 6),
+    reason:
+      winnerSource === 'scraped_yt_trend'
+        ? `Scraped YT trend "${cand.title.slice(0, 45)}" scored ${scrapedScore}/100 vs AI idea ${bestIdea.finalIdeaScore}/100 (safe for transformative clip remix).`
+        : `Our AI idea "${bestIdea.title.slice(0, 45)}" scored ${bestIdea.finalIdeaScore}/100 vs scraped YT ${scrapedScore}/100${tmRisk ? ' (trademarked IP avoided)' : ''} — ${bestIdea.reason}.`,
+    compared_at: new Date().toISOString(),
+  };
+
+  const fmt = bestIdea.target_format;
+  brief.target_format = fmt;
+
+  const chosenPrompt =
+    winnerSource === 'scraped_yt_trend'
+      ? `Create a fresh 5-scene 24s transformative commentary & voiceover script (${fmt}, strictly between 20 and 30 seconds total) matching winning scraped YouTube video "${cand.title}". Characters/focus: playful reaction & energetic toddler/kid narrator matching the viral clip momentum. Theme: ${brief.core_educational_theme}.`
+      : `Write a 5-scene 24s viral KikiMooTv Short script (${fmt}, strictly between 20 and 30 seconds total) implementing our winning trend-matched AI idea: "${bestIdea.title}". Setting/World: ${bestIdea.world_setting}. Visual Style: ${bestIdea.visual_style}. Cast/Characters: ${bestIdea.characters}. Hook: ${bestIdea.hook_line}. Learning/Story Angle: ${bestIdea.learning_angle}. Matched trend signals: ${trendComparison.matched_trend_keywords.join(', ')}. Avoid recent titles: ${recentTitles.slice(0, 6).join('; ')}. Make every narration_or_lyric super lively, expressive, rhythmic, and natural for voiceover, and make every visual_prompt richly detailed (cinematic lighting, shallow depth of field, vivid facial emotion, camera_motion, zero text in image).`;
 
   const scriptData = await callGeminiJson<Record<string, unknown>>(
     env.DB,
     apiKey,
     scriptModels,
-    `Write a 4-scene 16s KikiMooTv Pixar-style 3D CGI kids Short script in "${seed.world}" with ${seed.lead_character_id} and ${seed.secondary_character_id}. Theme: ${brief.core_educational_theme}. Make every narration_or_lyric warm, expressive, and natural for a preschool storyteller voiceover, and make every visual_prompt describe rich 3D plush/Pixar characters, lighting, and camera depth with zero text in frame.`,
+    chosenPrompt,
     {
       type: 'OBJECT',
       properties: {
@@ -2016,36 +2483,54 @@ async function produceJobD1(
   );
 
   const rawScenes = (Array.isArray(scriptData.scenes) ? scriptData.scenes : []) as Array<Record<string, unknown>>;
-  const scenes = rawScenes.slice(0, 5).map((s, i) => ({
+  const scenes = rawScenes.slice(0, 6).map((s, i) => ({
     scene_index: i + 1,
-    duration_seconds: Math.max(4, Math.min(8, Number(s.duration_seconds) || 4)),
+    duration_seconds: Math.max(4, Math.min(10, Number(s.duration_seconds) || 5)),
     narration_or_lyric: String(s.narration_or_lyric ?? ''),
     caption_text: String(s.caption_text ?? ''),
-    character_ids: Array.isArray(s.character_ids) ? s.character_ids.map(String) : [seed.lead_character_id],
+    character_ids: Array.isArray(s.character_ids) ? s.character_ids.map(String) : ['lead_character'],
     camera_motion: String(s.camera_motion ?? 'pan'),
-    fresh_visual_focus: String(s.fresh_visual_focus ?? seed.world),
+    fresh_visual_focus: String(s.fresh_visual_focus ?? bestIdea.world_setting),
     visual_prompt: String(s.visual_prompt ?? ''),
     sfx_cue: null,
     scene_seed: randomIntRange(100_000, 999_999_999),
   }));
 
+  if (scenes.length > 0) {
+    let totalDur = scenes.reduce((a, b) => a + b.duration_seconds, 0);
+    let safety = 0;
+    while (totalDur < 20 && safety < 40) {
+      const idx = safety % scenes.length;
+      scenes[idx].duration_seconds += 1;
+      totalDur += 1;
+      safety += 1;
+    }
+    while (totalDur > 30 && safety < 80) {
+      const longest = scenes.reduce((best, cur) => (cur.duration_seconds > best.duration_seconds ? cur : best), scenes[0]);
+      if (longest.duration_seconds <= 4) break;
+      longest.duration_seconds -= 1;
+      totalDur -= 1;
+      safety += 1;
+    }
+  }
+
   const script: NonNullable<ProductionJob['script']> = {
     script_id: `scr_${randomHex(5)}`,
     brief_id: brief.brief_id,
-    title_working: String(scriptData.title_working ?? 'KikiMooTv Original Short'),
+    title_working: String(scriptData.title_working ?? bestIdea.title),
     content_format: fmt,
     age_group: settings.default_age_group,
     language: settings.default_language,
-    hook_line: String(scriptData.hook_line ?? scenes[0]?.narration_or_lyric ?? ''),
-    moral_or_learning_goal: String(scriptData.moral_or_learning_goal ?? brief.core_educational_theme),
+    hook_line: String(scriptData.hook_line ?? bestIdea.hook_line ?? scenes[0]?.narration_or_lyric ?? ''),
+    moral_or_learning_goal: String(scriptData.moral_or_learning_goal ?? bestIdea.learning_angle ?? brief.core_educational_theme),
     music_prompt: String(scriptData.music_prompt ?? ''),
-    bpm: Number(scriptData.bpm) || 118,
-    total_target_seconds: scenes.reduce((a, b) => a + b.duration_seconds, 0) || 16,
+    bpm: Number(scriptData.bpm) || brief.bpm_suggestion || 118,
+    total_target_seconds: Math.max(20, Math.min(30, scenes.reduce((a, b) => a + b.duration_seconds, 0) || 24)),
     scenes,
     full_narration_text: scenes.map((s) => s.narration_or_lyric).join(' '),
-    unique_world: seed.world,
-    learning_angle: seed.learning_angle,
-    visual_mood: seed.visual_mood,
+    unique_world: bestIdea.world_setting,
+    learning_angle: bestIdea.learning_angle,
+    visual_mood: bestIdea.visual_style,
     concept_fingerprint: randomHex(8),
     created_at: new Date().toISOString(),
   };
@@ -2066,9 +2551,36 @@ async function produceJobD1(
     checked_at: new Date().toISOString(),
   };
 
+  let clipPlan: SafeClipPlan | null = null;
+  if (winnerSource === 'scraped_yt_trend' && qaReport.passed) {
+    clipPlan = buildSafeClipPlanForCandidate(cand, canClipCut);
+    clipPlan.execution_status = 'queued_ci';
+    await env.DB.prepare(
+      'INSERT OR REPLACE INTO clip_extractions (clip_id, source_video_id, source_title, channel_name, view_count, like_count, trademark_detected, strike_risk_level, strike_risk_score, recommended_strategy, compliance_warning, plan_json, execution_status, output_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+      .bind(
+        clipPlan.clip_id,
+        clipPlan.source_video_id,
+        clipPlan.source_title,
+        clipPlan.channel_name,
+        clipPlan.view_count,
+        clipPlan.like_count,
+        clipPlan.trademark_detected ? 1 : 0,
+        clipPlan.strike_risk_level,
+        clipPlan.strike_risk_score,
+        clipPlan.recommended_strategy,
+        clipPlan.compliance_warning,
+        JSON.stringify(clipPlan),
+        clipPlan.execution_status,
+        null,
+        clipPlan.created_at,
+      )
+      .run();
+  }
+
   let r2Key: string | null = null;
   let renderNote: string | null = null;
-  if (qaReport.passed && settings.video_engine === 'gemini_omni') {
+  if (qaReport.passed && winnerSource !== 'scraped_yt_trend' && settings.video_engine === 'gemini_omni') {
     try {
       r2Key = await renderOmniVideoToR2(env, jobId, script);
     } catch (err) {
@@ -2079,7 +2591,7 @@ async function produceJobD1(
   const now = new Date().toISOString();
   const status: ProductionJob['status'] = !qaReport.passed
     ? 'qa_failed'
-    : !r2Key || settings.video_engine === 'flow_hybrid'
+    : !r2Key || settings.video_engine === 'flow_hybrid' || winnerSource === 'scraped_yt_trend'
       ? 'awaiting_flow_render'
       : settings.human_approval_required
         ? 'awaiting_human_approval'
@@ -2097,9 +2609,9 @@ async function produceJobD1(
     qa_report: qaReport,
     publish_metadata: {
       title: `${script.title_working.slice(0, 75)} #Shorts`,
-      description: `${script.moral_or_learning_goal}\n\n#Shorts #KikiMooTv #KidsSongs`,
-      tags: ['kids shorts', 'kikimootv', ...brief.trending_keywords.slice(0, 5)],
-      hashtags: ['#Shorts', '#KikiMooTv', '#KidsSongs'],
+      description: `${script.moral_or_learning_goal}\n\n#Shorts #KikiMooTv`,
+      tags: Array.from(new Set([...trendComparison.matched_trend_keywords, ...brief.trending_keywords])).slice(0, 8),
+      hashtags: ['#Shorts', '#KikiMooTv'],
       self_declared_made_for_kids: true,
       contains_synthetic_media: settings.contains_synthetic_media,
       publish_at_utc: null,
@@ -2108,9 +2620,18 @@ async function produceJobD1(
     scheduled_publish_at: null,
     published_at: null,
     error_message: !qaReport.passed ? qaReport.reasons.join('; ') : renderNote,
+    clip_plan: clipPlan,
     rendered_video_path: r2Key,
-    render_engine_used: r2Key ? 'gemini_omni' : settings.video_engine === 'flow_hybrid' ? 'flow_hybrid' : null,
+    render_engine_used:
+      winnerSource === 'scraped_yt_trend'
+        ? 'clip_cut_ci'
+        : r2Key
+          ? 'gemini_omni'
+          : settings.video_engine === 'flow_hybrid'
+            ? 'flow_hybrid'
+            : null,
     upload_mode: null,
+    trend_comparison: trendComparison,
     created_at: now,
     updated_at: now,
   };
@@ -2375,6 +2896,45 @@ export default {
       );
     }
 
+    if (reqPath.startsWith('/api/media/ig-pull/') && request.method === 'GET') {
+      const filename = reqPath.slice('/api/media/ig-pull/'.length);
+      if (!RENDER_FILE_RE.test(filename) || !filename.endsWith('.mp4')) {
+        return jsonResponse({ error: 'Invalid filename' }, 400);
+      }
+      const jobId = filename.replace(/\.mp4$/i, '');
+      const expStr = url.searchParams.get('exp')?.trim() || '';
+      const sig = url.searchParams.get('sig')?.trim() || '';
+      const expSec = Number.parseInt(expStr, 10);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const secrets = getIgSigningSecrets(env);
+      if (!expStr || !sig || !Number.isFinite(expSec) || expSec < nowSec || expSec > nowSec + 1800 || secrets.length === 0) {
+        return jsonResponse({ error: 'Signed pull URL expired or unauthorized.' }, 403);
+      }
+      let sigOk = false;
+      for (const secret of secrets) {
+        const expectedSig = await hmacSha256Base64Url(secret, `${jobId}:${expStr}`);
+        if (timingSafeEquals(sig, expectedSig)) {
+          sigOk = true;
+          break;
+        }
+      }
+      if (!sigOk) {
+        return jsonResponse({ error: 'Invalid media pull signature.' }, 403);
+      }
+      const mediaObj = await loadMediaMp4(env, jobId);
+      if (!mediaObj) return jsonResponse({ error: 'Rendered video not found' }, 404);
+      const respBody: BodyInit =
+        mediaObj.body instanceof Uint8Array ? toStrictArrayBuffer(mediaObj.body) : mediaObj.body;
+      return new Response(respBody, {
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Length': String(mediaObj.size),
+          'Accept-Ranges': 'bytes',
+          ...SECURITY_HEADERS,
+        },
+      });
+    }
+
     if (reqPath.startsWith('/api/cron/')) {
       const expectedCron = env.CRON_AUTH_TOKEN?.trim();
       if (!expectedCron) {
@@ -2395,32 +2955,11 @@ export default {
       if (reqPath === '/api/cron/pending-jobs' && request.method === 'GET') {
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
         let pendingRows = await env.DB.prepare(
-          "SELECT payload_json FROM production_jobs WHERE status = 'awaiting_flow_render' ORDER BY created_at ASC LIMIT 2",
+          "SELECT payload_json FROM production_jobs WHERE status = 'awaiting_flow_render' ORDER BY created_at ASC LIMIT 6",
         ).all<{ payload_json: string }>();
 
         if (pendingRows.results.length === 0 && settings.auto_produce_enabled && (env.GEMINI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim())) {
-          let cand = await env.DB.prepare(
-            'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 1',
-          ).first<TrendCandidate>();
-          if (!cand) {
-            cand = {
-              video_id: `auto_${randomHex(4)}`,
-              channel_id: 'kikimootv_auto',
-              channel_name: 'KikiMooTv Studio',
-              title: 'Happy Counting Rainbow Friends #Shorts',
-              description: 'Original KikiMooTv automated kids Short',
-              published_at: new Date().toISOString(),
-              url: 'https://www.youtube.com/shorts',
-              duration_seconds: 16,
-              view_count: 0,
-              like_count: 0,
-              velocity_score: 100,
-              category: 'nursery_rhymes',
-              is_short: true,
-              processed: false,
-              discovered_at: new Date().toISOString(),
-            };
-          }
+          const cand = await resolveNextTrendCandidateD1(env);
           const created = await produceJobD1(env, cand);
           if (created.status === 'awaiting_flow_render') {
             pendingRows = { results: [{ payload_json: JSON.stringify(created) }] };
@@ -2451,8 +2990,14 @@ export default {
         const mediaKey = await saveMediaMp4(env, jobId, buf);
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
         const job = JSON.parse(row.payload_json) as ProductionJob;
+        const reportedEngine = url.searchParams.get('engine')?.trim();
         job.rendered_video_path = mediaKey;
-        job.render_engine_used = job.render_engine_used === 'clip_cut_ci' ? 'clip_cut_ci' : 'threejs_3d';
+        job.render_engine_used =
+          job.render_engine_used === 'clip_cut_ci'
+            ? 'clip_cut_ci'
+            : reportedEngine === 'hf_wan22_i2v' || reportedEngine === 'gemini_pixar_motion' || reportedEngine === 'threejs_3d'
+              ? (reportedEngine as ProductionJob['render_engine_used'])
+              : 'threejs_3d';
         job.error_message = null;
         job.status = settings.human_approval_required ? 'awaiting_human_approval' : 'ready_to_publish';
         job.updated_at = new Date().toISOString();
@@ -2473,6 +3018,25 @@ export default {
         } else {
           await saveJobD1(env.DB, job);
         }
+        if (
+          settings.instagram_enabled &&
+          settings.instagram_auto_post &&
+          !job.instagram_media_id &&
+          (env.INSTAGRAM_ACCESS_TOKEN?.trim() || envBool(env.DRY_RUN, false))
+        ) {
+          try {
+            await publishReelToInstagramD1(env, job, settings, url.origin);
+          } catch (igErr) {
+            console.warn(
+              JSON.stringify({
+                message: 'Instagram auto cross-post warning',
+                job_id: jobId,
+                error: igErr instanceof Error ? igErr.message : String(igErr),
+              }),
+            );
+          }
+        }
+        await pruneD1(env);
         return jsonResponse({ job });
       }
       return jsonResponse({ error: 'Cron route not found' }, 404);
@@ -2535,6 +3099,7 @@ export default {
         runs,
         perfRows,
         clipRows,
+        totalJobCountRow,
       ] = await Promise.all([
         kvGet(env.DB, 'settings', getDefaultSettings(env)),
         kvGet(env.DB, 'channels', defaultChannelsConfig.channels),
@@ -2549,6 +3114,7 @@ export default {
         env.DB.prepare('SELECT * FROM scraper_runs ORDER BY started_at DESC LIMIT 15').all<Record<string, unknown>>(),
         env.DB.prepare('SELECT * FROM performance_records ORDER BY captured_at DESC LIMIT 40').all(),
         env.DB.prepare('SELECT plan_json FROM clip_extractions ORDER BY created_at DESC LIMIT 20').all<{ plan_json: string }>(),
+        env.DB.prepare('SELECT COUNT(*) AS cnt FROM production_jobs').first<{ cnt: number }>(),
       ]);
       const jobs = jobRows.results.map((r) => {
         const j = JSON.parse(r.payload_json) as ProductionJob & { rendered_video_url?: string | null };
@@ -2622,6 +3188,10 @@ export default {
           clip_used: isClipCut,
           creation_source: creationSource,
           render_engine_used: j.render_engine_used ?? null,
+          instagram_media_id: j.instagram_media_id ?? null,
+          instagram_published_at: j.instagram_published_at ?? null,
+          trend_winner: j.trend_comparison?.winner_source ?? null,
+          relevance_score: j.trend_comparison?.winner_score ?? null,
         });
         const d = dayMap.get(dateUtc) ?? {
           date_utc: dateUtc,
@@ -2686,6 +3256,16 @@ export default {
           total_batches: Math.ceil(candidates.filter((c) => !c.processed).length / Math.max(1, settings.videos_per_day || 6)),
           total_scraper_runs: runs.results.length,
           total_clip_plans: clipPlans.length,
+          total_generated_videos: Number(totalJobCountRow?.cnt ?? jobs.length),
+          db_cleanup_threshold: 1000,
+        },
+        instagram: {
+          enabled: Boolean(settings.instagram_enabled),
+          auto_post: Boolean(settings.instagram_auto_post),
+          account_id: settings.instagram_account_id?.trim() || env.INSTAGRAM_IG_USER_ID?.trim() || '',
+          handle: settings.instagram_handle?.trim() || '@kikimootv',
+          token_configured: Boolean(env.INSTAGRAM_ACCESS_TOKEN?.trim()),
+          reels_posted_count: jobs.filter((j) => Boolean(j.instagram_media_id)).length,
         },
         scraper_runs: runs.results.map((r) => ({ ...r, warnings: JSON.parse(String(r.warnings_json ?? '[]')) })),
         posted_history: { entries: entries.reverse(), daily: Array.from(dayMap.values()).sort((a, b) => b.date_utc.localeCompare(a.date_utc)) },
@@ -2752,6 +3332,18 @@ export default {
         ...(typeof body.use_pre_scheduled_publish_at === 'boolean'
           ? { use_pre_scheduled_publish_at: body.use_pre_scheduled_publish_at }
           : {}),
+        ...(typeof body.instagram_enabled === 'boolean'
+          ? { instagram_enabled: body.instagram_enabled }
+          : {}),
+        ...(typeof body.instagram_auto_post === 'boolean'
+          ? { instagram_auto_post: body.instagram_auto_post }
+          : {}),
+        ...(typeof body.instagram_account_id === 'string' && (/^\d{5,32}$/.test(body.instagram_account_id.trim()) || body.instagram_account_id.trim() === '')
+          ? { instagram_account_id: body.instagram_account_id.trim() }
+          : {}),
+        ...(typeof body.instagram_handle === 'string'
+          ? { instagram_handle: body.instagram_handle.trim().replace(/[^a-zA-Z0-9._@]/g, '').slice(0, 64) }
+          : {}),
       };
       await kvSet(env.DB, 'settings', updated);
       return jsonResponse({ settings: updated });
@@ -2809,28 +3401,8 @@ export default {
     if (reqPath === '/api/jobs/produce' && request.method === 'POST') {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       const vid = typeof body.video_id === 'string' ? body.video_id.trim() : '';
-      let cand = vid
-        ? await env.DB.prepare('SELECT * FROM trending_items WHERE video_id = ?').bind(vid).first<TrendCandidate>()
-        : await env.DB.prepare('SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 1').first<TrendCandidate>();
-      if (!cand) {
-        cand = {
-          video_id: `custom_${randomHex(4)}`,
-          channel_id: 'custom_studio',
-          channel_name: 'KikiMooTv Creative',
-          title: String(body.custom_theme ?? 'Happy Counting Animals #Shorts'),
-          description: 'Original kids Short',
-          published_at: new Date().toISOString(),
-          url: 'https://www.youtube.com/shorts',
-          duration_seconds: 16,
-          view_count: 0,
-          like_count: 0,
-          velocity_score: 100,
-          category: 'nursery_rhymes',
-          is_short: true,
-          processed: false,
-          discovered_at: new Date().toISOString(),
-        };
-      }
+      const customTheme = typeof body.custom_theme === 'string' ? body.custom_theme.trim() : '';
+      const cand = await resolveNextTrendCandidateD1(env, vid || undefined, customTheme || undefined);
       const job = await produceJobD1(env, cand, body.target_format as ContentFormat | undefined);
       return jsonResponse({ job });
     }
@@ -2999,51 +3571,7 @@ export default {
       if (!VIDEO_ID_RE.test(videoId)) return jsonResponse({ error: 'Invalid video_id' }, 400);
       const cand = await env.DB.prepare('SELECT * FROM trending_items WHERE video_id = ?').bind(videoId).first<TrendCandidate>();
       if (!cand) return jsonResponse({ error: 'Candidate not found' }, 404);
-      const tm = STRICT_TRADEMARK_BRANDS.some((b) =>
-        `${cand.channel_name} ${cand.title}`.toLowerCase().includes(b),
-      );
-      const plan: SafeClipPlan = {
-        clip_id: `clip_${randomHex(5)}`,
-        source_video_id: cand.video_id,
-        source_title: cand.title,
-        channel_name: cand.channel_name,
-        view_count: cand.view_count,
-        like_count: cand.like_count,
-        trademark_detected: tm,
-        strike_risk_level: tm ? 'high' : 'medium',
-        strike_risk_score: tm ? 88 : 38,
-        recommended_strategy: tm ? 'recreate_original_ai_only' : 'safe_transformative_clip',
-        compliance_warning: tm
-          ? 'Commercial IP detected: recreate 100% original KikiMooTv AI scene via Gemini Omni.'
-          : 'Trim intro/outro, crop corner logos, and replace audio with original KikiMooTv TTS.',
-        excluded_zones: [
-          { start_sec: 0, end_sec: 5, hazard_type: 'channel_intro', reason: 'Channel intro logo sting' },
-        ],
-        recommended_clips: [
-          {
-            start_sec: 5,
-            end_sec: 15,
-            duration_sec: 10,
-            crop_region: 'Center-safe 84% -> 1080x1920',
-            ffmpeg_crop_filter: 'crop=iw*0.84:ih*0.84:iw*0.08:ih*0.08,scale=1080:1920',
-            audio_action: 'strip_and_replace_original_tts',
-            visual_transform: 'Original audio stripped + 9:16 crop',
-            reason_safe: 'Mid-video window without branding',
-          },
-        ],
-        ffmpeg_command_preview: 'ffmpeg -ss 5 -to 15 -an -vf crop=iw*0.84:ih*0.84:iw*0.08:ih*0.08 ...',
-        execution_status: tm
-          ? 'blocked_high_risk'
-          : env.CRON_AUTH_TOKEN?.trim()
-            ? 'planned'
-            : 'tools_missing',
-        output_path: null,
-        tools_available: {
-          ffmpeg: Boolean(env.CRON_AUTH_TOKEN?.trim()),
-          ytdlp: Boolean(env.CRON_AUTH_TOKEN?.trim()),
-        },
-        created_at: new Date().toISOString(),
-      };
+      const plan = buildSafeClipPlanForCandidate(cand, Boolean(env.CRON_AUTH_TOKEN?.trim()));
       await env.DB.prepare(
         'INSERT OR REPLACE INTO clip_extractions (clip_id, source_video_id, source_title, channel_name, view_count, like_count, trademark_detected, strike_risk_level, strike_risk_score, recommended_strategy, compliance_warning, plan_json, execution_status, output_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
@@ -3123,11 +3651,11 @@ export default {
           moral_or_learning_goal: 'Safe transformative kids remix with KikiMooTv narration',
           music_prompt: 'Cheerful marimba melody',
           bpm: 112,
-          total_target_seconds: plan.recommended_clips[0]?.duration_sec || 10,
+          total_target_seconds: Math.max(20, Math.min(30, plan.recommended_clips[0]?.duration_sec || 24)),
           scenes: [
             {
               scene_index: 1,
-              duration_seconds: plan.recommended_clips[0]?.duration_sec || 10,
+              duration_seconds: Math.max(20, Math.min(30, plan.recommended_clips[0]?.duration_sec || 24)),
               narration_or_lyric: `Look at this fun playful moment on KikiMooTv! Can you spot all the happy colors together?`,
               caption_text: 'Let us learn and play together!',
               character_ids: ['pip_panda', 'sunny_star'],
@@ -3155,7 +3683,7 @@ export default {
           originality_score: 0.92,
           uniqueness_score: 0.91,
           no_cached_image_reuse: true,
-          duration_seconds: plan.recommended_clips[0]?.duration_sec || 10,
+          duration_seconds: Math.max(20, Math.min(30, plan.recommended_clips[0]?.duration_sec || 24)),
           resolution: '1080x1920',
           reasons: [],
           checked_at: now,
@@ -3395,8 +3923,8 @@ export default {
       });
     }
 
-    // Job actions: approve, reject, render, flow-complete, qa, seo, audio
-    const jobMatch = reqPath.match(/^\/api\/jobs\/(job_[a-f0-9]{6,20})\/(approve|reject|render|flow-complete|qa|seo|audio)$/);
+    // Job actions: approve, reject, render, flow-complete, qa, seo, audio, instagram
+    const jobMatch = reqPath.match(/^\/api\/jobs\/(job_[a-f0-9]{6,20})\/(approve|reject|render|flow-complete|qa|seo|audio|instagram)$/);
     if (jobMatch && request.method === 'POST') {
       const [, jobId, action] = jobMatch;
       const row = await env.DB.prepare('SELECT payload_json FROM production_jobs WHERE job_id = ?').bind(jobId).first<{ payload_json: string }>();
@@ -3564,13 +4092,45 @@ export default {
           publish_at_utc: job.publish_metadata?.publish_at_utc ?? null,
         };
       } else if (action === 'render' && job.script) {
-        const key = await renderOmniVideoToR2(env, jobId, job.script);
+        const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+        let key: string | null = await renderHfVideoToR2(env, jobId, job.script);
+        let engineUsed: ProductionJob['render_engine_used'] = 'hf_wan22_i2v';
+        if (!key && settings.video_engine === 'gemini_omni') {
+          try {
+            key = await renderOmniVideoToR2(env, jobId, job.script);
+            engineUsed = 'gemini_omni';
+          } catch (omniErr) {
+            if (!(omniErr instanceof ApiHttpError && omniErr.status === 402 && (env.HF_TOKEN?.trim() || env.CRON_AUTH_TOKEN?.trim()))) {
+              throw omniErr;
+            }
+          }
+        }
         if (!key) {
-          return jsonResponse({ error: 'Gemini Omni render returned no video output. Check GEMINI_API_KEY and model quota.' }, 502);
+          if (env.HF_TOKEN?.trim() || env.CRON_AUTH_TOKEN?.trim()) {
+            job.status = 'awaiting_flow_render';
+            job.error_message = null;
+            job.updated_at = new Date().toISOString();
+            await saveJobD1(env.DB, job);
+            return jsonResponse({
+              job,
+              queued_for_ci: true,
+              message: 'Queued for Hugging Face Wan2.2 + Pixar Cloud Renderer (~30 min cron or trigger GitHub Actions).',
+            });
+          }
+          return jsonResponse({ error: 'No video render output. Set HF_TOKEN (Hugging Face Inference) or GEMINI_API_KEY with Omni quota.' }, 502);
         }
         job.rendered_video_path = key;
-        job.render_engine_used = 'gemini_omni';
-        if (job.status === 'awaiting_flow_render') job.status = 'ready_to_publish';
+        job.render_engine_used = engineUsed;
+        job.error_message = null;
+        if (job.status === 'awaiting_flow_render') {
+          job.status = settings.human_approval_required ? 'awaiting_human_approval' : 'ready_to_publish';
+        }
+      } else if (action === 'instagram') {
+        const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const customCaption = typeof body.caption === 'string' ? body.caption : undefined;
+        const igRes = await publishReelToInstagramD1(env, job, settings, url.origin, customCaption);
+        return jsonResponse({ job, ...igRes });
       }
       job.updated_at = new Date().toISOString();
       await saveJobD1(env.DB, job);

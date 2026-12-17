@@ -1113,3 +1113,304 @@ test('clip cutter reports Ready when CRON_AUTH_TOKEN is set and queues watermark
   assert.equal(histClip.clip_used, true);
   assert.equal(histClip.creation_source, 'scraper_clip_cut');
 });
+
+test('pending-jobs clears up to 6 waiting jobs, DB auto-cleans at 1000 videos, and Instagram Reels publish + signed pull works', async () => {
+  const { env, call, sqlite } = createMockEnv({
+    CRON_AUTH_TOKEN: 'cron-tok-secret-123456',
+    HF_TOKEN: 'hf_test_token_123',
+    INSTAGRAM_ACCESS_TOKEN: 'ig_live_token_abc',
+    INSTAGRAM_IG_USER_ID: '17841400123456789',
+    DRY_RUN: 'true',
+  });
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const { csrf_token: csrf } = await login.json();
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  // 1) Insert 6 awaiting_flow_render jobs -> pending-jobs returns all 6
+  const insStmt = sqlite.prepare(
+    'INSERT INTO production_jobs (job_id, source_video_id, source_title, status, content_format, youtube_video_id, scheduled_publish_at, published_at, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)',
+  );
+  const baseMs = Date.now() - 2_000_000;
+  for (let i = 0; i < 6; i += 1) {
+    const jid = `job_10000${i}aa`;
+    const ts = new Date(baseMs + i * 1000).toISOString();
+    const jobObj = {
+      job_id: jid,
+      source_video_id: `vid_${i}`,
+      source_title: `Pending AI ${i}`,
+      status: 'awaiting_flow_render',
+      brief: null,
+      script: {
+        script_id: `scr_${i}`,
+        brief_id: `br_${i}`,
+        title_working: `Waiting Short ${i}`,
+        content_format: 'nursery_rhyme',
+        age_group: '2-5',
+        language: 'en',
+        hook_line: 'Hi!',
+        moral_or_learning_goal: 'Smile and count!',
+        music_prompt: 'marimba',
+        bpm: 118,
+        total_target_seconds: 16,
+        scenes: [
+          {
+            scene_index: 1,
+            duration_seconds: 4,
+            narration_or_lyric: 'Hello rainbow!',
+            caption_text: 'Rainbow',
+            character_ids: ['pip_panda'],
+            camera_motion: 'zoom in',
+            fresh_visual_focus: 'talking strawberry',
+            visual_prompt: '3D Pixar smiling strawberry in pastel rainbow world',
+            sfx_cue: null,
+          },
+        ],
+        full_narration_text: 'Hello rainbow!',
+        created_at: ts,
+      },
+      flow_pack_dir: null,
+      flow_renders_received: 0,
+      qa_report: null,
+      publish_metadata: null,
+      youtube_video_id: null,
+      scheduled_publish_at: null,
+      published_at: null,
+      error_message: null,
+      created_at: ts,
+      updated_at: ts,
+    };
+    insStmt.run(jid, `vid_${i}`, `Pending AI ${i}`, 'awaiting_flow_render', 'nursery_rhyme', JSON.stringify(jobObj), ts, ts);
+  }
+
+  const pendRes = await call('/api/cron/pending-jobs', {
+    headers: { 'x-cron-token': 'cron-tok-secret-123456' },
+  });
+  assert.equal(pendRes.status, 200);
+  const pendJson = await pendRes.json();
+  assert.equal(pendJson.jobs.length, 6);
+
+  // Clicking Render 3D MP4 when HF API times out queues cleanly for HF cloud CI instead of hard 502 crash
+  globalThis.fetch = async () => new Response('model loading', { status: 503 });
+  const renderRes = await call('/api/jobs/job_100000aa/render', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+  });
+  assert.equal(renderRes.status, 200);
+  const renderJson = await renderRes.json();
+  assert.equal(renderJson.queued_for_ci, true);
+
+  // 2) Upload a valid custom MP4, save Instagram settings, publish Reel, and verify signed pull URL security
+  const mp4 = Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x18]), Buffer.from('ftypmp42'), Buffer.alloc(2048, 7)]);
+  const upRes = await call('/api/jobs/upload-custom?title=Strawberry+Short&content_format=nursery_rhyme&mode=queue_only', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'video/mp4' },
+    body: mp4,
+  });
+  assert.equal(upRes.status, 200);
+  const igJob = (await upRes.json()).job;
+
+  const setRes = await call('/api/settings', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({
+      instagram_enabled: true,
+      instagram_auto_post: true,
+      instagram_account_id: '17841400123456789',
+      instagram_handle: '@kikimootv_kids',
+    }),
+  });
+  assert.equal(setRes.status, 200);
+  assert.equal((await setRes.json()).settings.instagram_enabled, true);
+
+  const igPub = await call(`/api/jobs/${igJob.job_id}/instagram`, {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ caption: 'Cute kids reel #Reels' }),
+  });
+  assert.equal(igPub.status, 200);
+  const igPubJson = await igPub.json();
+  assert.ok(igPubJson.instagram_media_id.startsWith('dryrun_ig_'));
+
+  // Tampered/unauthorized IG pull URL must return 403 even without session
+  const badPull = await call(`/api/media/ig-pull/${igJob.job_id}.mp4?exp=9999999999&sig=tampered`);
+  assert.equal(badPull.status, 403);
+
+  // 3) Insert 995 more published jobs to cross the 1000-video DB threshold -> auto-cleans down to 500
+  for (let i = 6; i < 1001; i += 1) {
+    const jid = `job_${i.toString(16).padStart(8, '0')}`;
+    const ts = new Date(baseMs - i * 1000).toISOString();
+    const jobObj = {
+      job_id: jid,
+      source_video_id: `v_${i}`,
+      source_title: `Old Published ${i}`,
+      status: 'published',
+      brief: null,
+      script: null,
+      flow_pack_dir: null,
+      flow_renders_received: 1,
+      qa_report: null,
+      publish_metadata: null,
+      youtube_video_id: `yt_${i}`,
+      scheduled_publish_at: null,
+      published_at: ts,
+      error_message: null,
+      created_at: ts,
+      updated_at: ts,
+    };
+    insStmt.run(jid, `v_${i}`, `Old Published ${i}`, 'published', 'nursery_rhyme', JSON.stringify(jobObj), ts, ts);
+  }
+
+  const stBeforePrune = await (await call('/api/state', { headers: { cookie } })).json();
+  assert.ok(stBeforePrune.db_stats.total_generated_videos >= 1000);
+  assert.equal(stBeforePrune.db_stats.db_cleanup_threshold, 1000);
+  assert.equal(stBeforePrune.instagram.reels_posted_count, 1);
+
+  // Run cron cycle -> triggers pruneD1 automatically back down to 500
+  await call('/api/cron/upload-render?job_id=' + igJob.job_id + '&engine=hf_wan22_i2v', {
+    method: 'POST',
+    headers: { 'x-cron-token': 'cron-tok-secret-123456', 'content-type': 'video/mp4' },
+    body: mp4,
+  });
+
+  const countAfter = sqlite.prepare('SELECT COUNT(*) AS cnt FROM production_jobs').get();
+  assert.equal(countAfter.cnt, 500);
+});
+
+test('dynamic trend comparison picks higher relevance winner between scraped YT video and original AI idea', async () => {
+  const { call, sqlite } = createMockEnv({
+    CRON_AUTH_TOKEN: 'cron-tok-secret-123456',
+    VIDEO_ENGINE: 'flow_hybrid',
+  });
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const { csrf_token: csrf } = await login.json();
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const nowIso = new Date().toISOString();
+  const insTrend = sqlite.prepare(
+    'INSERT INTO trending_items (video_id, channel_id, channel_name, title, description, published_at, url, duration_seconds, view_count, like_count, velocity_score, engagement_score, category, is_short, processed, discovered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  // Safe viral non-trademark trend (eligible to win via clip_cut_ci)
+  insTrend.run('ytSafeHit1', 'UC_creator_safe', 'Kids Fun Studio', 'Talking Strawberry Smoothie Prank #Shorts', 'viral talking fruit comedy', nowIso, 'https://www.youtube.com/shorts/ytSafeHit1', 16, 15000000, 900000, 25000, 99000, 'trending_search', 1, 0, nowIso);
+  // Lower-relevance / trademarked IP trend (AI idea should beat it)
+  insTrend.run('ytBrandTm2', 'UCbCmjCuTUZos6Inko4u57UQ', 'CoComelon', 'Old Pool Rhyme Repeat #Shorts', 'cocomelon', nowIso, 'https://www.youtube.com/shorts/ytBrandTm2', 16, 5000, 120, 40, 120, 'nursery_rhymes', 1, 0, nowIso);
+
+  let mode = 'scraped_wins';
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes(':generateContent')) {
+      const bodyStr = String(init?.body || '');
+      const isBrief = bodyStr.includes('scraped_relevance_score');
+      const payload = isBrief
+        ? mode === 'scraped_wins'
+          ? {
+              hook_pattern_0_3s: 'Talking berry yells wait!',
+              core_educational_theme: 'Funny talking fruit surprise',
+              emotional_tone: 'comedic',
+              bpm_suggestion: 124,
+              trending_keywords: ['talking fruit', 'viral shorts'],
+              originality_notes: 'Transformative commentary overlay',
+              scraped_relevance_score: 98,
+              scraped_match_reason: 'Peak current viral match',
+              our_ideas: [
+                {
+                  title: 'Slower Traditional Song',
+                  target_format: 'nursery_rhyme',
+                  world_setting: 'Quiet Library Corner',
+                  visual_style: 'Soft watercolor still frames',
+                  characters: 'Quiet bunny',
+                  learning_angle: 'Gentle whisper',
+                  hook_line: 'Shh listen',
+                  trend_relevance_score: 48,
+                  matched_trend_keywords: ['library'],
+                  reason: 'Lower current trend velocity than live clip',
+                },
+              ],
+            }
+          : {
+              hook_pattern_0_3s: 'Toddler giggles with talking waffle',
+              core_educational_theme: 'Funny breakfast surprise',
+              emotional_tone: 'hilarious',
+              bpm_suggestion: 128,
+              trending_keywords: ['talking food', 'photoreal baby'],
+              originality_notes: '100% original photoreal Pixar hybrid',
+              scraped_relevance_score: 45,
+              scraped_match_reason: 'Repeated trademark brand rhyme',
+              our_ideas: [
+                {
+                  title: 'Talking Mango Shake vs Laughing Baby',
+                  target_format: 'nursery_rhyme',
+                  world_setting: 'Sunny Kitchen Counter Cafe',
+                  visual_style: 'Photorealistic cute toddler + Pixar talking mango glass',
+                  characters: 'Laughing toddler + Mango Glass',
+                  learning_angle: 'Funny fruit reaction comedy',
+                  hook_line: 'Dont drink me yet!',
+                  trend_relevance_score: 96,
+                  matched_trend_keywords: ['talking food', 'viral baby'],
+                  reason: 'Directly captures trending photoreal baby + talking food wave with zero copyright risk',
+                },
+              ],
+            }
+        : {
+            title_working: mode === 'scraped_wins' ? 'Talking Strawberry Commentary Remix' : 'Talking Mango Shake vs Laughing Baby',
+            hook_line: 'Wait before you take a bite!',
+            moral_or_learning_goal: 'Playful fruit comedy',
+            music_prompt: 'playful pizzicato bounce',
+            bpm: 126,
+            scenes: [
+              {
+                scene_index: 1,
+                duration_seconds: 16,
+                narration_or_lyric: 'Hey! Do not eat me, tickle my berry hat instead!',
+                caption_text: 'Dont eat me!',
+                character_ids: ['mango_glass'],
+                camera_motion: 'dynamic closeup',
+                fresh_visual_focus: 'Talking smoothie glass blinking big eyes',
+                visual_prompt: 'Photorealistic kitchen counter, smiling toddler laughing next to 3D Pixar talking mango glass with big eyes',
+              },
+            ],
+          };
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }] }),
+        { status: 200 },
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  // Case A: Safe high-velocity scraped YT trend beats lower-scoring AI idea -> clip_cut_ci wins
+  const rA = await call('/api/jobs/produce', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ video_id: 'ytSafeHit1' }),
+  });
+  assert.equal(rA.status, 200);
+  const jobA = (await rA.json()).job;
+  assert.equal(jobA.trend_comparison.winner_source, 'scraped_yt_trend');
+  assert.ok(jobA.trend_comparison.scraped_score > jobA.trend_comparison.original_idea_score);
+  assert.equal(jobA.render_engine_used, 'clip_cut_ci');
+  assert.ok(jobA.clip_plan);
+  assert.ok(jobA.script.total_target_seconds >= 20 && jobA.script.total_target_seconds <= 30);
+
+  // Case B: Higher-relevance AI idea beats lower-scoring/trademarked YT clip -> our_ai_idea wins with its own world/style
+  mode = 'ai_wins';
+  const rB = await call('/api/jobs/produce', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ video_id: 'ytBrandTm2' }),
+  });
+  assert.equal(rB.status, 200);
+  const jobB = (await rB.json()).job;
+  assert.equal(jobB.trend_comparison.winner_source, 'our_ai_idea');
+  assert.ok(jobB.trend_comparison.original_idea_score > jobB.trend_comparison.scraped_score);
+  assert.equal(jobB.script.unique_world, 'Sunny Kitchen Counter Cafe');
+  assert.equal(jobB.script.visual_mood, 'Photorealistic cute toddler + Pixar talking mango glass');
+  assert.ok(jobB.script.total_target_seconds >= 20 && jobB.script.total_target_seconds <= 30);
+});

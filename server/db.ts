@@ -987,11 +987,38 @@ export function pruneDatabaseAndMedia(): {
      )`,
   ).run();
 
-  db.prepare(
+  const clipRes = db.prepare(
     `DELETE FROM clip_extractions WHERE clip_id NOT IN (
        SELECT clip_id FROM clip_extractions ORDER BY created_at DESC LIMIT 100
      )`,
   ).run();
+
+  const totalJobsRow = db.prepare('SELECT COUNT(*) AS cnt FROM production_jobs').get() as { cnt?: number } | undefined;
+  const totalJobs = Number(totalJobsRow?.cnt ?? 0);
+  if (totalJobs >= 1000) {
+    const pruneLimit = Math.max(1, totalJobs - 500);
+    const oldJobs = db
+      .prepare(
+        `SELECT job_id, rendered_video_path FROM production_jobs
+         WHERE job_id NOT IN (SELECT job_id FROM production_jobs ORDER BY created_at DESC LIMIT 500)
+         ORDER BY CASE WHEN status IN ('published', 'rejected', 'qa_failed') THEN 0 ELSE 1 END ASC, created_at ASC
+         LIMIT ?`,
+      )
+      .all(pruneLimit) as Array<{ job_id: string; rendered_video_path: string | null }>;
+    const delJob = db.prepare('DELETE FROM production_jobs WHERE job_id = ?');
+    for (const row of oldJobs) {
+      delJob.run(row.job_id);
+      if (row.rendered_video_path && fs.existsSync(row.rendered_video_path)) {
+        try {
+          fs.unlinkSync(row.rendered_video_path);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    db.prepare('DELETE FROM posted_history WHERE job_id NOT IN (SELECT job_id FROM production_jobs)').run();
+  }
+  void clipRes;
 
   // Clean up stale temp downloads in data/clips_tmp older than 1 hour
   const tmpClipsDir = path.resolve(DATA_DIR, 'clips_tmp');

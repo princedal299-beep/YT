@@ -183,6 +183,19 @@ export interface SafeClipPlan {
   created_at: string;
 }
 
+export interface TrendComparisonResult {
+  winner_source: 'scraped_yt_trend' | 'our_ai_idea';
+  winner_score: number;
+  scraped_score: number;
+  original_idea_score: number;
+  scraped_video_id: string | null;
+  scraped_title: string | null;
+  original_idea_title: string;
+  matched_trend_keywords: string[];
+  reason: string;
+  compared_at: string;
+}
+
 export interface ProductionJob {
   job_id: string;
   source_video_id: string;
@@ -201,9 +214,21 @@ export interface ProductionJob {
   clip_plan?: SafeClipPlan | null;
   rendered_video_path?: string | null;
   rendered_video_url?: string | null;
-  render_engine_used?: 'gemini_omni' | 'threejs_3d' | 'local_storybook' | 'flow_hybrid' | 'clip_cut_ci' | null;
+  render_engine_used?:
+    | 'gemini_omni'
+    | 'hf_wan22_i2v'
+    | 'gemini_pixar_motion'
+    | 'threejs_3d'
+    | 'local_storybook'
+    | 'flow_hybrid'
+    | 'clip_cut_ci'
+    | null;
   upload_mode?: 'youtube_live' | 'dry_run' | null;
   sample_video_url?: string | null;
+  instagram_media_id?: string | null;
+  instagram_published_at?: string | null;
+  instagram_permalink?: string | null;
+  trend_comparison?: TrendComparisonResult | null;
   created_at: string;
   updated_at: string;
 }
@@ -252,6 +277,10 @@ export interface PipelineRuntimeSettings {
   youtube_daily_quota_limit: number;
   default_age_group: string;
   default_language: string;
+  instagram_enabled?: boolean;
+  instagram_account_id?: string;
+  instagram_handle?: string;
+  instagram_auto_post?: boolean;
 }
 
 export interface QuotaStatus {
@@ -316,6 +345,10 @@ export interface PostedHistoryEntry {
   clip_used: boolean;
   creation_source?: 'scraper_clip_cut' | 'ai_3d_generated' | 'admin_upload';
   render_engine_used?: ProductionJob['render_engine_used'];
+  instagram_media_id?: string | null;
+  instagram_published_at?: string | null;
+  trend_winner?: 'scraped_yt_trend' | 'our_ai_idea' | null;
+  relevance_score?: number | null;
 }
 
 export interface DailyPostingSummary {
@@ -337,6 +370,8 @@ export interface DbStats {
   total_batches: number;
   total_scraper_runs: number;
   total_clip_plans: number;
+  total_generated_videos?: number;
+  db_cleanup_threshold?: number;
 }
 
 export interface DaemonStatus {
@@ -378,6 +413,14 @@ export interface PipelineSnapshot {
   clip_plans?: SafeClipPlan[];
   clip_tools?: { ffmpeg: boolean; ytdlp: boolean };
   daemon?: DaemonStatus;
+  instagram?: {
+    enabled: boolean;
+    auto_post: boolean;
+    account_id: string;
+    handle: string;
+    token_configured: boolean;
+    reels_posted_count: number;
+  };
   security?: {
     rbac_enforced: boolean;
     role_required: string;
@@ -402,7 +445,7 @@ export const STATUS_LABELS: Record<JobStatus, string> = {
   pending_deconstruction: 'Pending',
   brief_ready: 'Brief Ready',
   script_ready: 'Script Ready',
-  awaiting_flow_render: 'Awaiting Google Flow',
+  awaiting_flow_render: 'Awaiting AI Render',
   qa_failed: 'QA Blocked',
   awaiting_human_approval: 'Needs Approval',
   ready_to_publish: 'Ready to Schedule',

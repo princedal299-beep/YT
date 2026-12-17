@@ -99,6 +99,10 @@ export interface PostedHistoryEntry {
   clip_used: boolean;
   creation_source?: 'scraper_clip_cut' | 'ai_3d_generated' | 'admin_upload';
   render_engine_used?: ProductionJob['render_engine_used'];
+  instagram_media_id?: string | null;
+  instagram_published_at?: string | null;
+  trend_winner?: 'scraped_yt_trend' | 'our_ai_idea' | null;
+  relevance_score?: number | null;
 }
 
 export interface DailyPostingSummary {
@@ -229,6 +233,19 @@ export interface PublishMetadata {
   publish_at_utc: string | null;
 }
 
+export interface TrendComparisonResult {
+  winner_source: 'scraped_yt_trend' | 'our_ai_idea';
+  winner_score: number;
+  scraped_score: number;
+  original_idea_score: number;
+  scraped_video_id: string | null;
+  scraped_title: string | null;
+  original_idea_title: string;
+  matched_trend_keywords: string[];
+  reason: string;
+  compared_at: string;
+}
+
 export interface ProductionJob {
   job_id: string;
   source_video_id: string;
@@ -246,8 +263,20 @@ export interface ProductionJob {
   error_message: string | null;
   clip_plan?: SafeClipPlan | null;
   rendered_video_path?: string | null;
-  render_engine_used?: 'gemini_omni' | 'threejs_3d' | 'local_storybook' | 'flow_hybrid' | 'clip_cut_ci' | null;
+  render_engine_used?:
+    | 'gemini_omni'
+    | 'hf_wan22_i2v'
+    | 'gemini_pixar_motion'
+    | 'threejs_3d'
+    | 'local_storybook'
+    | 'flow_hybrid'
+    | 'clip_cut_ci'
+    | null;
   upload_mode?: 'youtube_live' | 'dry_run' | null;
+  instagram_media_id?: string | null;
+  instagram_published_at?: string | null;
+  instagram_permalink?: string | null;
+  trend_comparison?: TrendComparisonResult | null;
   created_at: string;
   updated_at: string;
 }
@@ -267,6 +296,10 @@ export interface PipelineRuntimeSettings {
   youtube_daily_quota_limit: number;
   default_age_group: string;
   default_language: string;
+  instagram_enabled?: boolean;
+  instagram_account_id?: string;
+  instagram_handle?: string;
+  instagram_auto_post?: boolean;
 }
 
 export interface QuotaStatus {
