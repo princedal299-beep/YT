@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CalendarClock,
   Film,
@@ -83,6 +83,7 @@ export default function App() {
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [cooldownInfo, setCooldownInfo] = useState<{ remainingSeconds: number; message: string } | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const daemonWasRunningRef = useRef(false);
 
   const showNotice = useCallback((type: 'success' | 'error', text: string) => {
     setNotice({ type, text });
@@ -119,6 +120,22 @@ export default function App() {
       setUnauthorizedHandler(null);
     };
   }, []);
+
+  useEffect(() => {
+    const isRunning = Boolean(data?.daemon?.running);
+    if (!isRunning) {
+      if (daemonWasRunningRef.current) {
+        daemonWasRunningRef.current = false;
+        showNotice('success', '24/7 background agent cycle finished and updated the queue.');
+      }
+      return;
+    }
+    daemonWasRunningRef.current = true;
+    const pollId = window.setInterval(() => {
+      void refreshState();
+    }, 3000);
+    return () => window.clearInterval(pollId);
+  }, [data?.daemon?.running, refreshState, showNotice]);
 
   useEffect(() => {
     let active = true;
@@ -462,12 +479,17 @@ export default function App() {
   };
 
   const handleRunAgentNow = async () => {
-    setBusyAction('agent');
     try {
       const res = await runAutonomousAgentNow();
       await refreshState();
       if (res.skipped) {
-        showNotice('error', res.reason ?? 'Agent cycle already in progress.');
+        showNotice('error', res.reason ?? '24/7 Agent cycle already running in background.');
+      } else if (res.background || res.running) {
+        daemonWasRunningRef.current = true;
+        showNotice(
+          'success',
+          '24/7 Agent started in a background worker thread — you can continue using all tabs freely.',
+        );
       } else {
         showNotice(
           'success',
@@ -478,8 +500,6 @@ export default function App() {
       }
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : '24/7 Agent run failed.');
-    } finally {
-      setBusyAction(null);
     }
   };
 
@@ -776,7 +796,7 @@ export default function App() {
           <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
-              disabled={busyAction !== null}
+              disabled={busyAction === 'settings'}
               onClick={handleTogglePipeline}
               className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium disabled:opacity-50 whitespace-nowrap shrink-0 ${
                 pipelineActive

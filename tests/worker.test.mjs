@@ -358,6 +358,7 @@ test('pipeline: scout, state quota self-heal, produce fallback, custom chunked u
     ).status,
     200,
   );
+  // High-risk commercial trademark video is blocked (403) by Trademark Guard unless overridden
   assert.equal(
     (
       await call('/api/clips/cut', {
@@ -366,7 +367,7 @@ test('pipeline: scout, state quota self-heal, produce fallback, custom chunked u
         body: JSON.stringify({ video_id: 'vid123456' }),
       })
     ).status,
-    400,
+    403,
   );
   assert.equal(
     (
@@ -941,7 +942,7 @@ test('youtube scraper: falls back to channel /shorts HTML + search ytInitialData
   const { csrf_token: csrf } = await login.json();
   const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
 
-  const agentRes = await call('/api/agent/run-now', {
+  const agentRes = await call('/api/agent/run-now?sync=1', {
     method: 'POST',
     headers: { cookie, 'x-csrf-token': csrf },
   });
@@ -1009,4 +1010,106 @@ test('server/scraper.ts parses CDATA RSS, NaN-safe dates, and balanced ytInitial
   assert.equal(cands[0].view_count, 2300000);
   assert.equal(cands[0].duration_seconds, 52);
   assert.equal(cands[0].is_short, true);
+});
+
+test('POST /api/agent/run-now runs non-blocking via ctx.waitUntil without locking the UI or double-running', async () => {
+  const { call, ctx } = createMockEnv({ AUTO_PRODUCE_ENABLED: 'false' });
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('feeds/videos.xml')) {
+      await new Promise((r) => setTimeout(r, 30));
+      return new Response('<feed></feed>', { status: 200 });
+    }
+    if (u.includes('youtube.com/')) {
+      return new Response('<html></html>', { status: 200 });
+    }
+    return new Response('{}', { status: 200 });
+  };
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const { csrf_token: csrf } = await login.json();
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const run1 = await call('/api/agent/run-now', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+  });
+  assert.equal(run1.status, 202);
+  const run1Json = await run1.json();
+  assert.equal(run1Json.background, true);
+  assert.equal(run1Json.started, true);
+  assert.equal(run1Json.running, true);
+
+  // While running in background, /api/state works immediately and reports daemon.running = true
+  const stDuring = await call('/api/state', { headers: { cookie } });
+  assert.equal(stDuring.status, 200);
+  assert.equal((await stDuring.json()).daemon.running, true);
+
+  // Duplicate trigger while in-flight skips gracefully without spawning parallel runs
+  const run2 = await call('/api/agent/run-now', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+  });
+  const run2Json = await run2.json();
+  assert.equal(run2Json.skipped, true);
+  assert.equal(run2Json.running, true);
+
+  await ctx.flush();
+
+  const stAfter = await call('/api/state', { headers: { cookie } });
+  assert.equal(stAfter.status, 200);
+  assert.equal((await stAfter.json()).daemon.running, false);
+});
+
+test('clip cutter reports Ready when CRON_AUTH_TOKEN is set and queues watermark-free clip_cut_ci job', async () => {
+  const { call, sqlite } = createMockEnv({ CRON_AUTH_TOKEN: 'test-cron-token-abcdef' });
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const { csrf_token: csrf } = await login.json();
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const stRes = await call('/api/state', { headers: { cookie } });
+  assert.equal(stRes.status, 200);
+  const st = await stRes.json();
+  assert.deepEqual(st.clip_tools, { ffmpeg: true, ytdlp: true });
+
+  const nowIso = new Date().toISOString();
+  sqlite
+    .prepare(
+      'INSERT INTO trending_items (video_id, channel_id, channel_name, title, description, published_at, url, duration_seconds, view_count, like_count, velocity_score, engagement_score, category, is_short, processed, discovered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    .run('safeClip99', 'UC_safe_chan', 'Friendly Kids Nursery', 'Counting Ducks Splash #Shorts', 'kids', nowIso, 'https://www.youtube.com/shorts/safeClip99', 15, 50000, 1200, 90, 95, 'nursery_rhymes', 1, 0, nowIso);
+
+  const analyzeRes = await call('/api/clips/analyze', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ video_id: 'safeClip99' }),
+  });
+  assert.equal(analyzeRes.status, 200);
+  const analyzeJson = await analyzeRes.json();
+  assert.equal(analyzeJson.plan.execution_status, 'planned');
+  assert.deepEqual(analyzeJson.plan.tools_available, { ffmpeg: true, ytdlp: true });
+
+  const cutRes = await call('/api/clips/cut', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ video_id: 'safeClip99' }),
+  });
+  assert.equal(cutRes.status, 202);
+  const cutJson = await cutRes.json();
+  assert.equal(cutJson.plan.execution_status, 'queued_ci');
+  assert.equal(cutJson.job.render_engine_used, 'clip_cut_ci');
+  assert.equal(cutJson.job.status, 'awaiting_flow_render');
+
+  const stAfterCut = await (await call('/api/state', { headers: { cookie } })).json();
+  const histClip = stAfterCut.posted_history.entries.find((e) => e.job_id === cutJson.job.job_id);
+  assert.ok(histClip);
+  assert.equal(histClip.clip_used, true);
+  assert.equal(histClip.creation_source, 'scraper_clip_cut');
 });

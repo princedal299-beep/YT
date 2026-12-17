@@ -12,11 +12,16 @@ export interface CharacterRig {
   head?: THREE.Group;
   leftArm?: THREE.Object3D;
   rightArm?: THREE.Object3D;
+  leftLeg?: THREE.Object3D;
+  rightLeg?: THREE.Object3D;
   leftEar?: THREE.Object3D;
   rightEar?: THREE.Object3D;
   tail?: THREE.Object3D;
   trunk?: THREE.Object3D;
   propeller?: THREE.Object3D;
+  mouth?: THREE.Object3D;
+  flame?: THREE.Object3D;
+  antenna?: THREE.Object3D;
   eyelids?: THREE.Object3D[];
   wheels?: THREE.Object3D[];
   oars?: THREE.Object3D[];
@@ -1078,6 +1083,311 @@ function buildHeroStar(accentHex: string): RigParts {
   return { body, sparkles, eyelids };
 }
 
+function buildHumanBoy(accentHex: string): RigParts {
+  const body = new THREE.Group();
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xfcd5b5, roughness: 0.65 });
+  const shirtMat = new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.75 });
+  const jeansMat = new THREE.MeshStandardMaterial({ color: 0x1e40af, roughness: 0.85 });
+  const shoeMat = new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.45 });
+  const hairMat = new THREE.MeshStandardMaterial({ color: 0x451a03, roughness: 0.82 });
+  const capMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.5 });
+
+  const makeLeg = (x: number) => {
+    const legGroup = new THREE.Group();
+    legGroup.position.set(x, 0.56, 0);
+    const pant = new THREE.Mesh(new THREE.CapsuleGeometry(0.13, 0.28, 8, 12), jeansMat);
+    pant.position.y = -0.18;
+    pant.castShadow = true;
+    const shoe = new THREE.Mesh(new THREE.SphereGeometry(0.16, 14, 12), shoeMat);
+    shoe.scale.set(0.95, 0.65, 1.45);
+    shoe.position.set(0, -0.45, 0.07);
+    shoe.castShadow = true;
+    legGroup.add(pant, shoe);
+    body.add(legGroup);
+    return legGroup;
+  };
+  const leftLeg = makeLeg(-0.2);
+  const rightLeg = makeLeg(0.2);
+
+  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.36, 0.34, 12, 16), shirtMat);
+  torso.position.y = 0.88;
+  torso.castShadow = true;
+  const overall = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.42, 0.44), jeansMat);
+  overall.position.set(0, 0.72, 0.04);
+  body.add(torso, overall);
+
+  const makeArm = (side: number) => {
+    const g = new THREE.Group();
+    g.position.set(side * 0.42, 1.08, 0);
+    const sleeve = new THREE.Mesh(new THREE.CapsuleGeometry(0.1, 0.28, 8, 12), shirtMat);
+    sleeve.position.set(side * 0.06, -0.16, 0);
+    sleeve.rotation.z = -side * 0.28;
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.11, 12, 12), skinMat);
+    hand.position.set(side * 0.14, -0.34, 0.04);
+    g.add(sleeve, hand);
+    body.add(g);
+    return g;
+  };
+  const leftArm = makeArm(-1);
+  const rightArm = makeArm(1);
+
+  const head = new THREE.Group();
+  head.position.set(0, 1.56, 0.02);
+  body.add(head);
+  const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.44, 24, 20), skinMat);
+  cranium.castShadow = true;
+  head.add(cranium);
+  for (const [hx, hy, hz, r] of [[0, 0.36, -0.05, 0.36], [-0.24, 0.26, -0.12, 0.24], [0.24, 0.26, -0.12, 0.24]]) {
+    const h = new THREE.Mesh(new THREE.SphereGeometry(r, 14, 12), hairMat);
+    h.position.set(hx, hy, hz);
+    head.add(h);
+  }
+  const capDome = new THREE.Mesh(new THREE.SphereGeometry(0.45, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.48), capMat);
+  capDome.position.set(0, 0.1, -0.02);
+  capDome.rotation.x = -0.18;
+  const capBrim = new THREE.Mesh(new THREE.CylinderGeometry(0.44, 0.46, 0.06, 16, 1, false, -0.9, 1.8), capMat);
+  capBrim.position.set(0, 0.16, 0.26);
+  head.add(capDome, capBrim);
+
+  const mouth = new THREE.Mesh(
+    new THREE.TorusGeometry(0.09, 0.026, 8, 16, Math.PI),
+    new THREE.MeshStandardMaterial({ color: 0xe11d48, roughness: 0.4 })
+  );
+  mouth.rotation.z = Math.PI;
+  mouth.position.set(0, -0.1, 0.42);
+  head.add(mouth);
+
+  const eyelids = addGlossyEyes(head, 0.05, 0.4, 0.17, 1.0, { withSmile: false, eyelidColor: 0xfcd5b5 });
+  return { body, head, leftArm, rightArm, leftLeg, rightLeg, mouth, eyelids };
+}
+
+function buildHumanGirl(accentHex: string): RigParts {
+  const body = new THREE.Group();
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xfde2c8, roughness: 0.65 });
+  const dressMat = new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.72 });
+  const shoeMat = new THREE.MeshStandardMaterial({ color: 0x8b5cf6, roughness: 0.4 });
+  const hairMat = new THREE.MeshStandardMaterial({ color: 0x713f12, roughness: 0.8 });
+  const bowMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.4 });
+
+  const makeLeg = (x: number) => {
+    const g = new THREE.Group();
+    g.position.set(x, 0.52, 0);
+    const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.11, 0.26, 8, 12), skinMat);
+    leg.position.y = -0.16;
+    const shoe = new THREE.Mesh(new THREE.SphereGeometry(0.15, 14, 12), shoeMat);
+    shoe.scale.set(0.95, 0.65, 1.4);
+    shoe.position.set(0, -0.41, 0.06);
+    g.add(leg, shoe);
+    body.add(g);
+    return g;
+  };
+  const leftLeg = makeLeg(-0.19);
+  const rightLeg = makeLeg(0.19);
+
+  const skirt = new THREE.Mesh(new THREE.ConeGeometry(0.52, 0.68, 22), dressMat);
+  skirt.position.y = 0.76;
+  skirt.castShadow = true;
+  const upper = new THREE.Mesh(new THREE.SphereGeometry(0.32, 18, 16), dressMat);
+  upper.position.y = 1.04;
+  body.add(skirt, upper);
+
+  const makeArm = (side: number) => {
+    const g = new THREE.Group();
+    g.position.set(side * 0.36, 1.1, 0);
+    const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.09, 0.28, 8, 12), skinMat);
+    arm.position.set(side * 0.06, -0.16, 0);
+    arm.rotation.z = -side * 0.3;
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.1, 12, 12), skinMat);
+    hand.position.set(side * 0.14, -0.34, 0.04);
+    g.add(arm, hand);
+    body.add(g);
+    return g;
+  };
+  const leftArm = makeArm(-1);
+  const rightArm = makeArm(1);
+
+  const head = new THREE.Group();
+  head.position.set(0, 1.56, 0.02);
+  body.add(head);
+  head.add(new THREE.Mesh(new THREE.SphereGeometry(0.43, 24, 20), skinMat));
+  const hairCap = new THREE.Mesh(new THREE.SphereGeometry(0.45, 20, 16, 0, Math.PI * 2, 0, Math.PI * 0.56), hairMat);
+  hairCap.position.set(0, 0.05, -0.04);
+  hairCap.rotation.x = -0.22;
+  head.add(hairCap);
+
+  const makePigtail = (side: number) => {
+    const g = new THREE.Group();
+    g.position.set(side * 0.42, 0.22, -0.06);
+    const bun = new THREE.Mesh(new THREE.SphereGeometry(0.19, 14, 14), hairMat);
+    bun.position.set(side * 0.08, -0.06, 0);
+    const drop = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.32, 12), hairMat);
+    drop.position.set(side * 0.14, -0.26, 0);
+    const bow = new THREE.Mesh(new THREE.TorusGeometry(0.08, 0.035, 8, 16), bowMat);
+    bow.position.set(side * 0.02, 0.06, 0.05);
+    g.add(bun, drop, bow);
+    return g;
+  };
+  const leftEar = makePigtail(-1);
+  const rightEar = makePigtail(1);
+  head.add(leftEar, rightEar);
+
+  const mouth = new THREE.Mesh(
+    new THREE.TorusGeometry(0.085, 0.025, 8, 16, Math.PI),
+    new THREE.MeshStandardMaterial({ color: 0xe11d48, roughness: 0.4 })
+  );
+  mouth.rotation.z = Math.PI;
+  mouth.position.set(0, -0.1, 0.41);
+  head.add(mouth);
+
+  const eyelids = addGlossyEyes(head, 0.04, 0.39, 0.16, 0.98, { withSmile: false, eyelidColor: 0xfde2c8 });
+  return { body, head, leftArm, rightArm, leftLeg, rightLeg, leftEar, rightEar, mouth, eyelids };
+}
+
+function buildDino(accentHex: string): RigParts {
+  const body = new THREE.Group();
+  const scaleMat = new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.72 });
+  const bellyMat = new THREE.MeshStandardMaterial({ color: 0xfef08a, roughness: 0.8 });
+  const spikeMat = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.5 });
+
+  const makeLeg = (x: number) => {
+    const g = new THREE.Group();
+    g.position.set(x, 0.46, 0.04);
+    const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.15, 0.24, 8, 12), scaleMat);
+    thigh.position.y = -0.22;
+    g.add(thigh);
+    body.add(g);
+    return g;
+  };
+  const leftLeg = makeLeg(-0.26);
+  const rightLeg = makeLeg(0.26);
+
+  const torso = new THREE.Mesh(new THREE.SphereGeometry(0.56, 22, 18), scaleMat);
+  torso.scale.set(0.95, 1.12, 1.08);
+  torso.position.y = 0.78;
+  torso.castShadow = true;
+  const belly = new THREE.Mesh(new THREE.SphereGeometry(0.42, 18, 16), bellyMat);
+  belly.scale.set(0.9, 1.0, 0.55);
+  belly.position.set(0, 0.74, 0.34);
+  const tail = new THREE.Mesh(new THREE.ConeGeometry(0.26, 0.9, 14), scaleMat);
+  tail.rotation.x = -1.2;
+  tail.position.set(0, 0.56, -0.68);
+  body.add(torso, belly, tail);
+
+  for (let s = 0; s < 3; s += 1) {
+    const sp = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.22, 10), spikeMat);
+    sp.position.set(0, 1.18 - s * 0.22, -0.38 - s * 0.14);
+    sp.rotation.x = -0.65;
+    body.add(sp);
+  }
+  const leftArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.085, 0.18, 6, 10), scaleMat);
+  leftArm.position.set(-0.46, 0.9, 0.24);
+  leftArm.rotation.z = 0.65;
+  const rightArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.085, 0.18, 6, 10), scaleMat);
+  rightArm.position.set(0.46, 0.9, 0.24);
+  rightArm.rotation.z = -0.65;
+  body.add(leftArm, rightArm);
+
+  const head = new THREE.Group();
+  head.position.set(0, 1.56, 0.18);
+  body.add(head);
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.44, 22, 18), scaleMat);
+  skull.scale.set(1.0, 0.95, 1.24);
+  head.add(skull);
+
+  const mouth = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.025, 8, 16, Math.PI), new THREE.MeshStandardMaterial({ color: 0xe11d48 }));
+  mouth.rotation.z = Math.PI;
+  mouth.position.set(0, -0.08, 0.49);
+  head.add(mouth);
+
+  const eyelids = addGlossyEyes(head, 0.08, 0.48, 0.19, 1.0, { withSmile: false, eyelidColor: 0x16a34a });
+  return { body, head, leftArm, rightArm, leftLeg, rightLeg, tail, mouth, eyelids };
+}
+
+function buildRobot(accentHex: string): RigParts {
+  const body = new THREE.Group();
+  const metalMat = new THREE.MeshPhysicalMaterial({ color: accentHex, roughness: 0.22, metalness: 0.55, clearcoat: 0.8 });
+  const trimMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.35, metalness: 0.3 });
+  const glowMat = new THREE.MeshStandardMaterial({ color: 0xfef08a, emissive: 0xfbbf24, emissiveIntensity: 0.9 });
+
+  const makeLeg = (x: number) => {
+    const g = new THREE.Group();
+    g.position.set(x, 0.44, 0);
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.14, 0.4, 14), trimMat);
+    leg.position.y = -0.22;
+    g.add(leg);
+    body.add(g);
+    return g;
+  };
+  const leftLeg = makeLeg(-0.22);
+  const rightLeg = makeLeg(0.22);
+
+  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.86, 0.68), metalMat);
+  torso.position.y = 0.9;
+  const heart = new THREE.Mesh(new THREE.OctahedronGeometry(0.16, 0), glowMat);
+  heart.position.set(0, 0.92, 0.37);
+  const leftArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.1, 0.32, 8, 12), trimMat);
+  leftArm.position.set(-0.56, 0.94, 0.04);
+  leftArm.rotation.z = 0.5;
+  const rightArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.1, 0.32, 8, 12), trimMat);
+  rightArm.position.set(0.56, 0.94, 0.04);
+  rightArm.rotation.z = -0.5;
+  body.add(torso, heart, leftArm, rightArm);
+
+  const head = new THREE.Group();
+  head.position.set(0, 1.66, 0);
+  body.add(head);
+  head.add(new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.62, 0.66), metalMat));
+
+  const antenna = new THREE.Group();
+  antenna.position.set(0, 0.32, 0);
+  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.28, 8), trimMat);
+  stem.position.y = 0.14;
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.1, 12, 12), glowMat);
+  bulb.position.y = 0.3;
+  antenna.add(stem, bulb);
+  head.add(antenna);
+
+  const mouth = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.025, 8, 16, Math.PI), glowMat);
+  mouth.rotation.z = Math.PI;
+  mouth.position.set(0, -0.09, 0.34);
+  head.add(mouth);
+
+  const eyelids = addGlossyEyes(head, 0.05, 0.34, 0.18, 0.95, { withSmile: false, irisColor: 0x0ea5e9, eyelidColor: 0x0284c7 });
+  return { body, head, leftArm, rightArm, leftLeg, rightLeg, antenna, mouth, eyelids };
+}
+
+function buildRocket(accentHex: string): RigParts {
+  const body = new THREE.Group();
+  const hullMat = new THREE.MeshPhysicalMaterial({ color: 0xf8fafc, roughness: 0.25, metalness: 0.2, clearcoat: 0.85 });
+  const finMat = new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.35 });
+  const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x38bdf8, roughness: 0.1, clearcoat: 1.0 });
+  const flameMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
+
+  const fus = new THREE.Mesh(new THREE.CapsuleGeometry(0.55, 0.95, 16, 24), hullMat);
+  fus.position.y = 1.15;
+  const cone = new THREE.Mesh(new THREE.ConeGeometry(0.55, 0.68, 22), finMat);
+  cone.position.y = 1.98;
+  body.add(fus, cone);
+
+  for (let i = 0; i < 3; i += 1) {
+    const a = (i * Math.PI * 2) / 3;
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.56, 0.44), finMat);
+    fin.position.set(Math.sin(a) * 0.54, 0.52, Math.cos(a) * 0.54);
+    fin.rotation.y = a;
+    body.add(fin);
+  }
+  const porthole = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.12, 20), glassMat);
+  porthole.rotation.x = Math.PI / 2;
+  porthole.position.set(0, 1.32, 0.5);
+  const flame = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.65, 14), flameMat);
+  flame.rotation.x = Math.PI;
+  flame.position.y = 0.05;
+  body.add(porthole, flame);
+
+  const eyelids = addGlossyEyes(body, 1.34, 0.57, 0.16, 0.85, { withSmile: true, eyelidColor: 0x38bdf8 });
+  return { body, flame, eyelids };
+}
+
 export function triggerCharacterReaction(rig: CharacterRig, kind?: CharacterReactionKind) {
   const choices: CharacterReactionKind[] = ['jump', 'spin', 'wave', 'giggle'];
   rig.reactionKind = kind ?? choices[Math.floor(Math.random() * choices.length)];
@@ -1103,6 +1413,21 @@ export function createCharacterRig(
   >;
 
   switch (kind) {
+    case 'boy':
+      parts = buildHumanBoy(accentColor);
+      break;
+    case 'girl':
+      parts = buildHumanGirl(accentColor);
+      break;
+    case 'dino':
+      parts = buildDino(accentColor);
+      break;
+    case 'robot':
+      parts = buildRobot(accentColor);
+      break;
+    case 'rocket':
+      parts = buildRocket(accentColor);
+      break;
     case 'panda':
       parts = buildPanda(accentColor);
       break;
@@ -1138,7 +1463,8 @@ export function createCharacterRig(
       break;
   }
 
-  const baseFloatY = kind === 'star' ? 2.45 : kind === 'boat' ? 0.12 : kind === 'submarine' ? 0.35 : 0;
+  const baseFloatY =
+    kind === 'star' ? 2.45 : kind === 'rocket' ? 0.65 : kind === 'boat' ? 0.12 : kind === 'submarine' ? 0.35 : 0;
   parts.body.position.y = baseFloatY;
   root.add(parts.body);
 
@@ -1267,6 +1593,21 @@ export function animateCharacterRig(
   if (rig.head) {
     rig.head.rotation.z = Math.sin(phase * 0.5) * 0.16 * amp + (rig.reactionTimer > 0 ? Math.sin(reactProgress * Math.PI * 4) * 0.18 : 0);
     rig.head.rotation.x = move === 'sleep' ? 0.18 : Math.sin(phase * 0.25) * 0.1 * amp;
+  }
+  if (rig.mouth) {
+    const talkScale = isPlaying ? 0.75 + Math.abs(Math.sin(elapsed * 9.2 + index * 2.1)) * 1.2 : 0.7;
+    rig.mouth.scale.set(1, talkScale, 1);
+  }
+  if (rig.leftLeg && rig.rightLeg) {
+    const stride = isPlaying ? (move === 'parade' ? 0.68 : 0.42) : 0.08;
+    rig.leftLeg.rotation.x = Math.sin(phase) * stride;
+    rig.rightLeg.rotation.x = -Math.sin(phase) * stride;
+  }
+  if (rig.flame) {
+    rig.flame.scale.set(1, 0.8 + Math.sin(elapsed * 22) * 0.28, 1);
+  }
+  if (rig.antenna) {
+    rig.antenna.rotation.z = Math.sin(elapsed * 4.5) * 0.22;
   }
   if (rig.leftArm && rig.rightArm) {
     const armWave = move === 'wave' || rig.reactionTimer > 0 ? 1.05 : 0.42;

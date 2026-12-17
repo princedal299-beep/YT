@@ -726,7 +726,7 @@ export function buildWorldTheme(
       tree.position.set(tx, 0, tz);
       group.add(tree);
     });
-  } else {
+  } else if (theme === 'river') {
     const waterGeo = new THREE.PlaneGeometry(5.6, 46, 16, 48);
     const waterMat = new THREE.MeshPhysicalMaterial({
       color: isNight ? 0x1d4ed8 : timeOfDay === 'sunset' ? 0x3b82f6 : 0x0ea5e9,
@@ -796,17 +796,135 @@ export function buildWorldTheme(
       fish.rotation.x = (0.5 - cycle) * 1.8;
     });
 
-    const treeCoords: [number, number, number][] = [
+    for (const [tx, tz, sc] of [
       [-5.6, -4.4, 1.25],
       [5.4, -4.8, 1.15],
       [-6.2, 2.2, 1.05],
       [6.4, 1.8, 1.2],
-    ];
-    treeCoords.forEach(([tx, tz, sc], idx) => {
-      const tree = createStorybookTree(trunkMat, leafMats[idx % leafMats.length], sc);
+    ]) {
+      const tree = createStorybookTree(trunkMat, leafMats[0], sc);
       tree.position.set(tx, 0, tz);
       group.add(tree);
+    }
+  } else if (theme === 'dino_jungle') {
+    const volc = new THREE.Mesh(
+      new THREE.ConeGeometry(4.5, 6.2, 16),
+      new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.9 })
+    );
+    volc.position.set(0, 3.0, -14);
+    const lava = new THREE.Mesh(
+      new THREE.SphereGeometry(1.1, 12, 12),
+      new THREE.MeshBasicMaterial({ color: 0xf97316 })
+    );
+    lava.position.set(0, 5.9, -14);
+    group.add(volc, lava);
+
+    for (const [tx, tz, sc] of [[-5.2, -5.0, 1.25], [5.4, -5.4, 1.18], [-8.0, -1.8, 1.05], [7.8, -1.8, 1.1]]) {
+      const palm = createStorybookTree(trunkMat, leafMats[0], sc);
+      palm.position.set(tx, 0, tz);
+      group.add(palm);
+    }
+
+    for (let e = 0; e < 3; e += 1) {
+      const eggMat = new THREE.MeshPhysicalMaterial({ color: 0xfef3c7, emissive: 0xf59e0b, emissiveIntensity: 0.15, clearcoat: 0.6 });
+      const egg = new THREE.Mesh(new THREE.SphereGeometry(0.45, 16, 14), eggMat);
+      egg.scale.set(0.85, 1.25, 0.85);
+      egg.position.set(-2.6 + e * 2.6, 0.48, -2.6);
+      group.add(egg);
+      interactiveProps.push({
+        id: `dino-egg-${e}`,
+        kind: 'apple',
+        label: 'Surprise Dino Egg',
+        mesh: egg,
+        onTap: () => {
+          egg.scale.multiplyScalar(1.15);
+          return `Cracked open Dino Egg #${e + 1}! +1 Star!`;
+        },
+      });
+    }
+  } else if (theme === 'space_cosmos') {
+    const pad = new THREE.Mesh(
+      new THREE.TorusGeometry(3.2, 0.14, 12, 36),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+    );
+    pad.rotation.x = Math.PI / 2;
+    pad.position.y = 0.08;
+    group.add(pad);
+
+    const saturn = new THREE.Group();
+    const pBody = new THREE.Mesh(new THREE.SphereGeometry(1.6, 22, 18), new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.55 }));
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(2.6, 0.24, 8, 36), new THREE.MeshStandardMaterial({ color: 0xfde68a, roughness: 0.4 }));
+    ring.rotation.x = 1.2;
+    ring.scale.y = 0.4;
+    saturn.add(pBody, ring);
+    saturn.position.set(-4.5, 6.8, -11);
+    group.add(saturn);
+    updaters.push((elapsed) => {
+      saturn.rotation.y = elapsed * 0.35;
     });
+
+    for (let s = 0; s < 3; s += 1) {
+      const orb = new THREE.Mesh(
+        new THREE.OctahedronGeometry(0.32, 0),
+        new THREE.MeshBasicMaterial({ color: 0xfef08a })
+      );
+      orb.position.set(-2.4 + s * 2.4, 2.2 + (s % 2) * 0.6, -2.0);
+      group.add(orb);
+      interactiveProps.push({
+        id: `cosmos-star-${s}`,
+        kind: 'star_orb',
+        label: 'Cosmic Wishing Star',
+        mesh: orb,
+        onTap: () => {
+          orb.rotation.y += 1.5;
+          return `Cosmic Star #${s + 1} Wishes!`;
+        },
+      });
+    }
+  } else if (theme === 'candy_land') {
+    const rainbowColors = [0xef4444, 0xf97316, 0xfacc15, 0x22c55e, 0x3b82f6, 0xa855f7];
+    rainbowColors.forEach((rc, idx) => {
+      const band = new THREE.Mesh(
+        new THREE.TorusGeometry(5.6 - idx * 0.34, 0.19, 10, 36, Math.PI),
+        new THREE.MeshStandardMaterial({ color: rc, roughness: 0.35 })
+      );
+      band.position.set(0, 0.2, -7.8);
+      group.add(band);
+    });
+    const stickMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3 });
+    for (const [lx, lz, lc] of [
+      [-3.8, -4.4, 0xec4899],
+      [3.9, -4.8, 0x38bdf8],
+      [-5.2, -1.6, 0xfacc15],
+      [5.1, -1.8, 0xa855f7],
+    ]) {
+      const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 2.4, 10), stickMat);
+      stick.position.set(lx, 1.2, lz);
+      const candy = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.68, 0.68, 0.28, 20),
+        new THREE.MeshPhysicalMaterial({ color: lc, clearcoat: 0.9 })
+      );
+      candy.rotation.x = Math.PI / 2;
+      candy.position.set(lx, 2.6, lz);
+      group.add(stick, candy);
+      interactiveProps.push({
+        id: `candy-${lx}`,
+        kind: 'flower',
+        label: 'Giant Rainbow Lollipop',
+        mesh: candy,
+        onTap: () => {
+          candy.rotation.z += 1.2;
+          return 'Sweet Sparkle Pop!';
+        },
+      });
+    }
+  } else {
+    // Fallback meadow trees
+    for (const [tx, tz, sc] of [[-5.6, -4.4, 1.25], [5.4, -4.8, 1.15]]) {
+      const tree = createStorybookTree(trunkMat, leafMats[0], sc);
+      tree.position.set(tx, 0, tz);
+      group.add(tree);
+    }
   }
 
   return {

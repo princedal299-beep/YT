@@ -117,6 +117,9 @@ export function runScoutCycle(): Promise<{
 
 export function runAutonomousAgentNow(): Promise<{
   skipped: boolean;
+  background?: boolean;
+  started?: boolean;
+  running?: boolean;
   reason?: string;
   videos_scanned?: number;
   new_trends_saved?: number;

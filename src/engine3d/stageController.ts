@@ -382,6 +382,11 @@ export class NurseryStageController {
     _worldPosTmp.y += rig.baseFloatY + 1.35;
     this.spawnBurst(_worldPosTmp);
     const greetings: Record<string, string> = {
+      boy: 'Leo Explorer: "Woohoo! Let\'s explore & learn together!"',
+      girl: 'Maya Sunshine: "Yay! Dance and sing along with us!"',
+      dino: 'Rex Baby Dino: "Roar-giggle! Look at that!"',
+      robot: 'Bleep Buddy: "Beep-boop! Smart puzzle activated!"',
+      rocket: 'Zoom Rocket: "Blast off to the stars! 3, 2, 1!"',
       panda: 'Pip Panda: "Yay! Let\'s count & play together!"',
       elephant: 'Milo Elephant: "Toot-toot! Happy dance time!"',
       star: 'Sunny Star: "Twinkle! You found a golden wish!"',

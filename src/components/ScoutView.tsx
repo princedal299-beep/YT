@@ -149,14 +149,18 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
               </h2>
               <span
                 className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium ${
-                  data.daemon?.enabled
-                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                    : 'bg-slate-100 text-slate-600'
+                  data.daemon?.running
+                    ? 'bg-sky-50 text-sky-700 border border-sky-200'
+                    : data.daemon?.enabled
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : 'bg-slate-100 text-slate-600'
                 }`}
               >
-                {data.daemon?.enabled
-                  ? `Active 24/7 · Every ${data.daemon.interval_minutes}m`
-                  : 'Manual Mode'}
+                {data.daemon?.running
+                  ? 'Running in Background Thread...'
+                  : data.daemon?.enabled
+                    ? `Active 24/7 · Every ${data.daemon.interval_minutes}m`
+                    : 'Manual Mode'}
               </span>
             </div>
             <p className="text-xs text-slate-500">
@@ -167,12 +171,14 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={busyAction !== null}
+              disabled={Boolean(data.daemon?.running) || busyAction === 'agent'}
               onClick={onRunAgentNow}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
             >
               <Radio className="w-3.5 h-3.5" />
-              {busyAction === 'agent' ? 'Running 24/7 Cycle...' : 'Run 24/7 Agent Now'}
+              {data.daemon?.running || busyAction === 'agent'
+                ? 'Running in Background...'
+                : 'Run 24/7 Agent Now'}
             </button>
             <button
               type="button"
@@ -210,8 +216,12 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
             </p>
           </div>
           <div>
-            <span className="text-slate-500">Local Clip Cutter Tools</span>
-            <p className="text-xs font-mono text-slate-700 mt-1">
+            <span className="text-slate-500">Clip Cutter Tools (FFmpeg + yt-dlp)</span>
+            <p
+              className={`text-xs font-mono mt-1 ${
+                data.clip_tools?.ffmpeg && data.clip_tools?.ytdlp ? 'text-emerald-700' : 'text-slate-700'
+              }`}
+            >
               ffmpeg: {data.clip_tools?.ffmpeg ? 'Ready' : 'Not installed'} · yt-dlp:{' '}
               {data.clip_tools?.ytdlp ? 'Ready' : 'Not installed'}
             </p>
@@ -358,6 +368,11 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
                 <span className="ml-2 text-amber-700">
                   Install <span className="font-mono">ffmpeg</span> &amp;{' '}
                   <span className="font-mono">yt-dlp</span> on your machine to render MP4 clips locally.
+                </span>
+              )}
+              {activeClipPlan.execution_status === 'queued_ci' && (
+                <span className="ml-2 text-sky-700">
+                  Queued for Cloud Runner (yt-dlp + ffmpeg) — runs on next GitHub Actions cycle or manual Run workflow.
                 </span>
               )}
             </div>

@@ -204,8 +204,35 @@ function writeSilentWav(wavPath, durationSec = 4.0) {
   fs.writeFileSync(wavPath, buf);
 }
 
+function hashJobSeed(input) {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+const WORLDS_POOL = ['dino_jungle', 'candy_land', 'space_cosmos', 'orchard', 'coral', 'meadow', 'town', 'river', 'starlight'];
+const HUMAN_POOL = [
+  { kind: 'boy', name: 'Leo Explorer', accentColor: '#3b82f6' },
+  { kind: 'girl', name: 'Maya Sunshine', accentColor: '#ec4899' },
+];
+const UNIQUE_CHAR_POOL = [
+  { kind: 'dino', name: 'Rex Baby Dino', accentColor: '#22c55e' },
+  { kind: 'elephant', name: 'Milo Elephant', accentColor: '#7dd3fc' },
+  { kind: 'robot', name: 'Bleep Buddy', accentColor: '#38bdf8' },
+  { kind: 'panda', name: 'Pip Panda', accentColor: '#facc15' },
+  { kind: 'fox', name: 'Rusty Fox', accentColor: '#ea580c' },
+  { kind: 'star', name: 'Sunny Star', accentColor: '#fde047' },
+  { kind: 'bunny', name: 'Clover Bunny', accentColor: '#f5ebe0' },
+  { kind: 'duck', name: 'Sunny Duck', accentColor: '#facc15' },
+  { kind: 'sheep', name: 'Woolly Lamb', accentColor: '#f8fafc' },
+];
+
 function mapJobToStageProject(job) {
   const script = job.script || {};
+  const seedHash = hashJobSeed(`${job.job_id}:${script.concept_fingerprint || job.source_video_id}`);
   const sceneCharIds = (script.scenes || []).flatMap((s) => s.character_ids || []).join(' ');
   const textBlob = [
     job.source_title,
@@ -219,11 +246,23 @@ function mapJobToStageProject(job) {
     .join(' ')
     .toLowerCase();
 
-  let worldTheme = 'meadow';
-  let melodyPreset = 'farm';
-  let timeOfDay = 'day';
+  let worldTheme = WORLDS_POOL[seedHash % WORLDS_POOL.length];
+  let melodyPreset = ['twinkle', 'bus', 'farm', 'boat'][(seedHash >> 2) % 4];
+  let timeOfDay = ['day', 'sunset', 'night'][(seedHash >> 4) % 3];
 
-  if (/coral|submarine|reef|bubble|underwater|ocean|whale|seashell|tidepool/.test(textBlob)) {
+  if (/dino|jungle|safari|volcano|trex|dinosaur|palm/.test(textBlob)) {
+    worldTheme = 'dino_jungle';
+    melodyPreset = 'farm';
+    timeOfDay = 'day';
+  } else if (/space|rocket|planet|galaxy|astro|mars|cosmos|astronaut/.test(textBlob)) {
+    worldTheme = 'space_cosmos';
+    melodyPreset = 'twinkle';
+    timeOfDay = 'night';
+  } else if (/candy|lollipop|rainbow|sweet|alphabet|blocks|party|balloon/.test(textBlob)) {
+    worldTheme = 'candy_land';
+    melodyPreset = 'bus';
+    timeOfDay = 'day';
+  } else if (/coral|submarine|reef|bubble|underwater|ocean|whale|seashell|tidepool/.test(textBlob)) {
     worldTheme = 'coral';
     melodyPreset = 'boat';
   } else if (/apple|orchard|fruit|tree bridge|picnic|farmers market|sunflower/.test(textBlob)) {
@@ -254,7 +293,8 @@ function mapJobToStageProject(job) {
     .join(' ')
     .toLowerCase();
 
-  if (/twilight|moon|night|bedtime|starlight|lullaby/.test(worldBlob)) timeOfDay = 'night';
+  if (worldTheme === 'space_cosmos') timeOfDay = 'night';
+  else if (/twilight|moon|night|bedtime|starlight|lullaby/.test(worldBlob)) timeOfDay = 'night';
   else if (/sunset|golden|lantern glow/.test(worldBlob) && worldTheme !== 'coral') timeOfDay = 'sunset';
   else if (!/sunlit|morning|daylight|sunny|afternoon/.test(worldBlob)) {
     if (/twilight|moon|night|bedtime/.test(textBlob)) timeOfDay = 'night';
@@ -267,26 +307,22 @@ function mapJobToStageProject(job) {
       characters.push({ id: `${job.job_id}-${kind}`, name, kind, accentColor });
     }
   };
+  if (worldTheme === 'space_cosmos' || /rocket|astronaut|spaceship/.test(textBlob)) addChar('rocket', 'Zoom Rocket', '#ef4444');
+  if (/robot|beep|tech|android/.test(textBlob)) addChar('robot', 'Bleep Buddy', '#38bdf8');
+  if (worldTheme === 'dino_jungle' || /dino|dragon|trex/.test(textBlob)) addChar('dino', 'Rex Baby Dino', '#22c55e');
   if (worldTheme === 'coral' && /submarine|\bsub\b/.test(textBlob)) addChar('submarine', 'Rainbow Sub', '#38bdf8');
-  else if (worldTheme === 'river' || /boat|ship|origami/.test(textBlob)) {
-    addChar('boat', 'Rainbow Explorer', '#f97316');
-    addChar('duck', 'Sunny Duck', '#facc15');
-  }
+  else if (worldTheme === 'river' || /boat|ship|origami/.test(textBlob)) addChar('boat', 'Rainbow Explorer', '#f97316');
   if (worldTheme === 'town' || /bus|wheel|drive/.test(textBlob)) addChar('bus', 'Happy Town Bus', '#f59e0b');
-  if (/pip_panda|panda/.test(textBlob)) addChar('panda', 'Pip Panda', '#facc15');
-  if (/milo_elephant|elephant/.test(textBlob)) addChar('elephant', 'Milo Elephant', '#7dd3fc');
-  if (worldTheme === 'starlight' || /sunny_star|\bstar\b|twinkle/.test(textBlob)) addChar('star', 'Sunny Star', '#fde047');
-  if (/bunny|rabbit|hop/.test(textBlob)) addChar('bunny', 'Clover Bunny', '#f5ebe0');
-  if (/\bbear\b/.test(textBlob)) addChar('bear', 'Barnaby Bear', '#b47b4e');
-  if (/sheep|lamb/.test(textBlob)) addChar('sheep', 'Woolly Lamb', '#f8fafc');
-  if (/fox|forest/.test(textBlob)) addChar('fox', 'Rusty Fox', '#ea580c');
 
-  for (const fallback of [
-    { kind: 'panda', name: 'Pip Panda', accentColor: '#facc15' },
-    { kind: 'elephant', name: 'Milo Elephant', accentColor: '#7dd3fc' },
-    { kind: 'star', name: 'Sunny Star', accentColor: '#fde047' },
-  ]) {
-    if (characters.length >= 3) break;
+  const humanLead = HUMAN_POOL[(seedHash >> 1) % HUMAN_POOL.length];
+  addChar(humanLead.kind, humanLead.name, humanLead.accentColor);
+
+  if (/milo_elephant|elephant/.test(textBlob)) addChar('elephant', 'Milo Elephant', '#7dd3fc');
+  if (/pip_panda|panda/.test(textBlob)) addChar('panda', 'Pip Panda', '#facc15');
+  if (worldTheme === 'starlight' || /sunny_star|\bstar\b|twinkle/.test(textBlob)) addChar('star', 'Sunny Star', '#fde047');
+
+  for (let offset = 0; offset < UNIQUE_CHAR_POOL.length && characters.length < 3; offset += 1) {
+    const fallback = UNIQUE_CHAR_POOL[(seedHash + offset * 3) % UNIQUE_CHAR_POOL.length];
     addChar(fallback.kind, fallback.name, fallback.accentColor);
   }
 
@@ -332,7 +368,7 @@ function mapJobToStageProject(job) {
     timeOfDay,
     tempoBpm: Math.min(126, Math.max(88, Number(script.bpm || job.brief?.bpm_suggestion || 108))),
     melodyPreset,
-    voice: timeOfDay === 'night' ? 'Zephyr' : worldTheme === 'river' ? 'Puck' : 'Kore',
+    voice: ['Puck', 'Kore', 'Zephyr'][seedHash % 3],
     characters,
     verses,
   };
@@ -412,12 +448,18 @@ async function generateSceneVoice(text, voiceName, outWavPath) {
     }
   }
 
-  // Neural kids voice fallback via Microsoft Edge TTS
+  // Neural kids voice fallback via Microsoft Edge TTS (expressive cheerful preschool voices)
+  const edgeVoices = [
+    { voice: 'en-US-AnaNeural', rate: '+2%', pitch: '+4Hz' },
+    { voice: 'en-US-AriaNeural', rate: '+0%', pitch: '+2Hz' },
+    { voice: 'en-GB-MaisieNeural', rate: '+2%', pitch: '+3Hz' },
+  ];
+  const pickEdge = edgeVoices[spoken.length % edgeVoices.length];
   const mp3Tmp = outWavPath.replace(/\.wav$/i, '.mp3');
   try {
     await execFileAsync(
       'edge-tts',
-      ['--voice', 'en-US-AnaNeural', '--rate=+4%', '--pitch=+6Hz', '--text', spoken, '--write-media', mp3Tmp],
+      ['--voice', pickEdge.voice, `--rate=${pickEdge.rate}`, `--pitch=${pickEdge.pitch}`, '--text', spoken, '--write-media', mp3Tmp],
       { timeout: 30_000 },
     );
     if (fs.existsSync(mp3Tmp)) {
@@ -573,7 +615,7 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     '-i', 'pipe:0',
     '-i', voiceFullWav,
     '-i', bgmWav,
-    '-filter_complex', '[1:a]volume=1.35[v];[2:a]volume=0.28[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
+    '-filter_complex', '[1:a]volume=1.65[v];[2:a]volume=0.18[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
     '-map', '0:v',
     '-map', '[aout]',
     '-c:v', 'libx264',
@@ -688,12 +730,72 @@ async function renderJobImageFallback(project, audioBundle, outDir) {
     'ffmpeg',
     [
       '-y', '-i', videoOnly, '-i', voiceFullWav, '-i', bgmWav,
-      '-filter_complex', '[1:a]volume=1.35[v];[2:a]volume=0.28[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
+      '-filter_complex', '[1:a]volume=1.65[v];[2:a]volume=0.18[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
       '-map', '0:v', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-t', totalDur.toFixed(3), '-movflags', '+faststart', finalMp4,
     ],
     { timeout: 60_000 },
   );
   return finalMp4;
+}
+
+async function renderJobSafeClipCut(job, audioBundle, outDir) {
+  const plan = job.clip_plan;
+  const win = plan?.recommended_clips?.[0] || { start_sec: 5, end_sec: 15, duration_sec: 10 };
+  const rawMp4 = path.join(outDir, `${job.job_id}_yt_raw.mp4`);
+  const outMp4 = path.join(outDir, `${job.job_id}_clipcut.mp4`);
+  const { voiceFullWav, bgmWav } = audioBundle;
+  const startSec = Math.max(0, Number(win.start_sec) || 5);
+  const clipDur = Math.max(4, Math.min(20, Number(win.duration_sec) || 10));
+
+  await execFileAsync(
+    'yt-dlp',
+    [
+      '--no-playlist',
+      '-f', 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b',
+      '--merge-output-format', 'mp4',
+      '-o', rawMp4,
+      `https://www.youtube.com/shorts/${job.source_video_id}`,
+    ],
+    { timeout: 90_000 },
+  );
+
+  // Strip original audio (-an), crop corner channel logos (center 84%), fit 9:16 1080x1920, mix original voice & marimba
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      '-ss', String(startSec),
+      '-t', String(clipDur),
+      '-i', rawMp4,
+      '-i', voiceFullWav,
+      '-i', bgmWav,
+      '-filter_complex',
+      `[0:v]crop=iw*0.84:ih*0.84:iw*0.08:ih*0.08,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[vout];[1:a]volume=1.35[v];[2:a]volume=0.25[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]`,
+      '-map', '[vout]',
+      '-map', '[aout]',
+      '-c:v', 'libx264',
+      '-pix_fmt', 'yuv420p',
+      '-preset', 'medium',
+      '-crf', '23',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-t', String(clipDur),
+      '-movflags', '+faststart',
+      outMp4,
+    ],
+    { timeout: 120_000 },
+  );
+
+  if (fs.existsSync(outMp4) && fs.statSync(outMp4).size > 11.5 * 1024 * 1024) {
+    const compact = path.join(outDir, `${job.job_id}_clip_compact.mp4`);
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', '-i', outMp4, '-c:v', 'libx264', '-preset', 'fast', '-crf', '28', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', compact],
+      { timeout: 60_000 },
+    );
+    fs.renameSync(compact, outMp4);
+  }
+  return outMp4;
 }
 
 async function openPlaywrightStage() {
@@ -761,16 +863,27 @@ async function main() {
       const project = mapJobToStageProject(job);
       const audioBundle = await prepareSyncedAudio(project, outDir);
 
-      let mp4Path;
-      if (stageCtx?.page) {
-        mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir);
-      } else {
-        mp4Path = await renderJobImageFallback(project, audioBundle, outDir);
+      let mp4Path = null;
+      let usedEngine = stageCtx ? 'Three.js 3D' : 'Image Fallback';
+      if (job.render_engine_used === 'clip_cut_ci' && job.clip_plan) {
+        try {
+          mp4Path = await renderJobSafeClipCut(job, audioBundle, outDir);
+          usedEngine = 'Safe Clip Cut (yt-dlp + FFmpeg)';
+        } catch (clipErr) {
+          console.warn(`Safe clip cut fallback to 3D for ${job.job_id}:`, clipErr?.message || clipErr);
+        }
+      }
+      if (!mp4Path) {
+        if (stageCtx?.page) {
+          mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir);
+        } else {
+          mp4Path = await renderJobImageFallback(project, audioBundle, outDir);
+        }
       }
 
       const mp4Buf = fs.readFileSync(mp4Path);
       const sizeMb = (mp4Buf.byteLength / (1024 * 1024)).toFixed(2);
-      console.log(`Rendered ${job.job_id}: ${sizeMb} MB (${stageCtx ? 'Three.js 3D' : 'Image Fallback'})`);
+      console.log(`Rendered ${job.job_id}: ${sizeMb} MB (${usedEngine})`);
 
       const upRes = await fetch(`${WORKER_URL}/api/cron/upload-render?job_id=${encodeURIComponent(job.job_id)}`, {
         method: 'POST',

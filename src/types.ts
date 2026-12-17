@@ -177,7 +177,7 @@ export interface SafeClipPlan {
   excluded_zones: TrademarkHazardZone[];
   recommended_clips: SafeClipSegment[];
   ffmpeg_command_preview: string;
-  execution_status: 'planned' | 'rendered' | 'blocked_high_risk' | 'tools_missing';
+  execution_status: 'planned' | 'rendered' | 'queued_ci' | 'completed' | 'blocked_high_risk' | 'tools_missing';
   output_path: string | null;
   tools_available: { ffmpeg: boolean; ytdlp: boolean };
   created_at: string;
@@ -201,7 +201,7 @@ export interface ProductionJob {
   clip_plan?: SafeClipPlan | null;
   rendered_video_path?: string | null;
   rendered_video_url?: string | null;
-  render_engine_used?: 'gemini_omni' | 'threejs_3d' | 'local_storybook' | 'flow_hybrid' | null;
+  render_engine_used?: 'gemini_omni' | 'threejs_3d' | 'local_storybook' | 'flow_hybrid' | 'clip_cut_ci' | null;
   upload_mode?: 'youtube_live' | 'dry_run' | null;
   sample_video_url?: string | null;
   created_at: string;
@@ -314,6 +314,8 @@ export interface PostedHistoryEntry {
   is_similar_flag: boolean;
   similarity_reasons: string[];
   clip_used: boolean;
+  creation_source?: 'scraper_clip_cut' | 'ai_3d_generated' | 'admin_upload';
+  render_engine_used?: ProductionJob['render_engine_used'];
 }
 
 export interface DailyPostingSummary {

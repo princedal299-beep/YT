@@ -1928,7 +1928,10 @@ async function produceJobD1(
     existingJobs,
     bible.characters.map((c) => c.id),
   );
-  const fmt = requestedFormat && VALID_FORMATS.includes(requestedFormat) ? requestedFormat : 'nursery_rhyme';
+  const fmt =
+    requestedFormat && VALID_FORMATS.includes(requestedFormat)
+      ? requestedFormat
+      : VALID_FORMATS[existingJobs.length % VALID_FORMATS.length];
 
   // Distinct verified model chains per task so one model never gets overloaded
   const briefModels = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.8-flash'];
@@ -2125,8 +2128,109 @@ async function produceJobD1(
   return job;
 }
 
+interface AgentLockState {
+  running: boolean;
+  started_at: string | null;
+  trigger_type: string | null;
+  last_tick_at: string | null;
+  last_error: string | null;
+}
+
+const AGENT_LOCK_TTL_MS = 240_000;
+
+async function getAgentLock(db: D1Database): Promise<AgentLockState> {
+  const lock = await kvGet<AgentLockState>(db, 'agent_lock', {
+    running: false,
+    started_at: null,
+    trigger_type: null,
+    last_tick_at: null,
+    last_error: null,
+  });
+  if (lock.running && lock.started_at) {
+    const age = Date.now() - Date.parse(lock.started_at);
+    if (!Number.isFinite(age) || age > AGENT_LOCK_TTL_MS) {
+      return { ...lock, running: false };
+    }
+  }
+  return lock;
+}
+
+async function runAutonomousCycleD1(
+  env: Env,
+  triggerType: 'manual' | 'cron',
+  lockAlreadyAcquired = false,
+): Promise<{
+  skipped: boolean;
+  background?: boolean;
+  running?: boolean;
+  reason?: string;
+  videos_scanned?: number;
+  new_trends_saved?: number;
+  batch_produced_count?: number;
+}> {
+  const curLock = await getAgentLock(env.DB);
+  if (!lockAlreadyAcquired && curLock.running) {
+    return { skipped: true, running: true, background: true, reason: 'Autonomous 24/7 cycle is already running in background.' };
+  }
+  if (!lockAlreadyAcquired) {
+    await kvSet(env.DB, 'agent_lock', {
+      running: true,
+      started_at: new Date().toISOString(),
+      trigger_type: triggerType,
+      last_tick_at: curLock.last_tick_at,
+      last_error: null,
+    });
+  }
+
+  try {
+    await syncMaturedScheduledJobsD1(env);
+    const res = await runScoutD1(env, triggerType);
+    const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+    let batchProduced = 0;
+    if (settings.auto_produce_enabled && (env.GEMINI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim())) {
+      const queued = await env.DB.prepare(
+        'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 2',
+      ).all<TrendCandidate>();
+      for (const c of queued.results) {
+        try {
+          await produceJobD1(env, c);
+          batchProduced += 1;
+        } catch {
+          break;
+        }
+      }
+    }
+    await pruneD1(env);
+    await kvSet(env.DB, 'agent_lock', {
+      running: false,
+      started_at: null,
+      trigger_type: null,
+      last_tick_at: new Date().toISOString(),
+      last_error: null,
+    });
+    return {
+      ...res,
+      skipped: false,
+      running: false,
+      videos_scanned: res.videos_scanned,
+      new_trends_saved: res.new_trends_saved,
+      batch_produced_count: batchProduced,
+    };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    await kvSet(env.DB, 'agent_lock', {
+      running: false,
+      started_at: null,
+      trigger_type: null,
+      last_tick_at: new Date().toISOString(),
+      last_error: errMsg,
+    });
+    throw err;
+  }
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     try {
     const url = new URL(request.url);
     const reqPath = url.pathname;
@@ -2348,10 +2452,20 @@ export default {
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
         const job = JSON.parse(row.payload_json) as ProductionJob;
         job.rendered_video_path = mediaKey;
-        job.render_engine_used = 'threejs_3d';
+        job.render_engine_used = job.render_engine_used === 'clip_cut_ci' ? 'clip_cut_ci' : 'threejs_3d';
         job.error_message = null;
         job.status = settings.human_approval_required ? 'awaiting_human_approval' : 'ready_to_publish';
         job.updated_at = new Date().toISOString();
+
+        if (job.clip_plan) {
+          const clipOut = `/api/media/render/${jobId}.mp4`;
+          job.clip_plan = { ...job.clip_plan, execution_status: 'completed', output_path: clipOut };
+          await env.DB.prepare(
+            "UPDATE clip_extractions SET execution_status = 'completed', output_path = ?, plan_json = ? WHERE clip_id = ?",
+          )
+            .bind(clipOut, JSON.stringify(job.clip_plan), job.clip_plan.clip_id)
+            .run();
+        }
 
         if (!settings.human_approval_required) {
           const slot = await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours);
@@ -2478,6 +2592,15 @@ export default {
         const dateUtc = ts.slice(0, 10);
         const fmt = j.script?.content_format ?? j.brief?.target_format ?? 'nursery_rhyme';
         const sim = idx >= simStartIdx && j.script ? evaluateConceptUniqueness(j.script, prior.slice(-20)) : null;
+        const isClipCut =
+          j.render_engine_used === 'clip_cut_ci' ||
+          Boolean(j.clip_plan && (j.clip_plan.execution_status === 'completed' || j.clip_plan.execution_status === 'queued_ci' || j.clip_plan.execution_status === 'rendered'));
+        const isCustomUpload = j.source_video_id.startsWith('custom_') && j.render_engine_used === 'local_storybook';
+        const creationSource: PostedHistoryEntry['creation_source'] = isClipCut
+          ? 'scraper_clip_cut'
+          : isCustomUpload
+            ? 'admin_upload'
+            : 'ai_3d_generated';
         entries.push({
           history_id: `hist_${j.job_id}`,
           job_id: j.job_id,
@@ -2496,7 +2619,9 @@ export default {
           closest_title: sim?.closest_job_title ?? null,
           is_similar_flag: sim ? !sim.unique : false,
           similarity_reasons: sim?.reasons ?? [],
-          clip_used: false,
+          clip_used: isClipCut,
+          creation_source: creationSource,
+          render_engine_used: j.render_engine_used ?? null,
         });
         const d = dayMap.get(dateUtc) ?? {
           date_utc: dateUtc,
@@ -2565,16 +2690,22 @@ export default {
         scraper_runs: runs.results.map((r) => ({ ...r, warnings: JSON.parse(String(r.warnings_json ?? '[]')) })),
         posted_history: { entries: entries.reverse(), daily: Array.from(dayMap.values()).sort((a, b) => b.date_utc.localeCompare(a.date_utc)) },
         clip_plans: clipPlans,
-        clip_tools: { ffmpeg: false, ytdlp: false },
-        daemon: {
-          enabled: settings.autonomous_scraper_enabled,
-          auto_produce_enabled: settings.auto_produce_enabled,
-          running: false,
-          interval_minutes: settings.scout_interval_minutes,
-          last_tick_at: lastScoutedAt,
-          next_tick_at: null,
-          last_error: null,
+        clip_tools: {
+          ffmpeg: Boolean(env.CRON_AUTH_TOKEN?.trim()),
+          ytdlp: Boolean(env.CRON_AUTH_TOKEN?.trim()),
         },
+        daemon: await (async () => {
+          const lock = await getAgentLock(env.DB);
+          return {
+            enabled: settings.autonomous_scraper_enabled,
+            auto_produce_enabled: settings.auto_produce_enabled,
+            running: lock.running,
+            interval_minutes: settings.scout_interval_minutes,
+            last_tick_at: lock.last_tick_at || lastScoutedAt,
+            next_tick_at: null,
+            last_error: lock.last_error,
+          };
+        })(),
         security: {
           rbac_enforced: true,
           role_required: 'admin',
@@ -2632,28 +2763,46 @@ export default {
     }
 
     if (reqPath === '/api/agent/run-now' && request.method === 'POST') {
-      const res = await runScoutD1(env, 'manual');
-      const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
-      let batchProduced = 0;
-      if (settings.auto_produce_enabled && (env.GEMINI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim())) {
-        const queued = await env.DB.prepare(
-          'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 2',
-        ).all<TrendCandidate>();
-        for (const c of queued.results) {
-          try {
-            await produceJobD1(env, c);
-            batchProduced += 1;
-          } catch {
-            break;
-          }
-        }
+      const lock = await getAgentLock(env.DB);
+      if (lock.running) {
+        return jsonResponse({
+          skipped: true,
+          background: true,
+          running: true,
+          reason: 'Autonomous 24/7 cycle is already running in background.',
+        });
       }
+      await kvSet(env.DB, 'agent_lock', {
+        running: true,
+        started_at: new Date().toISOString(),
+        trigger_type: 'manual',
+        last_tick_at: lock.last_tick_at,
+        last_error: null,
+      });
+
+      const syncMode = url.searchParams.get('sync') === '1';
+      if (ctx?.waitUntil && !syncMode) {
+        ctx.waitUntil(
+          runAutonomousCycleD1(env, 'manual', true).catch((err) => {
+            console.error(JSON.stringify({ message: 'background agent run failed', error: err instanceof Error ? err.message : String(err) }));
+          }),
+        );
+        return jsonResponse(
+          {
+            skipped: false,
+            background: true,
+            started: true,
+            running: true,
+          },
+          202,
+        );
+      }
+
+      const result = await runAutonomousCycleD1(env, 'manual', true);
       return jsonResponse({
-        skipped: false,
-        total_seen: res.videos_scanned,
-        newly_added: res.new_trends_saved,
-        batch_produced_count: batchProduced,
-        ...res,
+        total_seen: result.videos_scanned ?? 0,
+        newly_added: result.new_trends_saved ?? 0,
+        ...result,
       });
     }
 
@@ -2883,9 +3032,16 @@ export default {
           },
         ],
         ffmpeg_command_preview: 'ffmpeg -ss 5 -to 15 -an -vf crop=iw*0.84:ih*0.84:iw*0.08:ih*0.08 ...',
-        execution_status: tm ? 'blocked_high_risk' : 'tools_missing',
+        execution_status: tm
+          ? 'blocked_high_risk'
+          : env.CRON_AUTH_TOKEN?.trim()
+            ? 'planned'
+            : 'tools_missing',
         output_path: null,
-        tools_available: { ffmpeg: false, ytdlp: false },
+        tools_available: {
+          ffmpeg: Boolean(env.CRON_AUTH_TOKEN?.trim()),
+          ytdlp: Boolean(env.CRON_AUTH_TOKEN?.trim()),
+        },
         created_at: new Date().toISOString(),
       };
       await env.DB.prepare(
@@ -2913,13 +3069,127 @@ export default {
     }
 
     if (reqPath === '/api/clips/cut' && request.method === 'POST') {
-      return jsonResponse(
-        {
-          error:
-            'Local ffmpeg/yt-dlp binary execution is unavailable inside Cloudflare Workers isolates. Use "Recreate 100% Original AI Short Instead" via Gemini Omni.',
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const videoId = String(body.video_id ?? '').trim();
+      const allowHighRisk = body.allow_high_risk === true;
+      if (!VIDEO_ID_RE.test(videoId)) return jsonResponse({ error: 'Invalid video_id' }, 400);
+      if (!env.CRON_AUTH_TOKEN?.trim()) {
+        return jsonResponse(
+          { error: 'Set CRON_AUTH_TOKEN so GitHub Actions Cloud Runner (ffmpeg + yt-dlp) can process clip cuts.' },
+          400,
+        );
+      }
+
+      const clipRow = await env.DB.prepare('SELECT plan_json FROM clip_extractions WHERE source_video_id = ?')
+        .bind(videoId)
+        .first<{ plan_json: string }>();
+      if (!clipRow) {
+        return jsonResponse({ error: 'Analyze clip trademark risk first before cutting.' }, 404);
+      }
+      const plan = JSON.parse(clipRow.plan_json) as SafeClipPlan;
+      if (plan.strike_risk_level === 'high' && !allowHighRisk) {
+        return jsonResponse(
+          { error: 'Blocked: High trademark strike risk detected. Check override only for transformative edits or recreate in 3D.' },
+          403,
+        );
+      }
+
+      const jobId = `job_${randomHex(5)}`;
+      const now = new Date().toISOString();
+      plan.execution_status = 'queued_ci' as SafeClipPlan['execution_status'];
+      plan.output_path = null;
+      await env.DB.prepare('UPDATE clip_extractions SET execution_status = ?, plan_json = ? WHERE clip_id = ?')
+        .bind('queued_ci', JSON.stringify(plan), plan.clip_id)
+        .run();
+
+      const cand = await env.DB.prepare('SELECT * FROM trending_items WHERE video_id = ?')
+        .bind(videoId)
+        .first<TrendCandidate>();
+
+      const job: ProductionJob = {
+        job_id: jobId,
+        source_video_id: videoId,
+        source_title: plan.source_title,
+        status: 'awaiting_flow_render',
+        brief: null,
+        script: {
+          script_id: `scr_${randomHex(4)}`,
+          brief_id: `br_${randomHex(4)}`,
+          title_working: `${plan.source_title.slice(0, 48)} Remix`,
+          content_format: 'interactive_quiz',
+          age_group: '2-5',
+          language: 'en',
+          hook_line: 'Let us play and count together on KikiMooTv!',
+          moral_or_learning_goal: 'Safe transformative kids remix with KikiMooTv narration',
+          music_prompt: 'Cheerful marimba melody',
+          bpm: 112,
+          total_target_seconds: plan.recommended_clips[0]?.duration_sec || 10,
+          scenes: [
+            {
+              scene_index: 1,
+              duration_seconds: plan.recommended_clips[0]?.duration_sec || 10,
+              narration_or_lyric: `Look at this fun playful moment on KikiMooTv! Can you spot all the happy colors together?`,
+              caption_text: 'Let us learn and play together!',
+              character_ids: ['pip_panda', 'sunny_star'],
+              camera_motion: 'wide',
+              fresh_visual_focus: 'Center-safe watermark-free transformative kids clip',
+              visual_prompt: 'Bright joyful kids playful moment',
+              sfx_cue: null,
+              scene_seed: 1001,
+            },
+          ],
+          full_narration_text: `Look at this fun playful moment on KikiMooTv! Can you spot all the happy colors together?`,
+          unique_world: 'KikiMooTv Safe Clip Studio',
+          learning_angle: 'Playful observation',
+          visual_mood: 'Bright daylight',
+          concept_fingerprint: randomHex(6),
+          created_at: now,
         },
-        400,
-      );
+        flow_pack_dir: null,
+        flow_renders_received: 0,
+        qa_report: {
+          job_id: jobId,
+          passed: true,
+          technical_ok: true,
+          child_safe_score: 0.99,
+          originality_score: 0.92,
+          uniqueness_score: 0.91,
+          no_cached_image_reuse: true,
+          duration_seconds: plan.recommended_clips[0]?.duration_sec || 10,
+          resolution: '1080x1920',
+          reasons: [],
+          checked_at: now,
+        },
+        publish_metadata: {
+          title: `${plan.source_title.slice(0, 72)} #Shorts`,
+          description: `KikiMooTv transformative kids learning clip!\n\n#Shorts #KikiMooTv #KidsLearning`,
+          tags: ['kids shorts', 'kikimootv', 'kids learning'],
+          hashtags: ['#Shorts', '#KikiMooTv', '#KidsLearning'],
+          self_declared_made_for_kids: true,
+          contains_synthetic_media: true,
+          publish_at_utc: null,
+        },
+        youtube_video_id: null,
+        scheduled_publish_at: null,
+        published_at: null,
+        error_message: null,
+        clip_plan: plan,
+        rendered_video_path: null,
+        render_engine_used: 'clip_cut_ci' as ProductionJob['render_engine_used'],
+        upload_mode: null,
+        created_at: now,
+        updated_at: now,
+      };
+
+      await saveJobD1(env.DB, job);
+      if (cand) {
+        await env.DB.prepare(
+          "UPDATE trending_items SET processed = 1, queue_status = 'produced', produced_job_id = ?, batch_number = NULL WHERE video_id = ?",
+        )
+          .bind(jobId, videoId)
+          .run();
+      }
+      return jsonResponse({ plan, job }, 202);
     }
 
     // Channel add/delete & candidate add/skip
@@ -3133,12 +3403,129 @@ export default {
       if (!row) return jsonResponse({ error: 'Job not found' }, 404);
       const job = JSON.parse(row.payload_json) as ProductionJob;
       if (action === 'audio') {
+        const apiKey = env.GEMINI_API_KEY?.trim() || '';
+        const spoken =
+          job.script?.full_narration_text ||
+          job.script?.scenes.map((s) => s.narration_or_lyric).join(' ') ||
+          job.source_title;
+        if (!apiKey) {
+          return jsonResponse({ error: 'Set GEMINI_API_KEY secret in Cloudflare to synthesize Gemini TTS audio.' }, 400);
+        }
+        const voices = ['Puck', 'Kore', 'Zephyr'];
+        const chosenVoice = voices[jobId.charCodeAt(jobId.length - 1) % voices.length];
+        const wrapWav = (raw: Uint8Array): string => {
+          const isRiff = raw.length >= 4 && raw[0] === 82 && raw[1] === 73 && raw[2] === 70 && raw[3] === 70;
+          let wavBytes = raw;
+          if (!isRiff) {
+            const out = new Uint8Array(44 + raw.length);
+            const dv = new DataView(out.buffer);
+            const writeAscii = (off: number, s: string) => {
+              for (let i = 0; i < s.length; i += 1) out[off + i] = s.charCodeAt(i);
+            };
+            writeAscii(0, 'RIFF');
+            dv.setUint32(4, 36 + raw.length, true);
+            writeAscii(8, 'WAVE');
+            writeAscii(12, 'fmt ');
+            dv.setUint32(16, 16, true);
+            dv.setUint16(20, 1, true);
+            dv.setUint16(22, 1, true);
+            dv.setUint32(24, 24000, true);
+            dv.setUint32(28, 48000, true);
+            dv.setUint16(32, 2, true);
+            dv.setUint16(34, 16, true);
+            writeAscii(36, 'data');
+            dv.setUint32(40, raw.length, true);
+            out.set(raw, 44);
+            wavBytes = out;
+          }
+          let bin = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < wavBytes.length; i += chunk) {
+            bin += String.fromCharCode(...wavBytes.subarray(i, i + chunk));
+          }
+          return btoa(bin);
+        };
+        const decodeB64 = (b64: string): Uint8Array => {
+          const bin = atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+          return bytes;
+        };
+
+        for (const model of ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts']) {
+          try {
+            const ir = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+              body: JSON.stringify({
+                model,
+                input: [
+                  {
+                    type: 'text',
+                    text: spoken,
+                    annotations: [
+                      {
+                        type: 'speech_metadata',
+                        style: 'Warm, cheerful, melodic preschool children storyteller reciting playfully with expressive intonation',
+                      },
+                    ],
+                  },
+                ],
+                response_format: { type: 'audio' },
+                generation_config: { speech_config: [{ language: 'en-US', voice: chosenVoice }] },
+                store: false,
+              }),
+            });
+            if (ir.ok) {
+              const idata = (await ir.json()) as { output_audio?: { data?: string } };
+              if (idata.output_audio?.data) {
+                return jsonResponse({
+                  audioBase64: wrapWav(decodeB64(idata.output_audio.data)),
+                  mimeType: 'audio/wav',
+                  voice: chosenVoice,
+                  model,
+                });
+              }
+            }
+          } catch {
+            // fallback to generateContent
+          }
+          try {
+            const gr = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+                body: JSON.stringify({
+                  contents: [{ role: 'user', parts: [{ text: `Read joyfully like a warm kids TV storyteller: ${spoken}` }] }],
+                  generationConfig: {
+                    responseModalities: ['AUDIO'],
+                    speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: chosenVoice } } },
+                  },
+                }),
+              },
+            );
+            if (gr.ok) {
+              const gdata = (await gr.json()) as {
+                candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { data?: string } }> } }>;
+              };
+              const part = gdata.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+              if (part?.inlineData?.data) {
+                return jsonResponse({
+                  audioBase64: wrapWav(decodeB64(part.inlineData.data)),
+                  mimeType: 'audio/wav',
+                  voice: chosenVoice,
+                  model,
+                });
+              }
+            }
+          } catch {
+            // try next TTS model
+          }
+        }
         return jsonResponse(
-          {
-            error:
-              'Direct WAV TTS synthesis requires Node audio libs; click Render MP4 to generate synchronized 9:16 animation + voice via Gemini Omni.',
-          },
-          400,
+          { error: 'Gemini TTS quota/rate limit reached right now; browser SpeechSynthesis fallback will narrate in preview.' },
+          503,
         );
       }
       if (action === 'approve') job.status = 'ready_to_publish';

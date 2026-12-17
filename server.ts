@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import express, { type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -24,10 +25,8 @@ import {
   getClipPlanByVideoId,
   getClipPlans,
   getDbStats,
-  getNextBatchCandidates,
   getRecentScraperRuns,
   getTrendingBacklog,
-  markTrendProduced,
   pruneDatabaseAndMedia,
   rebalanceTrendingBatches,
   skipTrendCandidate,
@@ -35,15 +34,17 @@ import {
   upsertTrendingCandidates,
 } from './server/db.ts';
 import {
-  deconstructTrend,
-  generateKidsScript,
   generateTrendingSeo,
   generateVoicePreviewWav,
   runCoppaAndOriginalityQA,
 } from './server/gemini.ts';
 import { renderShortVideo, transcodeUploadedVideoToMp4 } from './server/renderer.ts';
 import { runTrendingScoutCycle } from './server/scraper.ts';
-import { uploadShortToYouTube } from './server/youtube.ts';
+import {
+  produceJobFromCandidate,
+  publishReadyJob,
+  runBatchProduction,
+} from './server/agentWorker.ts';
 import {
   assertSafeJobId,
   computeNextPublishSlotUtc,
@@ -53,7 +54,6 @@ import {
   loadChannelsConfig,
   loadCharacterBible,
   loadState,
-  pickWeightedFormat,
   readGoogleFlowPack,
   saveChannelsConfig,
   saveState,
@@ -66,8 +66,6 @@ import type {
   TrendCandidate,
 } from './server/types.ts';
 import {
-  buildFreshConceptSeed,
-  evaluateConceptUniqueness,
   STORYBOOK_WORLDS,
 } from './server/uniqueness.ts';
 
@@ -135,271 +133,14 @@ let daemonInFlight = false;
 let lastDaemonTickAt: string | null = null;
 let lastDaemonError: string | null = null;
 
-async function produceJobFromCandidate(
-  candidate: TrendCandidate,
-  requestedFormat?: ContentFormat,
-): Promise<{
-  job: ProductionJob;
-  flowPack: { manifest: Record<string, unknown>; markdown: string };
-}> {
-  const state = loadState();
-  const targetFormat: ContentFormat =
-    requestedFormat && VALID_FORMATS.includes(requestedFormat)
-      ? requestedFormat
-      : pickWeightedFormat(state);
-
-  const jobId = `job_${crypto.randomBytes(5).toString('hex')}`;
-  const now = new Date().toISOString();
-  const bible = loadCharacterBible();
-  const { trending_seed_keywords } = loadChannelsConfig();
-  const castIds = bible.characters.map((c) => c.id);
-
-  let conceptSeed = buildFreshConceptSeed(state.jobs, castIds);
-
-  // Agent 2: Deconstruct trend into original brief anchored to fresh concept seed
-  const brief = await deconstructTrend(
-    candidate,
-    targetFormat,
-    state.settings.default_age_group,
-    conceptSeed,
-  );
-
-  // Agent 3: Kids Scriptwriter with automatic novelty retry loop (max 3 attempts)
-  let script = await generateKidsScript(
-    brief,
-    bible,
-    state.settings.default_age_group,
-    state.settings.default_language,
-    conceptSeed,
-  );
-
-  let uniquenessCheck = evaluateConceptUniqueness(script, state.jobs);
-  let attempt = 1;
-  while (!uniquenessCheck.unique && attempt < 3) {
-    attempt += 1;
-    conceptSeed = buildFreshConceptSeed(state.jobs, castIds);
-    script = await generateKidsScript(
-      brief,
-      bible,
-      state.settings.default_age_group,
-      state.settings.default_language,
-      conceptSeed,
-      uniquenessCheck.reasons,
-    );
-    uniquenessCheck = evaluateConceptUniqueness(script, state.jobs);
-  }
-
-  // Agent 5: Export Google Flow Studio Job Pack with per-scene fresh seeds
-  const flowPack = writeGoogleFlowPack(jobId, script);
-
-  // Agent 6: COPPA, Originality & Uniqueness QA Gatekeeper
-  const qaReport = await runCoppaAndOriginalityQA(jobId, script, state.jobs);
-
-  // Agent 7: Pre-generate Trending Kids SEO Metadata
-  const publishMetadata = await generateTrendingSeo(
-    script,
-    brief.trending_keywords,
-    trending_seed_keywords,
-    state.settings.contains_synthetic_media,
-    null,
-  );
-
-  let renderedVideoPath: string | null = null;
-  let renderEngineUsed: ProductionJob['render_engine_used'] =
-    state.settings.video_engine === 'flow_hybrid' ? 'flow_hybrid' : null;
-  let renderWarning: string | undefined;
-
-  if (qaReport.passed && state.settings.video_engine === 'gemini_omni') {
-    const renderRes = await renderShortVideo(jobId, script);
-    renderedVideoPath = renderRes.videoPath;
-    renderEngineUsed = renderRes.engineUsed;
-    renderWarning = renderRes.warning;
-  }
-
-  let status: ProductionJob['status'];
-  if (!qaReport.passed) {
-    status = 'qa_failed';
-  } else if (state.settings.video_engine === 'flow_hybrid') {
-    status = 'awaiting_flow_render';
-  } else if (state.settings.human_approval_required) {
-    status = 'awaiting_human_approval';
-  } else {
-    status = 'ready_to_publish';
-  }
-
-  const existingClipPlan = getClipPlanByVideoId(candidate.video_id);
-
-  const job: ProductionJob = {
-    job_id: jobId,
-    source_video_id: candidate.video_id,
-    source_title: candidate.title,
-    status,
-    brief,
-    script,
-    flow_pack_dir: flowPack.packDir,
-    flow_renders_received:
-      state.settings.video_engine === 'flow_hybrid' ? 0 : script.scenes.length,
-    qa_report: qaReport,
-    publish_metadata: publishMetadata,
-    youtube_video_id: null,
-    scheduled_publish_at: null,
-    published_at: null,
-    error_message: qaReport.passed ? renderWarning ?? null : qaReport.reasons.join('; '),
-    clip_plan: existingClipPlan,
-    rendered_video_path: renderedVideoPath,
-    render_engine_used: renderEngineUsed,
-    upload_mode: null,
-    created_at: now,
-    updated_at: new Date().toISOString(),
-  };
-
-  const storedCand = state.candidates.find((c) => c.video_id === candidate.video_id);
-  if (storedCand) {
-    storedCand.processed = true;
-    storedCand.queue_status = 'produced';
-    storedCand.produced_job_id = jobId;
-  }
-
-  state.jobs.unshift(job);
-  state.jobs = state.jobs.slice(0, 150);
-  saveState(state);
-
-  markTrendProduced(candidate.video_id, jobId);
-  rebalanceTrendingBatches(state.settings.videos_per_day || 6);
-  syncPostedHistoryFromJobs(state.jobs, state.settings.videos_per_day || 6);
-
-  return {
-    job,
-    flowPack: { manifest: flowPack.manifest, markdown: flowPack.markdown },
-  };
-}
-
-async function runBatchProduction(requestedCount?: number): Promise<{
-  produced: ProductionJob[];
-  failed: Array<{ video_id: string; title: string; error: string }>;
-}> {
-  const state = loadState();
-  const dailyGoal = Math.max(1, Math.min(12, state.settings.videos_per_day || 6));
-  const count = Math.max(1, Math.min(12, requestedCount ?? dailyGoal));
-
-  if (state.candidates.length > 0) {
-    upsertTrendingCandidates(state.candidates);
-    rebalanceTrendingBatches(dailyGoal);
-  }
-
-  const batchCandidates = getNextBatchCandidates(count);
-  const produced: ProductionJob[] = [];
-  const failed: Array<{ video_id: string; title: string; error: string }> = [];
-
-  for (const cand of batchCandidates) {
-    try {
-      const res = await produceJobFromCandidate(cand);
-      produced.push(res.job);
-    } catch (err) {
-      failed.push({
-        video_id: cand.video_id,
-        title: cand.title,
-        error: err instanceof Error ? err.message : 'Batch item production failed',
-      });
-    }
-  }
-
-  return { produced, failed };
-}
-
-async function publishReadyJob(
-  requestedJobId?: string,
-  options?: { mode?: 'schedule' | 'publish_now'; publishAt?: string },
-): Promise<{
-  job: ProductionJob;
-  quota: ReturnType<typeof getQuotaStatus>;
-  next_slot_utc: string;
-}> {
-  const state = loadState();
-  const readyJobs = state.jobs
-    .filter((j) => j.status === 'ready_to_publish')
-    .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
-
-  const job = requestedJobId
-    ? readyJobs.find((j) => j.job_id === requestedJobId)
-    : readyJobs[0];
-
-  if (!job) {
-    const err = new Error('No READY_TO_PUBLISH Shorts in the buffer queue.');
-    (err as Error & { statusCode?: number }).statusCode = 404;
-    throw err;
-  }
-
-  const quota = getQuotaStatus(state);
-  if (quota.remaining_units < 1600) {
-    const err = new Error(
-      `Daily YouTube API quota budget reached (${quota.used_units}/${quota.daily_limit} units).`,
-    );
-    (err as Error & { statusCode?: number }).statusCode = 429;
-    throw err;
-  }
-
-  let publishAt: string | null = null;
-  const resolvedMode =
-    options?.mode ?? (state.settings.use_pre_scheduled_publish_at ? 'schedule' : 'publish_now');
-
-  if (resolvedMode === 'schedule') {
-    if (options?.publishAt) {
-      const parsedMs = Date.parse(options.publishAt);
-      if (Number.isNaN(parsedMs) || parsedMs <= Date.now() + 60_000) {
-        const err = new Error('Scheduled time must be a valid date/time at least 1 minute in the future.');
-        (err as Error & { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-      publishAt = new Date(parsedMs).toISOString();
-    } else {
-      publishAt = computeNextPublishSlotUtc(state);
-    }
-  }
-
-  // Ensure a rendered MP4 exists before attempting live upload
-  if (!job.rendered_video_path && job.script) {
-    const renderRes = await renderShortVideo(job.job_id, job.script);
-    job.rendered_video_path = renderRes.videoPath;
-    job.render_engine_used = renderRes.engineUsed;
-  }
-
-  const uploadRes = await uploadShortToYouTube(
-    job,
-    publishAt,
-    state.settings.default_language || 'en',
-  );
-
-  job.youtube_video_id = uploadRes.youtubeVideoId;
-  job.upload_mode = uploadRes.uploadMode;
-  if (publishAt) {
-    job.scheduled_publish_at = publishAt;
-    job.status = 'scheduled';
-  } else {
-    job.published_at = new Date().toISOString();
-    job.status = 'published';
-  }
-  if (job.publish_metadata) {
-    job.publish_metadata.publish_at_utc = publishAt;
-  }
-  job.updated_at = new Date().toISOString();
-
-  const today = getTodayUtc();
-  state.quota_by_date[today] = (state.quota_by_date[today] ?? 0) + 1600;
-  saveState(state);
-  syncPostedHistoryFromJobs(state.jobs, state.settings.videos_per_day || 6);
-
-  return {
-    job,
-    quota: getQuotaStatus(state),
-    next_slot_utc: computeNextPublishSlotUtc(state),
-  };
-}
-
 async function runAutonomousTick(
   triggerType: 'daemon_24x7' | 'manual' | 'cron',
+  background = false,
 ): Promise<{
   skipped: boolean;
+  background?: boolean;
+  started?: boolean;
+  running?: boolean;
   reason?: string;
   videos_scanned?: number;
   new_trends_saved?: number;
@@ -407,66 +148,74 @@ async function runAutonomousTick(
   auto_published_count?: number;
 }> {
   if (daemonInFlight) {
-    return { skipped: true, reason: 'Autonomous cycle already running.' };
+    return { skipped: true, running: true, background: true, reason: 'Autonomous cycle already running in worker thread.' };
   }
   daemonInFlight = true;
-  try {
-    const scoutRes = await runTrendingScoutCycle(triggerType);
-    const state = loadState();
-    let producedCount = 0;
-    let publishedCount = 0;
 
-    if (state.settings.auto_produce_enabled && process.env.GEMINI_API_KEY?.trim()) {
-      const todayUtc = getTodayUtc();
-      const todayCount = state.jobs.filter(
-        (j) =>
-          j.status !== 'rejected' &&
-          (j.scheduled_publish_at ?? j.published_at ?? j.created_at).startsWith(todayUtc),
-      ).length;
-      const dailyGoal = Math.max(1, state.settings.videos_per_day || 6);
-      const bufferDepth = getBufferDepth(state);
-      const neededToday = Math.max(0, dailyGoal - todayCount);
-      const bufferRoom = Math.max(0, state.settings.target_buffer_size - bufferDepth);
-      const toProduce = Math.min(neededToday > 0 ? neededToday : bufferRoom, dailyGoal);
-
-      if (toProduce > 0) {
-        const batchRes = await runBatchProduction(toProduce);
-        producedCount = batchRes.produced.length;
+  const threadPromise = new Promise<{
+    skipped: boolean;
+    videos_scanned?: number;
+    new_trends_saved?: number;
+    batch_produced_count?: number;
+    auto_published_count?: number;
+  }>((resolve, reject) => {
+    const worker = new Worker(new URL('./server/agentWorker.ts', import.meta.url), {
+      execArgv: process.execArgv,
+      workerData: { triggerType },
+    });
+    let settled = false;
+    worker.on('message', (msg: Record<string, unknown>) => {
+      if (settled) return;
+      settled = true;
+      daemonInFlight = false;
+      lastDaemonTickAt = new Date().toISOString();
+      if (msg?.ok) {
+        lastDaemonError = null;
+        resolve({
+          skipped: false,
+          videos_scanned: Number(msg.videos_scanned ?? 0),
+          new_trends_saved: Number(msg.new_trends_saved ?? 0),
+          batch_produced_count: Number(msg.batch_produced_count ?? 0),
+          auto_published_count: Number(msg.auto_published_count ?? 0),
+        });
+      } else {
+        const errMsg = String(msg?.error ?? 'Autonomous worker error');
+        lastDaemonError = errMsg;
+        reject(new Error(errMsg));
       }
-    }
-
-    // Auto-schedule / upload ready Shorts when human approval gate is disabled
-    const latestState = loadState();
-    if (!latestState.settings.human_approval_required) {
-      const dailyGoal = Math.max(1, latestState.settings.videos_per_day || 6);
-      const readyList = latestState.jobs.filter((j) => j.status === 'ready_to_publish');
-      for (const rj of readyList.slice(0, dailyGoal)) {
-        try {
-          await publishReadyJob(rj.job_id);
-          publishedCount += 1;
-        } catch {
-          break;
-        }
+    });
+    worker.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      daemonInFlight = false;
+      lastDaemonTickAt = new Date().toISOString();
+      lastDaemonError = err instanceof Error ? err.message : 'Worker thread error';
+      reject(err);
+    });
+    worker.on('exit', (code) => {
+      if (settled) return;
+      settled = true;
+      daemonInFlight = false;
+      lastDaemonTickAt = new Date().toISOString();
+      if (code !== 0) {
+        const err = new Error(`Autonomous worker thread exited with code ${code}`);
+        lastDaemonError = err.message;
+        reject(err);
+      } else {
+        lastDaemonError = null;
+        resolve({ skipped: false });
       }
-    }
+    });
+  });
 
-    lastDaemonTickAt = new Date().toISOString();
-    lastDaemonError = null;
-    pruneDatabaseAndMedia();
-    return {
-      skipped: false,
-      videos_scanned: scoutRes.run.videos_scanned,
-      new_trends_saved: scoutRes.run.new_trends_saved,
-      batch_produced_count: producedCount,
-      auto_published_count: publishedCount,
-    };
-  } catch (err) {
-    lastDaemonTickAt = new Date().toISOString();
-    lastDaemonError = err instanceof Error ? err.message : 'Autonomous cycle error';
-    throw err;
-  } finally {
-    daemonInFlight = false;
+  if (background) {
+    threadPromise.catch((err) => {
+      console.error('[24/7 Worker Thread] Background cycle failed:', err instanceof Error ? err.message : err);
+    });
+    return { skipped: false, background: true, started: true, running: true };
   }
+
+  return threadPromise;
 }
 
 async function createApp() {
@@ -796,10 +545,11 @@ async function createApp() {
     }
   });
 
-  app.post('/api/agent/run-now', async (_req: Request, res: Response) => {
+  app.post('/api/agent/run-now', async (req: Request, res: Response) => {
     try {
-      const result = await runAutonomousTick('manual');
-      res.json(result);
+      const syncMode = req.query.sync === '1' || req.query.sync === 'true';
+      const result = await runAutonomousTick('manual', !syncMode);
+      res.status(result.background && !result.skipped ? 202 : 200).json(result);
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Autonomous agent run failed.',

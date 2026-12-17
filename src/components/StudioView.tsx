@@ -194,9 +194,28 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     selected ? 'bg-slate-900 text-white' : 'hover:bg-slate-50 text-slate-900'
                   }`}
                 >
-                  <p className="text-sm font-medium truncate">
-                    {job.script?.title_working ?? job.source_title}
-                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-sm font-medium truncate">
+                      {job.script?.title_working ?? job.source_title}
+                    </p>
+                    <span
+                      className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                        job.render_engine_used === 'clip_cut_ci' || Boolean(job.clip_plan)
+                          ? 'bg-amber-100 text-amber-800'
+                          : job.source_video_id.startsWith('custom_') &&
+                              job.render_engine_used === 'local_storybook'
+                            ? 'bg-purple-100 text-purple-800'
+                            : 'bg-sky-100 text-sky-800'
+                      }`}
+                    >
+                      {job.render_engine_used === 'clip_cut_ci' || Boolean(job.clip_plan)
+                        ? 'Clip Cut'
+                        : job.source_video_id.startsWith('custom_') &&
+                            job.render_engine_used === 'local_storybook'
+                          ? 'Custom'
+                          : 'AI 3D'}
+                    </span>
+                  </div>
                   <div
                     className={`mt-1 flex items-center justify-between text-xs ${
                       selected ? 'text-slate-300' : 'text-slate-500'
@@ -245,6 +264,13 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     {activeJob.script?.title_working ?? activeJob.source_title}
                   </h2>
                   <p className="text-xs text-slate-500 mt-1">
+                    {activeJob.render_engine_used === 'clip_cut_ci' || Boolean(activeJob.clip_plan)
+                      ? 'Creation Source: Cut from Scraper (yt-dlp + FFmpeg)'
+                      : activeJob.source_video_id.startsWith('custom_') &&
+                          activeJob.render_engine_used === 'local_storybook'
+                        ? 'Creation Source: Custom Admin Upload'
+                        : 'Creation Source: AI 3D Generated'}
+                    {' · '}
                     Inspired by trend: {activeJob.source_title}
                   </p>
                 </div>

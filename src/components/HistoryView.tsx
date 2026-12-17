@@ -23,6 +23,9 @@ interface HistoryViewProps {
 export const HistoryView: React.FC<HistoryViewProps> = ({ data, onInspectJob }) => {
   const [selectedDate, setSelectedDate] = useState<string>('all');
   const [selectedFormat, setSelectedFormat] = useState<'all' | ContentFormat>('all');
+  const [sourceFilter, setSourceFilter] = useState<
+    'all' | 'scraper_clip_cut' | 'ai_3d_generated' | 'admin_upload'
+  >('all');
   const [similarityFilter, setSimilarityFilter] = useState<'all' | 'unique' | 'similar'>('all');
 
   const entries = data.posted_history?.entries ?? [];
@@ -32,6 +35,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ data, onInspectJob }) 
   const todayUtc = new Date().toISOString().slice(0, 10);
   const todaySummary = dailySummaries.find((d) => d.date_utc === todayUtc);
   const totalSimilarFlagged = entries.filter((e) => e.is_similar_flag).length;
+  const clipCutCount = entries.filter(
+    (e) => e.creation_source === 'scraper_clip_cut' || e.clip_used,
+  ).length;
+  const ai3dCount = entries.filter(
+    (e) => e.creation_source !== 'scraper_clip_cut' && !e.clip_used && e.creation_source !== 'admin_upload',
+  ).length;
   const publishedOrScheduledCount = entries.filter(
     (e) => e.status === 'published' || e.status === 'scheduled',
   ).length;
@@ -40,11 +49,14 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ data, onInspectJob }) 
     return entries.filter((entry) => {
       if (selectedDate !== 'all' && entry.posted_date_utc !== selectedDate) return false;
       if (selectedFormat !== 'all' && entry.content_format !== selectedFormat) return false;
+      const entrySource =
+        entry.creation_source ?? (entry.clip_used ? 'scraper_clip_cut' : 'ai_3d_generated');
+      if (sourceFilter !== 'all' && entrySource !== sourceFilter) return false;
       if (similarityFilter === 'unique' && entry.is_similar_flag) return false;
       if (similarityFilter === 'similar' && !entry.is_similar_flag) return false;
       return true;
     });
-  }, [entries, selectedDate, selectedFormat, similarityFilter]);
+  }, [entries, selectedDate, selectedFormat, sourceFilter, similarityFilter]);
 
   return (
     <div className="space-y-6">
@@ -79,7 +91,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ data, onInspectJob }) 
             {publishedOrScheduledCount}
           </div>
           <p className="mt-2 text-xs text-slate-500">
-            Across {dailySummaries.length} active production date{dailySummaries.length === 1 ? '' : 's'}
+            {clipCutCount} Cut Clips · {ai3dCount} AI 3D · {dailySummaries.length} active day{dailySummaries.length === 1 ? '' : 's'}
           </p>
         </div>
 
@@ -242,6 +254,21 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ data, onInspectJob }) 
 
           <div className="flex flex-wrap items-center gap-2.5">
             <select
+              value={sourceFilter}
+              onChange={(e) =>
+                setSourceFilter(
+                  e.target.value as 'all' | 'scraper_clip_cut' | 'ai_3d_generated' | 'admin_upload',
+                )
+              }
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-slate-900 focus:outline-none"
+            >
+              <option value="all">All Sources ({entries.length})</option>
+              <option value="scraper_clip_cut">Cut from Scraper ({clipCutCount})</option>
+              <option value="ai_3d_generated">AI 3D Generated ({ai3dCount})</option>
+              <option value="admin_upload">Custom Upload</option>
+            </select>
+
+            <select
               value={selectedFormat}
               onChange={(e) => setSelectedFormat(e.target.value as 'all' | ContentFormat)}
               className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-slate-900 focus:outline-none"
@@ -284,6 +311,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ data, onInspectJob }) 
                 <tr className="border-b border-slate-100 text-xs font-medium text-slate-500">
                   <th className="py-2.5 pr-4">Date &amp; Time (UTC)</th>
                   <th className="py-2.5 px-4">Posted Video &amp; World</th>
+                  <th className="py-2.5 px-4">Creation Source</th>
                   <th className="py-2.5 px-4">Type</th>
                   <th className="py-2.5 px-4">Status</th>
                   <th className="py-2.5 px-4">Similarity Audit</th>
@@ -293,6 +321,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ data, onInspectJob }) 
               <tbody className="divide-y divide-slate-100">
                 {filteredEntries.map((entry) => {
                   const overlapPct = Math.round(entry.max_similarity * 100);
+                  const srcKind =
+                    entry.creation_source ?? (entry.clip_used ? 'scraper_clip_cut' : 'ai_3d_generated');
                   return (
                     <tr key={entry.history_id} className="hover:bg-slate-50/70">
                       <td className="py-3 pr-4 font-mono text-xs text-slate-700 whitespace-nowrap tabular-nums">
@@ -302,8 +332,36 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ data, onInspectJob }) 
                         <p className="font-medium text-slate-900 truncate">{entry.title}</p>
                         <p className="text-[11px] text-slate-500 truncate mt-0.5">
                           {entry.unique_world ? `World: ${entry.unique_world} · ` : ''}
-                          Trend: {entry.source_title}
+                          {entry.source_video_id && !entry.source_video_id.startsWith('custom_') ? (
+                            <a
+                              href={`https://www.youtube.com/shorts/${entry.source_video_id}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="underline hover:text-slate-800"
+                            >
+                              Source: {entry.source_title}
+                            </a>
+                          ) : (
+                            <>Trend: {entry.source_title}</>
+                          )}
                         </p>
+                      </td>
+                      <td className="py-3 px-4 text-xs whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                            srcKind === 'scraper_clip_cut'
+                              ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                              : srcKind === 'admin_upload'
+                                ? 'bg-purple-50 text-purple-800 border border-purple-200'
+                                : 'bg-sky-50 text-sky-800 border border-sky-200'
+                          }`}
+                        >
+                          {srcKind === 'scraper_clip_cut'
+                            ? 'Cut from Scraper'
+                            : srcKind === 'admin_upload'
+                              ? 'Custom Upload'
+                              : 'AI 3D Generated'}
+                        </span>
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-700 whitespace-nowrap">
                         <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 text-slate-800 font-medium">

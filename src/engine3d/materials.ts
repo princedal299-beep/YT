@@ -112,7 +112,17 @@ export function createSkyGradientTexture(
   const ctx = canvas.getContext('2d')!;
   const grad = ctx.createLinearGradient(0, 0, 0, 512);
 
-  if (worldTheme === 'coral' && timeOfDay !== 'night') {
+  if (worldTheme === 'space_cosmos') {
+    grad.addColorStop(0, '#020617');
+    grad.addColorStop(0.45, '#1e1b4b');
+    grad.addColorStop(0.8, '#312e81');
+    grad.addColorStop(1, '#4c1d95');
+  } else if (worldTheme === 'candy_land' && timeOfDay !== 'night') {
+    grad.addColorStop(0, '#f472b6');
+    grad.addColorStop(0.45, '#fbcfe8');
+    grad.addColorStop(0.8, '#fde68a');
+    grad.addColorStop(1, '#fef9c3');
+  } else if (worldTheme === 'coral' && timeOfDay !== 'night') {
     grad.addColorStop(0, '#0284c7');
     grad.addColorStop(0.35, '#0ea5e9');
     grad.addColorStop(0.7, '#38bdf8');
@@ -142,6 +152,34 @@ export function createSkyGradientTexture(
 }
 
 export function getAtmospherePalette(timeOfDay: TimeOfDay, worldTheme?: WorldTheme) {
+  if (worldTheme === 'space_cosmos') {
+    return {
+      fogColor: 0x1e1b4b,
+      fogDensity: 0.012,
+      keyColor: 0xe0e7ff,
+      keyIntensity: 2.1,
+      hemiSky: 0x818cf8,
+      hemiGround: 0x312e81,
+      hemiIntensity: 1.05,
+      rimColor: 0x38bdf8,
+      rimIntensity: 1.3,
+      groundTint: 0x4338ca,
+    };
+  }
+  if (worldTheme === 'candy_land' && timeOfDay !== 'night') {
+    return {
+      fogColor: 0xfbcfe8,
+      fogDensity: 0.011,
+      keyColor: 0xfffbeb,
+      keyIntensity: 2.3,
+      hemiSky: 0xf9a8d4,
+      hemiGround: 0xfda4af,
+      hemiIntensity: 1.1,
+      rimColor: 0xfef08a,
+      rimIntensity: 0.95,
+      groundTint: 0xf9a8d4,
+    };
+  }
   if (worldTheme === 'coral' && timeOfDay !== 'night') {
     return {
       fogColor: 0x38bdf8,
