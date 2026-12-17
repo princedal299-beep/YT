@@ -43,6 +43,7 @@ import {
   unblockSecurityTarget,
   updateRuntimeSettings,
   uploadCustomVideo,
+  uploadRecorded3DRender,
 } from './api';
 import { AdminLoginView } from './components/AdminLoginView';
 import { HistoryView } from './components/HistoryView';
@@ -186,11 +187,18 @@ export default function App() {
     try {
       const res = await runScoutCycle();
       await refreshState();
-      const warnSuffix = res.warnings.length > 0 ? ` (${res.warnings.length} feed warning)` : '';
-      showNotice(
-        'success',
-        `Scouted ${res.total_seen} videos across enabled channels — ${res.newly_added} new candidates added${warnSuffix}.`,
-      );
+      if (res.total_seen === 0 && res.warnings.length > 0) {
+        showNotice(
+          'error',
+          `Scraper returned 0 videos: ${res.warnings[0]}${res.warnings.length > 1 ? ` (+${res.warnings.length - 1} more)` : ''}`,
+        );
+      } else {
+        const warnSuffix = res.warnings.length > 0 ? ` (${res.warnings.length} feed warning)` : '';
+        showNotice(
+          'success',
+          `Scouted ${res.total_seen} videos across enabled channels & keywords — ${res.newly_added} new candidates added${warnSuffix}.`,
+        );
+      }
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Scout failed.');
     } finally {
@@ -240,10 +248,24 @@ export default function App() {
       await refreshState();
       showNotice(
         'success',
-        `Rendered 9:16 MP4 video using ${res.job.render_engine_used ?? 'automated renderer'}.`,
+        `Rendered 9:16 3D MP4 video using ${res.job.render_engine_used ?? 'Three.js 3D Stage'}.`,
       );
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Video rendering failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveRecordedVideo = async (jobId: string, blob: Blob) => {
+    setBusyAction(`render-${jobId}`);
+    try {
+      await uploadRecorded3DRender(jobId, blob);
+      await refreshState();
+      showNotice('success', 'Saved interactive 3D video render to job.');
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Failed to save 3D video.');
+      throw err;
     } finally {
       setBusyAction(null);
     }
@@ -873,6 +895,7 @@ export default function App() {
                   onSelectJob={setSelectedJobId}
                   onMarkFlowComplete={handleMarkFlowComplete}
                   onRenderVideo={handleRenderVideo}
+                  onSaveRecordedVideo={handleSaveRecordedVideo}
                   onSynthesizeAudio={handleSynthesizeAudio}
                   onRerunQA={handleRerunQA}
                   onRefreshSeo={handleRefreshSeo}

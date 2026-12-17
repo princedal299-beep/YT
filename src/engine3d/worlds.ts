@@ -2,8 +2,17 @@ import * as THREE from 'three';
 import type { TimeOfDay, WorldTheme } from './types';
 import { getAtmospherePalette, type ProceduralTextureSet } from './materials';
 
+export interface InteractivePropHandle {
+  id: string;
+  kind: 'apple' | 'bubble' | 'lantern' | 'star_orb' | 'flower';
+  label: string;
+  mesh: THREE.Object3D;
+  onTap: () => string;
+}
+
 export interface WorldHandles {
   group: THREE.Group;
+  interactiveProps: InteractivePropHandle[];
   update: (elapsed: number, isPlaying: boolean) => void;
   dispose: () => void;
 }
@@ -106,15 +115,30 @@ export function buildWorldTheme(
   textures: ProceduralTextureSet
 ): WorldHandles {
   const group = new THREE.Group();
-  const palette = getAtmospherePalette(timeOfDay);
+  const palette = getAtmospherePalette(timeOfDay, theme);
   const isNight = timeOfDay === 'night';
+  const isCoral = theme === 'coral';
 
   const updaters: Array<(elapsed: number, isPlaying: boolean) => void> = [];
+  const interactiveProps: InteractivePropHandle[] = [];
+
+  const registerProp = (
+    id: string,
+    kind: InteractivePropHandle['kind'],
+    label: string,
+    mesh: THREE.Object3D,
+    onTap: () => string
+  ) => {
+    mesh.traverse((child) => {
+      child.userData.propId = id;
+    });
+    interactiveProps.push({ id, kind, label, mesh, onTap });
+  };
 
   const groundMat = new THREE.MeshStandardMaterial({
-    map: textures.grass,
-    color: palette.groundTint,
-    roughness: 0.92,
+    map: isCoral ? undefined : textures.grass,
+    color: isCoral ? (isNight ? 0x334155 : 0xfde68a) : palette.groundTint,
+    roughness: isCoral ? 0.88 : 0.92,
     metalness: 0.0,
   });
   const ground = new THREE.Mesh(new THREE.CircleGeometry(95, 64), groundMat);
@@ -123,7 +147,13 @@ export function buildWorldTheme(
   group.add(ground);
 
   const hillMat = new THREE.MeshStandardMaterial({
-    color: isNight ? 0x24463d : timeOfDay === 'sunset' ? 0x5c8244 : 0x5ea349,
+    color: isCoral
+      ? (isNight ? 0x1e3a5f : 0xfcd34d)
+      : isNight
+        ? 0x24463d
+        : timeOfDay === 'sunset'
+          ? 0x5c8244
+          : 0x5ea349,
     roughness: 0.94,
   });
   const hillPositions: [number, number, number, number][] = [
@@ -260,6 +290,282 @@ export function buildWorldTheme(
       const tree = createStorybookTree(trunkMat, leafMats[idx % leafMats.length], sc);
       tree.position.set(tx, 0, tz);
       group.add(tree);
+    });
+
+    // Interactive floating paper lanterns
+    const lanternColors = [0xfef08a, 0xfda4af, 0xa7f3d0, 0xfdba74];
+    const lanternNodes: Array<{ obj: THREE.Group; basePos: [number, number, number]; boost: number }> = [];
+    const lanternCoords: [number, number, number][] = [
+      [-3.1, 3.6, -1.8],
+      [3.0, 3.9, -1.5],
+      [-1.7, 4.7, -3.2],
+      [1.8, 4.5, -3.0],
+    ];
+    lanternCoords.forEach((pos, idx) => {
+      const lan = new THREE.Group();
+      lan.position.set(pos[0], pos[1], pos[2]);
+      const lMat = new THREE.MeshStandardMaterial({
+        color: lanternColors[idx % lanternColors.length],
+        emissive: lanternColors[idx % lanternColors.length],
+        emissiveIntensity: 0.95,
+        roughness: 0.35,
+      });
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.24, 0.56, 14), lMat);
+      const cap = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.18, 0.28, 0.1, 12),
+        new THREE.MeshStandardMaterial({ color: 0x7c2d12, roughness: 0.6 })
+      );
+      cap.position.y = 0.3;
+      lan.add(body, cap);
+      group.add(lan);
+      const node = { obj: lan, basePos: pos, boost: 0 };
+      lanternNodes.push(node);
+      registerProp(`lantern-${idx}`, 'lantern', 'Paper Lantern', lan, () => {
+        node.boost = 1.0;
+        return `Lantern #${idx + 1} glows warm & bright!`;
+      });
+    });
+    updaters.push((elapsed) => {
+      lanternNodes.forEach((ln, idx) => {
+        if (ln.boost > 0) ln.boost = Math.max(0, ln.boost - 0.03);
+        ln.obj.position.y = ln.basePos[1] + Math.sin(elapsed * 1.4 + idx * 1.3) * 0.28 + ln.boost * 0.45;
+        ln.obj.rotation.y = elapsed * 0.4 + idx;
+        ln.obj.scale.setScalar(1 + ln.boost * 0.28);
+      });
+    });
+  } else if (theme === 'orchard') {
+    // Sunlit Apple Orchard with wooden bridge, apple trees, interactive apples & picnic basket
+    const bridgeGroup = new THREE.Group();
+    bridgeGroup.position.set(0, 0.15, -4.6);
+    const deck = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.18, 2.2), trunkMat);
+    deck.position.y = 0.28;
+    deck.castShadow = true;
+    deck.receiveShadow = true;
+    bridgeGroup.add(deck);
+    for (const side of [-1, 1]) {
+      for (const px of [-2.8, -1.0, 1.0, 2.8]) {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.1, 0.95, 8), trunkMat);
+        post.position.set(px, 0.72, side * 0.95);
+        post.castShadow = true;
+        bridgeGroup.add(post);
+      }
+      const rail = new THREE.Mesh(new THREE.BoxGeometry(6.2, 0.1, 0.12), trunkMat);
+      rail.position.set(0, 1.15, side * 0.95);
+      bridgeGroup.add(rail);
+    }
+    group.add(bridgeGroup);
+
+    // Gentle orchard brook beneath bridge
+    const brook = new THREE.Mesh(
+      new THREE.PlaneGeometry(3.2, 34),
+      new THREE.MeshPhysicalMaterial({ color: 0x38bdf8, roughness: 0.16, clearcoat: 0.8 })
+    );
+    brook.rotation.x = -Math.PI / 2;
+    brook.position.set(0, 0.03, -4.6);
+    brook.rotation.z = Math.PI / 2;
+    group.add(brook);
+
+    // Checkered picnic blanket + woven basket in foreground
+    const blanket = new THREE.Mesh(
+      new THREE.BoxGeometry(2.8, 0.04, 2.0),
+      new THREE.MeshStandardMaterial({ color: 0xfef08a, roughness: 0.88 })
+    );
+    blanket.position.set(0, 0.03, 1.6);
+    blanket.receiveShadow = true;
+    group.add(blanket);
+
+    const basketMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.78 });
+    const basket = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.34, 0.38, 16), basketMat);
+    basket.position.set(0.85, 0.22, 1.9);
+    basket.castShadow = true;
+    group.add(basket);
+
+    // Apple trees around the stage
+    const appleTreeCoords: [number, number, number][] = [
+      [-4.2, -2.4, 1.25],
+      [4.2, -2.2, 1.2],
+      [-5.8, 2.0, 1.05],
+      [5.9, 1.9, 1.1],
+    ];
+    appleTreeCoords.forEach(([tx, tz, sc], idx) => {
+      const tree = createStorybookTree(trunkMat, leafMats[idx % leafMats.length], sc);
+      tree.position.set(tx, 0, tz);
+      group.add(tree);
+    });
+
+    // Interactive shiny red 3D apples (5 countable apples!)
+    const appleMat = new THREE.MeshPhysicalMaterial({
+      color: 0xef4444,
+      roughness: 0.22,
+      clearcoat: 0.85,
+    });
+    const stemMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.7 });
+    const appleLeafMat = new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.65 });
+    const appleCoords: [number, number, number][] = [
+      [-3.7, 2.55, -1.6],
+      [-4.5, 2.9, -2.1],
+      [3.7, 2.5, -1.5],
+      [4.5, 2.85, -2.0],
+      [0.85, 0.52, 1.9],
+    ];
+    const appleNodes: Array<{ obj: THREE.Group; baseY: number; bounce: number }> = [];
+    appleCoords.forEach(([ax, ay, az], idx) => {
+      const apple = new THREE.Group();
+      apple.position.set(ax, ay, az);
+      const body = new THREE.Mesh(new THREE.SphereGeometry(0.24, 18, 16), appleMat);
+      body.scale.set(1.05, 0.96, 1.05);
+      body.castShadow = true;
+      const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.03, 0.14, 8), stemMat);
+      stem.position.y = 0.24;
+      const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.08, 10, 8), appleLeafMat);
+      leaf.scale.set(1.4, 0.35, 0.7);
+      leaf.position.set(0.08, 0.26, 0);
+      leaf.rotation.z = 0.35;
+      apple.add(body, stem, leaf);
+      group.add(apple);
+
+      const node = { obj: apple, baseY: ay, bounce: 0 };
+      appleNodes.push(node);
+      registerProp(`apple-${idx}`, 'apple', `Red Apple #${idx + 1}`, apple, () => {
+        node.bounce = 1.0;
+        return `Counted Apple #${idx + 1}!`;
+      });
+    });
+
+    // Floating blossom petals
+    const petalCount = 34;
+    const petalMesh = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(0.075, 8, 6),
+      new THREE.MeshStandardMaterial({ color: 0xfbcfe8, roughness: 0.6 }),
+      petalCount
+    );
+    petalMesh.frustumCulled = false;
+    group.add(petalMesh);
+    updaters.push((elapsed) => {
+      appleNodes.forEach((an, idx) => {
+        if (an.bounce > 0) an.bounce = Math.max(0, an.bounce - 0.04);
+        const hop = Math.sin(an.bounce * Math.PI) * 0.55;
+        an.obj.position.y = an.baseY + Math.sin(elapsed * 2.2 + idx) * 0.06 + hop;
+        an.obj.rotation.y = elapsed * 0.8 + idx;
+        an.obj.scale.setScalar(1 + Math.sin(an.bounce * Math.PI) * 0.35);
+      });
+      for (let i = 0; i < petalCount; i++) {
+        const t = (elapsed * 0.28 + i * 0.17) % 1;
+        const px = Math.sin(elapsed * 0.9 + i) * 5.2 + ((i % 7) - 3) * 1.1;
+        const py = 5.5 - t * 5.3;
+        const pz = Math.cos(elapsed * 0.7 + i * 1.3) * 4.0 - 1.0;
+        _dummy.position.set(px, py, pz);
+        _dummy.scale.set(1.3, 0.35, 0.9);
+        _dummy.rotation.set(elapsed + i, elapsed * 0.7, i);
+        _dummy.updateMatrix();
+        petalMesh.setMatrixAt(i, _dummy.matrix);
+      }
+      petalMesh.instanceMatrix.needsUpdate = true;
+    });
+  } else if (theme === 'coral') {
+    // Vibrant 3D Coral Reef with interactive glowing bubbles, swaying kelp, sunbeams & fish
+    const coralColors = [0xf472b6, 0xfb7185, 0xc084fc, 0x34d399, 0xfbbf24];
+    const coralSpots: [number, number, number][] = [
+      [-4.2, -3.5, 1.2],
+      [4.4, -3.8, 1.15],
+      [-5.6, 0.8, 1.0],
+      [5.8, 1.0, 1.05],
+      [-2.8, -6.8, 1.4],
+      [2.9, -7.2, 1.35],
+    ];
+    coralSpots.forEach(([cx, cz, sc], idx) => {
+      const coral = new THREE.Group();
+      coral.position.set(cx, 0, cz);
+      const cMat = new THREE.MeshStandardMaterial({
+        color: coralColors[idx % coralColors.length],
+        roughness: 0.45,
+      });
+      for (let b = 0; b < 4; b++) {
+        const angle = (b / 4) * Math.PI * 2 + idx;
+        const branch = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 1.1 + (b % 2) * 0.5, 8, 12), cMat);
+        branch.position.set(Math.cos(angle) * 0.35, 0.65, Math.sin(angle) * 0.35);
+        branch.rotation.z = Math.cos(angle) * 0.32;
+        branch.rotation.x = Math.sin(angle) * 0.32;
+        branch.castShadow = true;
+        coral.add(branch);
+      }
+      coral.scale.setScalar(sc);
+      group.add(coral);
+    });
+
+    // Swaying underwater kelp ribbons
+    const kelpMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.65 });
+    const kelpList: THREE.Mesh[] = [];
+    for (const [kx, kz] of [
+      [-6.5, -2.5],
+      [6.5, -2.2],
+      [-4.8, -5.8],
+      [4.9, -6.0],
+      [-3.4, 2.8],
+      [3.5, 2.6],
+    ]) {
+      const kelp = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 2.8, 6, 10), kelpMat);
+      kelp.position.set(kx, 1.4, kz);
+      kelp.castShadow = true;
+      group.add(kelp);
+      kelpList.push(kelp);
+    }
+
+    // Translucent rising interactive 3D bubbles
+    const bubbleMat = new THREE.MeshPhysicalMaterial({
+      color: 0xe0f2fe,
+      emissive: 0x38bdf8,
+      emissiveIntensity: 0.22,
+      roughness: 0.05,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.72,
+      clearcoat: 1.0,
+    });
+    const bubbles: Array<{ mesh: THREE.Mesh; baseX: number; baseZ: number; speed: number; offset: number; popPulse: number }> = [];
+    for (let i = 0; i < 12; i++) {
+      const r = 0.2 + (i % 3) * 0.1;
+      const bMesh = new THREE.Mesh(new THREE.SphereGeometry(r, 18, 16), bubbleMat);
+      const bx = -3.4 + (i % 6) * 1.35;
+      const bz = -2.2 + Math.floor(i / 6) * 2.5;
+      bMesh.position.set(bx, 0.8 + (i % 4) * 1.1, bz);
+      group.add(bMesh);
+      const bNode = { mesh: bMesh, baseX: bx, baseZ: bz, speed: 0.55 + (i % 4) * 0.16, offset: i * 1.1, popPulse: 0 };
+      bubbles.push(bNode);
+      registerProp(`bubble-${i}`, 'bubble', 'Glowing Bubble', bMesh, () => {
+        bNode.popPulse = 1.0;
+        bNode.offset = Math.random() * 6;
+        return 'Pop! Glowing Bubble!';
+      });
+    }
+
+    // Swimming tropical fish
+    const fishMat = new THREE.MeshPhysicalMaterial({ color: 0xfb923c, roughness: 0.25, clearcoat: 0.65 });
+    const fishGroup = new THREE.Group();
+    const fBody = new THREE.Mesh(new THREE.SphereGeometry(0.24, 14, 12), fishMat);
+    fBody.scale.set(0.7, 0.85, 1.5);
+    const fTail = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.28, 8), fishMat);
+    fTail.rotation.x = Math.PI / 2;
+    fTail.position.z = -0.36;
+    fishGroup.add(fBody, fTail);
+    group.add(fishGroup);
+
+    updaters.push((elapsed, isPlaying) => {
+      kelpList.forEach((k, idx) => {
+        k.rotation.z = Math.sin(elapsed * 1.6 + idx) * 0.16;
+        k.rotation.x = Math.cos(elapsed * 1.2 + idx) * 0.08;
+      });
+      bubbles.forEach((b, idx) => {
+        if (b.popPulse > 0) b.popPulse = Math.max(0, b.popPulse - 0.08);
+        const cycle = ((elapsed * b.speed * (isPlaying ? 1.2 : 0.6) + b.offset) % 5.5);
+        b.mesh.position.y = 0.5 + cycle;
+        b.mesh.position.x = b.baseX + Math.sin(elapsed * 1.8 + idx) * 0.25;
+        b.mesh.position.z = b.baseZ + Math.cos(elapsed * 1.4 + idx) * 0.2;
+        b.mesh.scale.setScalar(1 + b.popPulse * 0.8);
+      });
+      const orbit = elapsed * (isPlaying ? 0.85 : 0.4);
+      fishGroup.position.set(Math.cos(orbit) * 3.8, 2.2 + Math.sin(elapsed * 2.1) * 0.35, Math.sin(orbit) * 2.6 - 1.2);
+      fishGroup.rotation.y = -orbit;
     });
   } else if (theme === 'meadow') {
     const barn = new THREE.Group();
@@ -505,6 +811,7 @@ export function buildWorldTheme(
 
   return {
     group,
+    interactiveProps,
     update: (elapsed, isPlaying) => {
       for (const fn of updaters) fn(elapsed, isPlaying);
     },

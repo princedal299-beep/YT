@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { TimeOfDay } from './types';
+import type { TimeOfDay, WorldTheme } from './types';
 
 export interface ProceduralTextureSet {
   grass: THREE.CanvasTexture;
@@ -102,14 +102,22 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   };
 }
 
-export function createSkyGradientTexture(timeOfDay: TimeOfDay): THREE.CanvasTexture {
+export function createSkyGradientTexture(
+  timeOfDay: TimeOfDay,
+  worldTheme?: WorldTheme
+): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 64;
   canvas.height = 512;
   const ctx = canvas.getContext('2d')!;
   const grad = ctx.createLinearGradient(0, 0, 0, 512);
 
-  if (timeOfDay === 'night') {
+  if (worldTheme === 'coral' && timeOfDay !== 'night') {
+    grad.addColorStop(0, '#0284c7');
+    grad.addColorStop(0.35, '#0ea5e9');
+    grad.addColorStop(0.7, '#38bdf8');
+    grad.addColorStop(1, '#99f6e4');
+  } else if (timeOfDay === 'night') {
     grad.addColorStop(0, '#070b1a');
     grad.addColorStop(0.45, '#132043');
     grad.addColorStop(0.78, '#233b6e');
@@ -133,7 +141,21 @@ export function createSkyGradientTexture(timeOfDay: TimeOfDay): THREE.CanvasText
   return tex;
 }
 
-export function getAtmospherePalette(timeOfDay: TimeOfDay) {
+export function getAtmospherePalette(timeOfDay: TimeOfDay, worldTheme?: WorldTheme) {
+  if (worldTheme === 'coral' && timeOfDay !== 'night') {
+    return {
+      fogColor: 0x38bdf8,
+      fogDensity: 0.014,
+      keyColor: 0xe0f2fe,
+      keyIntensity: 2.35,
+      hemiSky: 0x7dd3fc,
+      hemiGround: 0x0e7490,
+      hemiIntensity: 1.2,
+      rimColor: 0xfde68a,
+      rimIntensity: 1.0,
+      groundTint: 0xfde68a,
+    };
+  }
   if (timeOfDay === 'night') {
     return {
       fogColor: 0x1a2a4c,

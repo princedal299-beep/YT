@@ -164,6 +164,38 @@ export function renderJobVideo(jobId: string): Promise<{ job: ProductionJob }> {
   });
 }
 
+export async function uploadRecorded3DRender(
+  jobId: string,
+  blob: Blob,
+  retriedAfterCooldown = false,
+): Promise<{ job: ProductionJob }> {
+  const headers: Record<string, string> = {
+    'Content-Type': blob.type || 'video/webm',
+  };
+  if (activeCsrfToken) {
+    headers['X-CSRF-Token'] = activeCsrfToken;
+  }
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/upload-render`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: blob,
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if ((res.status === 503 || res.status === 429) && !retriedAfterCooldown) {
+    await waitForApiCooldown(res, data);
+    return uploadRecorded3DRender(jobId, blob, true);
+  }
+  if (res.status === 401 || res.status === 403) {
+    activeCsrfToken = null;
+    unauthorizedHandler?.();
+  }
+  if (!res.ok) {
+    throw new Error(typeof data.error === 'string' ? data.error : `3D render save failed (${res.status})`);
+  }
+  return data as { job: ProductionJob };
+}
+
 export function synthesizeVoicePreview(
   jobId: string,
 ): Promise<{ audioBase64: string; mimeType: string }> {

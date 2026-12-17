@@ -251,6 +251,48 @@ export class NurseryAudioEngine {
     osc.stop(time + Math.min(duration + 0.05, 1.2));
   }
 
+  public playInteractSfx(kind: 'character' | 'pop' | 'sparkle' | 'celebrate' = 'character') {
+    const ctx = this.ensureContext();
+    const out = this.masterGain || ctx.destination;
+    const now = ctx.currentTime;
+
+    if (kind === 'pop') {
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(340, now);
+      osc.frequency.exponentialRampToValueAtTime(880, now + 0.09);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.28, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+      osc.connect(gain).connect(out);
+      osc.start(now);
+      osc.stop(now + 0.16);
+      return;
+    }
+
+    const notes =
+      kind === 'celebrate'
+        ? [523.25, 659.25, 783.99, 1046.5]
+        : kind === 'sparkle'
+          ? [659.25, 880, 1046.5]
+          : [587.33, 783.99, 987.77];
+
+    notes.forEach((freq, idx) => {
+      const start = now + idx * 0.055;
+      const osc = ctx.createOscillator();
+      osc.type = idx % 2 === 0 ? 'sine' : 'triangle';
+      osc.frequency.setValueAtTime(freq, start);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.linearRampToValueAtTime(0.22, start + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.24);
+      osc.connect(gain).connect(out);
+      osc.start(start);
+      osc.stop(start + 0.26);
+    });
+  }
+
   public dispose() {
     this.stop();
     if (this.ctx) {

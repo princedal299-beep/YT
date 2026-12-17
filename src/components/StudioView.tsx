@@ -22,6 +22,7 @@ interface StudioViewProps {
   onSelectJob: (jobId: string) => void;
   onMarkFlowComplete: (jobId: string) => void;
   onRenderVideo: (jobId: string) => void;
+  onSaveRecordedVideo?: (jobId: string, blob: Blob) => Promise<void>;
   onSynthesizeAudio: (jobId: string) => Promise<{ audioBase64: string; mimeType: string } | null>;
   onRerunQA: (jobId: string) => void;
   onRefreshSeo: (jobId: string) => void;
@@ -40,6 +41,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
   onSelectJob,
   onMarkFlowComplete,
   onRenderVideo,
+  onSaveRecordedVideo,
   onSynthesizeAudio,
   onRerunQA,
   onRefreshSeo,
@@ -257,10 +259,10 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     >
                       <Film className="w-3.5 h-3.5" />
                       {busyAction === `render-${activeJob.job_id}`
-                        ? 'Rendering MP4...'
+                        ? 'Rendering 3D MP4...'
                         : activeJob.rendered_video_url
-                          ? 'Re-render MP4'
-                          : 'Auto-Render MP4'}
+                          ? 'Re-render 3D MP4'
+                          : 'Render 3D MP4'}
                     </button>
                   )}
 
@@ -368,19 +370,23 @@ export const StudioView: React.FC<StudioViewProps> = ({
                   </div>
                 </div>
               )}
-
-              {activeJob.script && (
-                <Stage3DPreview job={activeJob} onSynthesizeAudio={onSynthesizeAudio} />
-              )}
             </div>
 
-            {/* Rendered 9:16 Video Preview */}
-            {(activeJob.rendered_video_url || activeJob.sample_video_url) && (
+            {activeJob.script && (
+              <Stage3DPreview
+                job={activeJob}
+                onSynthesizeAudio={onSynthesizeAudio}
+                onSaveRecordedVideo={onSaveRecordedVideo}
+              />
+            )}
+
+            {/* Rendered 9:16 3D Video Preview */}
+            {activeJob.rendered_video_url && (
               <div className="bg-white border border-slate-200 rounded-xl p-6">
                 <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
                   <div>
                     <h3 className="text-base font-semibold text-slate-900">
-                      Rendered 9:16 Short Preview (KikiMooTv)
+                      Rendered 9:16 3D Short MP4 (KikiMooTv)
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
                       1080×1920 H.264 MP4 + AAC audio
@@ -393,7 +399,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     </p>
                   </div>
                   <a
-                    href={activeJob.rendered_video_url ?? activeJob.sample_video_url ?? '#'}
+                    href={activeJob.rendered_video_url}
                     download
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
@@ -406,7 +412,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     controls
                     playsInline
                     preload="metadata"
-                    src={activeJob.rendered_video_url ?? activeJob.sample_video_url ?? undefined}
+                    src={activeJob.rendered_video_url}
                     className="max-h-[460px] w-auto rounded-lg border border-slate-800"
                   />
                 </div>

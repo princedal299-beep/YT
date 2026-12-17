@@ -201,7 +201,7 @@ export interface ProductionJob {
   clip_plan?: SafeClipPlan | null;
   rendered_video_path?: string | null;
   rendered_video_url?: string | null;
-  render_engine_used?: 'gemini_omni' | 'local_storybook' | 'flow_hybrid' | null;
+  render_engine_used?: 'gemini_omni' | 'threejs_3d' | 'local_storybook' | 'flow_hybrid' | null;
   upload_mode?: 'youtube_live' | 'dry_run' | null;
   sample_video_url?: string | null;
   created_at: string;

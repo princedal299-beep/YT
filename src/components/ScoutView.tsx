@@ -505,7 +505,7 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
                   <td className="py-3 px-4 font-mono text-xs text-slate-500">{ch.channel_id}</td>
                   <td className="py-3 px-4 text-xs text-slate-600">{ch.category.replace(/_/g, ' ')}</td>
                   <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
-                    {ch.priority.toFixed(2)}
+                    {(Number(ch.priority) || 1).toFixed(2)}
                   </td>
                   <td className="py-3 pl-4 text-right">
                     <div className="inline-flex items-center gap-3">
@@ -686,19 +686,34 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
-                {filteredCandidates.slice(0, 40).map((cand) => (
+                {filteredCandidates.slice(0, 40).map((cand) => {
+                  const scoreVal = Number(cand.engagement_score ?? cand.velocity_score ?? 0);
+                  const safeScore = Number.isFinite(scoreVal) ? scoreVal : 0;
+                  const sourceLabel =
+                    cand.source_method === 'youtube_api'
+                      ? 'YT API'
+                      : cand.source_method === 'keyword_search'
+                        ? 'YT Scrape'
+                        : cand.source_method === 'manual'
+                          ? 'Manual'
+                          : 'RSS';
+                  return (
                   <tr key={cand.video_id} className="hover:bg-slate-50/70">
                     <td className="py-3 pr-4 max-w-md">
-                      <div className="font-medium text-slate-900 truncate">{cand.title}</div>
-                      <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-2">
+                      <div className="font-medium text-slate-900 truncate">{cand.title || 'Untitled Video'}</div>
+                      <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-2">
                         <span>{cand.is_short ? 'Short' : 'Video'}</span>
                         <span aria-hidden="true">·</span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium">
+                          {sourceLabel}
+                        </span>
+                        <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">
-                          {cand.published_at.slice(0, 10)}
+                          {(cand.published_at || '').slice(0, 10) || '—'}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono text-[11px]">
-                          Score {(cand.engagement_score ?? cand.velocity_score).toFixed(0)}
+                          Score {safeScore.toFixed(0)}
                         </span>
                         <span aria-hidden="true">·</span>
                         <a
@@ -775,7 +790,8 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -801,24 +817,27 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {data.scraper_runs?.slice(0, 8).map((run) => (
+                {data.scraper_runs?.slice(0, 8).map((run) => {
+                  const warns = Array.isArray(run.warnings) ? run.warnings : [];
+                  return (
                   <tr key={run.run_id}>
                     <td className="py-2 pr-4 font-mono text-slate-700 tabular-nums">
-                      {run.finished_at.slice(0, 19).replace('T', ' ')}
+                      {(run.finished_at || '').slice(0, 19).replace('T', ' ')}
                     </td>
                     <td className="py-2 px-4 font-medium text-slate-800">{run.trigger_type}</td>
-                    <td className="py-2 px-4 text-right font-mono tabular-nums">{run.videos_scanned}</td>
+                    <td className="py-2 px-4 text-right font-mono tabular-nums">{run.videos_scanned ?? 0}</td>
                     <td className="py-2 px-4 text-right font-mono text-emerald-700 tabular-nums">
-                      +{run.new_trends_saved}
+                      +{run.new_trends_saved ?? 0}
                     </td>
                     <td className="py-2 px-4 text-right font-mono tabular-nums">
-                      {run.enriched_with_stats}
+                      {run.enriched_with_stats ?? 0}
                     </td>
-                    <td className="py-2 pl-4 text-slate-500 truncate max-w-xs">
-                      {run.warnings.length === 0 ? 'Clean' : run.warnings[0]}
+                    <td className="py-2 pl-4 text-slate-500 truncate max-w-xs" title={warns.join(' | ')}>
+                      {warns.length === 0 ? 'Clean' : warns[0]}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

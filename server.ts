@@ -41,7 +41,7 @@ import {
   generateVoicePreviewWav,
   runCoppaAndOriginalityQA,
 } from './server/gemini.ts';
-import { renderShortVideo } from './server/renderer.ts';
+import { renderShortVideo, transcodeUploadedVideoToMp4 } from './server/renderer.ts';
 import { runTrendingScoutCycle } from './server/scraper.ts';
 import { uploadShortToYouTube } from './server/youtube.ts';
 import {
@@ -602,20 +602,9 @@ async function createApp() {
           ? new Date(Date.parse(lastDaemonTickAt) + intervalMs).toISOString()
           : null;
 
-      const sampleFiles = fs.existsSync(SAMPLE_VIDEOS_DIR)
-        ? fs.readdirSync(SAMPLE_VIDEOS_DIR).filter((f) => SAMPLE_FILENAME_RE.test(f))
-        : [];
-      const sampleMap: Record<string, string> = {
-        job_sample0001: 'sample_01_five_happy_apples.mp4',
-        job_sample0002: 'sample_02_coral_bubble_quiz.mp4',
-        job_sample0003: 'sample_03_starlight_lullaby.mp4',
-      };
-
       const enrichedJobs = [...state.jobs]
         .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
         .map((j) => {
-          const fname = sampleMap[j.job_id];
-          const hasSample = fname && sampleFiles.includes(fname);
           const renderMp4 = `${j.job_id}.mp4`;
           const hasRender =
             RENDER_FILENAME_RE.test(renderMp4) &&
@@ -623,7 +612,7 @@ async function createApp() {
           return {
             ...j,
             rendered_video_url: hasRender ? `/api/media/render/${renderMp4}` : null,
-            sample_video_url: hasSample ? `/api/media/sample/${fname}` : null,
+            sample_video_url: null,
           };
         });
 
@@ -1242,7 +1231,7 @@ async function createApp() {
         res.status(404).json({ error: 'Job script not found.' });
         return;
       }
-      const renderRes = await renderShortVideo(jobId, job.script);
+      const renderRes = await renderShortVideo(jobId, job.script, job);
       job.rendered_video_path = renderRes.videoPath;
       job.render_engine_used = renderRes.engineUsed;
       job.flow_renders_received = job.script.scenes.length;
@@ -1253,6 +1242,8 @@ async function createApp() {
       }
       if (renderRes.warning) {
         job.error_message = renderRes.warning;
+      } else {
+        job.error_message = null;
       }
       job.updated_at = new Date().toISOString();
       saveState(state);
@@ -1263,6 +1254,62 @@ async function createApp() {
       });
     }
   });
+
+  app.post(
+    '/api/jobs/:jobId/upload-render',
+    express.raw({ type: ['video/mp4', 'video/webm', 'application/octet-stream'], limit: '120mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const jobId = assertSafeJobId(String(req.params.jobId ?? ''));
+        const videoBuf = req.body;
+        if (!Buffer.isBuffer(videoBuf) || videoBuf.byteLength < 1024) {
+          res.status(400).json({ error: 'Uploaded 3D video payload is empty or invalid.' });
+          return;
+        }
+        const isMp4 = videoBuf.subarray(4, 8).toString('ascii') === 'ftyp';
+        const isWebm =
+          videoBuf[0] === 0x1a &&
+          videoBuf[1] === 0x45 &&
+          videoBuf[2] === 0xdf &&
+          videoBuf[3] === 0xa3;
+        if (!isMp4 && !isWebm) {
+          res.status(400).json({ error: 'Uploaded render must be a valid MP4 or WebM video.' });
+          return;
+        }
+
+        const state = loadState();
+        const job = state.jobs.find((j) => j.job_id === jobId);
+        if (!job) {
+          res.status(404).json({ error: 'Job not found.' });
+          return;
+        }
+
+        const videoPath = await transcodeUploadedVideoToMp4(jobId, videoBuf, isWebm);
+        job.rendered_video_path = videoPath;
+        job.render_engine_used = 'threejs_3d';
+        job.flow_renders_received = job.script?.scenes.length ?? 1;
+        if (job.status === 'awaiting_flow_render') {
+          job.status = state.settings.human_approval_required
+            ? 'awaiting_human_approval'
+            : 'ready_to_publish';
+        }
+        job.error_message = null;
+        job.updated_at = new Date().toISOString();
+        saveState(state);
+
+        res.json({
+          job: {
+            ...job,
+            rendered_video_url: `/api/media/render/${job.job_id}.mp4`,
+          },
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to save 3D render.',
+        });
+      }
+    },
+  );
 
   app.post('/api/jobs/publish-next', async (req: Request, res: Response) => {
     try {

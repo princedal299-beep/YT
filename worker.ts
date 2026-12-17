@@ -567,7 +567,256 @@ function computeEngagementScore(c: {
   const v = Math.log10(Math.max(1, c.view_count) + 1) * 140;
   const l = Math.log10(Math.max(1, c.like_count) + 1) * 180;
   const r = c.view_count > 100 ? Math.min(250, (c.like_count / c.view_count) * 5000) : 0;
-  return Number((c.velocity_score + v + l + r + (c.is_short ? 120 : 0)).toFixed(2));
+  const score = Number((c.velocity_score + v + l + r + (c.is_short ? 120 : 0)).toFixed(2));
+  return Number.isFinite(score) ? score : 0;
+}
+
+const YT_HTML_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Accept-Language': 'en-US,en;q=0.9',
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  Cookie:
+    'SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQ0EaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb.20210328-17-p0.en+FX+637',
+};
+
+function safeIsoDateWorker(raw?: string | null): string {
+  if (!raw) return new Date().toISOString();
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : new Date().toISOString();
+}
+
+function parseIsoDurationWorker(iso?: string): number | null {
+  if (!iso) return null;
+  const m = iso.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
+  if (!m) return null;
+  return (
+    Number.parseInt(m[1] ?? '0', 10) * 3600 +
+    Number.parseInt(m[2] ?? '0', 10) * 60 +
+    Number.parseInt(m[3] ?? '0', 10)
+  );
+}
+
+function decodeXmlWorker(input: string): string {
+  const clean = input.replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/i, '$1');
+  return clean
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'");
+}
+
+function extractBalancedJsonWorker(
+  html: string,
+  markers: string[] = ['var ytInitialData =', 'window["ytInitialData"] =', 'ytInitialData ='],
+): Record<string, unknown> | null {
+  for (const marker of markers) {
+    const idx = html.indexOf(marker);
+    if (idx < 0) continue;
+    const start = html.indexOf('{', idx + marker.length);
+    if (start < 0) continue;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = start; i < html.length; i += 1) {
+      const ch = html[i];
+      if (esc) {
+        esc = false;
+        continue;
+      }
+      if (ch === '\\' && inStr) {
+        esc = true;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = !inStr;
+        continue;
+      }
+      if (inStr) continue;
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          try {
+            return JSON.parse(html.slice(start, i + 1)) as Record<string, unknown>;
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function parseApproxViewsWorker(label: string): number {
+  const clean = label.replace(/views?/i, '').replace(/,/g, '').trim().toUpperCase();
+  const match = clean.match(/([\d.]+)\s*([KMB])?/);
+  if (!match) return 0;
+  const num = Number.parseFloat(match[1]);
+  if (!Number.isFinite(num)) return 0;
+  const mult =
+    match[2] === 'B' ? 1_000_000_000 : match[2] === 'M' ? 1_000_000 : match[2] === 'K' ? 1_000 : 1;
+  return Math.round(num * mult);
+}
+
+function extractYtCandidatesWorker(
+  data: Record<string, unknown>,
+  defaults: {
+    channelId: string;
+    channelName: string;
+    category: string;
+    priority: number;
+    sourceMethod: TrendCandidate['source_method'];
+    forceShort?: boolean;
+    limit?: number;
+  },
+): TrendCandidate[] {
+  const results: TrendCandidate[] = [];
+  const seen = new Set<string>();
+  const limit = defaults.limit ?? 10;
+  const stack: unknown[] = [data];
+
+  const pushItem = (item: {
+    videoId: string;
+    title: string;
+    channelName?: string;
+    channelId?: string;
+    viewLabel?: string;
+    lengthLabel?: string;
+    isShort: boolean;
+  }) => {
+    if (results.length >= limit) return;
+    if (!/^[A-Za-z0-9_-]{6,20}$/.test(item.videoId) || seen.has(item.videoId)) return;
+    const title = item.title.trim();
+    if (!title) return;
+    seen.add(item.videoId);
+
+    const viewCount = parseApproxViewsWorker(item.viewLabel || '');
+    let durationSec: number | null = null;
+    if (item.lengthLabel && /^\d+:\d+$/.test(item.lengthLabel)) {
+      const [m, s] = item.lengthLabel.split(':').map((n) => Number.parseInt(n, 10));
+      durationSec = m * 60 + s;
+    }
+    const isShort =
+      Boolean(defaults.forceShort) ||
+      item.isShort ||
+      title.toLowerCase().includes('#short') ||
+      (durationSec !== null && durationSec > 0 && durationSec <= 62);
+    const baseVel =
+      viewCount > 0
+        ? Math.min(2500, Math.log10(Math.max(10, viewCount)) * 220)
+        : 650 * (defaults.priority || 1);
+    const velocity = Number((baseVel * (isShort ? 1.45 : 1.0)).toFixed(2));
+    const safeVel = Number.isFinite(velocity) ? velocity : 500;
+    const estLikes = viewCount > 0 ? Math.round(viewCount * 0.025) : 0;
+
+    results.push({
+      video_id: item.videoId,
+      channel_id: item.channelId || defaults.channelId,
+      channel_name: (item.channelName || defaults.channelName).slice(0, 80),
+      title: title.slice(0, 160),
+      description: `${item.channelName || defaults.channelName} (${item.viewLabel || 'trending kids clip'})`,
+      published_at: new Date().toISOString(),
+      url: isShort
+        ? `https://www.youtube.com/shorts/${item.videoId}`
+        : `https://www.youtube.com/watch?v=${item.videoId}`,
+      duration_seconds: durationSec ?? (isShort ? 42 : null),
+      view_count: viewCount,
+      like_count: 0,
+      velocity_score: safeVel,
+      engagement_score: computeEngagementScore({
+        view_count: viewCount,
+        like_count: estLikes,
+        velocity_score: safeVel,
+        is_short: isShort,
+      }),
+      category: defaults.category,
+      is_short: isShort,
+      processed: false,
+      discovered_at: new Date().toISOString(),
+      source_method: defaults.sourceMethod,
+      queue_status: 'queued',
+    });
+  };
+
+  while (stack.length > 0 && results.length < limit) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i -= 1) stack.push(node[i]);
+      continue;
+    }
+    const obj = node as Record<string, any>;
+    const vr = obj.videoRenderer || obj.gridVideoRenderer;
+    if (vr && typeof vr.videoId === 'string') {
+      const title =
+        vr.title?.runs?.map((r: { text?: string }) => r.text ?? '').join('') ||
+        vr.title?.simpleText ||
+        vr.title?.accessibility?.accessibilityData?.label ||
+        '';
+      const channelName =
+        vr.ownerText?.runs?.[0]?.text ||
+        vr.longBylineText?.runs?.[0]?.text ||
+        defaults.channelName;
+      const channelId =
+        vr.ownerText?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId || defaults.channelId;
+      const viewLabel =
+        vr.viewCountText?.simpleText ||
+        vr.shortViewCountText?.simpleText ||
+        vr.shortViewCountText?.accessibility?.accessibilityData?.label ||
+        '';
+      const navUrl = String(vr.navigationEndpoint?.commandMetadata?.webCommandMetadata?.url || '');
+      pushItem({
+        videoId: vr.videoId,
+        title,
+        channelName,
+        channelId,
+        viewLabel,
+        lengthLabel: vr.lengthText?.simpleText || '',
+        isShort: navUrl.includes('/shorts/'),
+      });
+    }
+    const reel = obj.reelItemRenderer;
+    if (reel && typeof reel.videoId === 'string') {
+      pushItem({
+        videoId: reel.videoId,
+        title:
+          reel.headline?.simpleText ||
+          reel.accessibility?.accessibilityData?.label ||
+          'YouTube Kids Short',
+        viewLabel: reel.viewCountText?.simpleText || reel.viewCountText?.runs?.[0]?.text || '',
+        isShort: true,
+      });
+    }
+    const lockup = obj.shortsLockupViewModel;
+    if (lockup) {
+      const entityId = String(lockup.entityId || '');
+      const tapUrl = String(
+        lockup.onTap?.innertubeCommand?.commandMetadata?.webCommandMetadata?.url || '',
+      );
+      const vidMatch =
+        lockup.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId ||
+        tapUrl.match(/\/shorts\/([A-Za-z0-9_-]{6,20})/)?.[1] ||
+        entityId.match(/([A-Za-z0-9_-]{11})$/)?.[1] ||
+        '';
+      const title =
+        lockup.overlayMetadata?.primaryText?.content ||
+        lockup.accessibilityText?.split(',')[0] ||
+        '';
+      const viewLabel =
+        lockup.overlayMetadata?.secondaryText?.content || lockup.accessibilityText || '';
+      if (vidMatch && title) {
+        pushItem({ videoId: vidMatch, title, viewLabel, isShort: true });
+      }
+    }
+    for (const val of Object.values(obj)) {
+      if (val && typeof val === 'object') stack.push(val);
+    }
+  }
+  return results;
 }
 
 function parseRssXml(xml: string, ch: ChannelSource): TrendCandidate[] {
@@ -576,11 +825,11 @@ function parseRssXml(xml: string, ch: ChannelSource): TrendCandidate[] {
   const nowMs = Date.now();
   const tag = (b: string, t: string) => {
     const m = b.match(new RegExp(`<${t}[^>]*>([\\s\\S]*?)<\\/${t}>`, 'i'));
-    return m ? m[1].trim().replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"') : '';
+    return m ? decodeXmlWorker(m[1].trim()) : '';
   };
   const attr = (b: string, t: string, a: string) => {
     const m = b.match(new RegExp(`<${t}[^>]*\\b${a}="([^"]+)"`, 'i'));
-    return m ? m[1].trim() : '';
+    return m ? decodeXmlWorker(m[1].trim()) : '';
   };
 
   for (const entry of entries.slice(0, 12)) {
@@ -588,15 +837,19 @@ function parseRssXml(xml: string, ch: ChannelSource): TrendCandidate[] {
     if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) continue;
     const title = tag(entry, 'title') || 'Untitled Kids Clip';
     const desc = (tag(entry, 'media:description') || tag(entry, 'summary')).slice(0, 800);
-    const pubRaw = tag(entry, 'published');
-    const pubMs = Date.parse(pubRaw);
-    const publishedAt = Number.isNaN(pubMs) ? new Date().toISOString() : new Date(pubMs).toISOString();
+    const publishedAt = safeIsoDateWorker(tag(entry, 'published'));
+    const hrefMatch = entry.match(/<link[^>]+href="([^"]+)"/i);
+    const rawHref = hrefMatch ? decodeXmlWorker(hrefMatch[1]) : '';
     const views = Number.parseInt(attr(entry, 'media:statistics', 'views'), 10) || 0;
     const likes = Number.parseInt(attr(entry, 'media:starRating', 'count'), 10) || 0;
     const isShort =
-      title.toLowerCase().includes('#short') || desc.toLowerCase().includes('#shorts');
-    const ageH = Math.max(1, (nowMs - Date.parse(publishedAt)) / 3_600_000);
-    const velocity = Number(((1200 / ageH) * ch.priority * (isShort ? 1.65 : 0.85)).toFixed(2));
+      title.toLowerCase().includes('#short') ||
+      rawHref.toLowerCase().includes('/shorts/') ||
+      desc.toLowerCase().includes('#shorts');
+    const pubMs = Date.parse(publishedAt);
+    const ageH = Number.isFinite(pubMs) ? Math.max(1, (nowMs - pubMs) / 3_600_000) : 24;
+    const rawVel = Number(((1200 / ageH) * (ch.priority || 1) * (isShort ? 1.65 : 0.85)).toFixed(2));
+    const velocity = Number.isFinite(rawVel) ? rawVel : 100;
     out.push({
       video_id: videoId,
       channel_id: ch.channel_id,
@@ -606,7 +859,9 @@ function parseRssXml(xml: string, ch: ChannelSource): TrendCandidate[] {
       published_at: publishedAt,
       url: isShort
         ? `https://www.youtube.com/shorts/${videoId}`
-        : `https://www.youtube.com/watch?v=${videoId}`,
+        : rawHref.startsWith('https://www.youtube.com/')
+          ? rawHref
+          : `https://www.youtube.com/watch?v=${videoId}`,
       duration_seconds: isShort ? 42 : null,
       view_count: views,
       like_count: likes,
@@ -1196,6 +1451,49 @@ async function syncMaturedScheduledJobsD1(env: Env): Promise<void> {
   }
 }
 
+async function scrapeChannelPageWorker(ch: ChannelSource): Promise<TrendCandidate[]> {
+  for (const tab of ['shorts', 'videos'] as const) {
+    const resp = await fetch(
+      `https://www.youtube.com/channel/${encodeURIComponent(ch.channel_id)}/${tab}`,
+      { headers: YT_HTML_HEADERS },
+    );
+    if (!resp.ok) continue;
+    const html = await resp.text();
+    const initialData = extractBalancedJsonWorker(html);
+    if (!initialData) continue;
+    const items = extractYtCandidatesWorker(initialData, {
+      channelId: ch.channel_id,
+      channelName: ch.name,
+      category: ch.category,
+      priority: ch.priority || 0.9,
+      sourceMethod: 'keyword_search',
+      forceShort: tab === 'shorts',
+      limit: 10,
+    });
+    if (items.length > 0) return items;
+  }
+  return [];
+}
+
+async function scrapeKeywordSearchWorker(keyword: string): Promise<TrendCandidate[]> {
+  const resp = await fetch(
+    `https://www.youtube.com/results?search_query=${encodeURIComponent(keyword)}&sp=CAMSAhAB`,
+    { headers: YT_HTML_HEADERS },
+  );
+  if (!resp.ok) return [];
+  const html = await resp.text();
+  const initialData = extractBalancedJsonWorker(html);
+  if (!initialData) return [];
+  return extractYtCandidatesWorker(initialData, {
+    channelId: 'keyword_trend',
+    channelName: 'YouTube Kids Trend',
+    category: 'trending_search',
+    priority: 1.0,
+    sourceMethod: 'keyword_search',
+    limit: 8,
+  });
+}
+
 async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') {
   if (trigger === 'cron') {
     const last = await kvGet<string | null>(env.DB, 'last_scouted_at', null);
@@ -1206,47 +1504,235 @@ async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') 
   const startedAt = new Date().toISOString();
   const channels = await kvGet<ChannelSource[]>(env.DB, 'channels', defaultChannelsConfig.channels);
   const enabled = channels.filter((c) => c.enabled && CHANNEL_ID_RE.test(c.channel_id));
-  const discovered: TrendCandidate[] = [];
+  const rawDiscovered: TrendCandidate[] = [];
   const warnings: string[] = [];
+  const ytKey = env.YOUTUBE_API_KEY?.trim() || '';
 
   await Promise.all(
     enabled.map(async (ch) => {
       try {
         const resp = await fetch(
           `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(ch.channel_id)}`,
-          { headers: { 'User-Agent': 'Mozilla/5.0' } },
+          {
+            headers: {
+              'User-Agent': YT_HTML_HEADERS['User-Agent'],
+              Accept: 'application/atom+xml,application/xml,text/xml,*/*',
+            },
+          },
         );
+
+        let items: TrendCandidate[] = [];
         if (resp.ok) {
-          discovered.push(...parseRssXml(await resp.text(), ch));
-        } else {
-          warnings.push(`${ch.name}: RSS HTTP ${resp.status}`);
+          items = parseRssXml(await resp.text(), ch);
         }
+
+        // Layer B: 0-quota channel /shorts & /videos HTML ytInitialData fallback
+        if (items.length === 0) {
+          items = await scrapeChannelPageWorker(ch).catch(() => []);
+        }
+
+        // Layer C: 1-unit playlistItems uploads fallback when YOUTUBE_API_KEY is available
+        if (items.length === 0 && ytKey && ch.channel_id.startsWith('UC')) {
+          const uploadsId = `UU${ch.channel_id.slice(2)}`;
+          const apiResp = await fetch(
+            `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&playlistId=${encodeURIComponent(
+              uploadsId,
+            )}&maxResults=10&key=${encodeURIComponent(ytKey)}`,
+          );
+          if (apiResp.ok) {
+            const payload = (await apiResp.json()) as {
+              items?: Array<{
+                snippet?: {
+                  title?: string;
+                  description?: string;
+                  publishedAt?: string;
+                  resourceId?: { videoId?: string };
+                };
+              }>;
+            };
+            const nowMs = Date.now();
+            for (const item of payload.items ?? []) {
+              const sn = item.snippet;
+              const vid = sn?.resourceId?.videoId ?? '';
+              if (!/^[A-Za-z0-9_-]{6,20}$/.test(vid)) continue;
+              const title = (sn?.title ?? 'Untitled Kids Clip').trim();
+              const desc = (sn?.description ?? '').trim();
+              const publishedAt = safeIsoDateWorker(sn?.publishedAt);
+              const isShort =
+                title.toLowerCase().includes('#short') || desc.toLowerCase().includes('#shorts');
+              const pubMs = Date.parse(publishedAt);
+              const ageH = Number.isFinite(pubMs) ? Math.max(1, (nowMs - pubMs) / 3_600_000) : 24;
+              const velocity = Number(
+                ((1200 / ageH) * (ch.priority || 1) * (isShort ? 1.65 : 0.85)).toFixed(2),
+              );
+              const safeVel = Number.isFinite(velocity) ? velocity : 100;
+              items.push({
+                video_id: vid,
+                channel_id: ch.channel_id,
+                channel_name: ch.name,
+                title,
+                description: desc.slice(0, 800),
+                published_at: publishedAt,
+                url: isShort
+                  ? `https://www.youtube.com/shorts/${vid}`
+                  : `https://www.youtube.com/watch?v=${vid}`,
+                duration_seconds: isShort ? 42 : null,
+                view_count: 0,
+                like_count: 0,
+                velocity_score: safeVel,
+                engagement_score: computeEngagementScore({
+                  view_count: 0,
+                  like_count: 0,
+                  velocity_score: safeVel,
+                  is_short: isShort,
+                }),
+                category: ch.category,
+                is_short: isShort,
+                processed: false,
+                discovered_at: new Date().toISOString(),
+                source_method: 'youtube_api',
+                queue_status: 'queued',
+              });
+            }
+          } else {
+            warnings.push(`${ch.name}: RSS HTTP ${resp.status}, API HTTP ${apiResp.status}`);
+          }
+        } else if (items.length === 0) {
+          warnings.push(`${ch.name}: RSS HTTP ${resp.status} and channel scrape returned 0 videos`);
+        }
+
+        rawDiscovered.push(...items);
       } catch (err) {
         warnings.push(`${ch.name}: ${err instanceof Error ? err.message : 'fetch failed'}`);
       }
     }),
   );
 
+  // Trending seed keyword scraping (0-quota search HTML)
+  const seedKeywords = (defaultChannelsConfig.trending_seed_keywords ?? []).slice(0, 2);
+  await Promise.all(
+    seedKeywords.map(async (kw) => {
+      try {
+        const kwItems = await scrapeKeywordSearchWorker(kw);
+        rawDiscovered.push(...kwItems);
+      } catch (err) {
+        warnings.push(`Keyword "${kw}": ${err instanceof Error ? err.message : 'search skipped'}`);
+      }
+    }),
+  );
+
+  // Last-resort YouTube API search fallback when 0 videos were found via RSS & HTML scraping
+  if (rawDiscovered.length === 0 && ytKey && seedKeywords.length > 0) {
+    try {
+      const sResp = await fetch(
+        `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&order=viewCount&videoDuration=short&maxResults=8&q=${encodeURIComponent(
+          seedKeywords[0],
+        )}&key=${encodeURIComponent(ytKey)}`,
+      );
+      if (sResp.ok) {
+        const payload = (await sResp.json()) as {
+          items?: Array<{
+            id?: { videoId?: string };
+            snippet?: {
+              channelId?: string;
+              channelTitle?: string;
+              title?: string;
+              description?: string;
+              publishedAt?: string;
+            };
+          }>;
+        };
+        for (const item of payload.items ?? []) {
+          const vid = item.id?.videoId ?? '';
+          if (!/^[A-Za-z0-9_-]{6,20}$/.test(vid)) continue;
+          const sn = item.snippet;
+          const publishedAt = safeIsoDateWorker(sn?.publishedAt);
+          rawDiscovered.push({
+            video_id: vid,
+            channel_id: sn?.channelId || 'youtube_search',
+            channel_name: sn?.channelTitle || 'YouTube Kids',
+            title: decodeXmlWorker((sn?.title ?? 'Trending Kids Short').trim()).slice(0, 160),
+            description: decodeXmlWorker((sn?.description ?? '').trim()).slice(0, 800),
+            published_at: publishedAt,
+            url: `https://www.youtube.com/shorts/${vid}`,
+            duration_seconds: 45,
+            view_count: 0,
+            like_count: 0,
+            velocity_score: 600,
+            engagement_score: 720,
+            category: 'trending_search',
+            is_short: true,
+            processed: false,
+            discovered_at: new Date().toISOString(),
+            source_method: 'youtube_api',
+            queue_status: 'queued',
+          });
+        }
+      }
+    } catch (err) {
+      warnings.push(`API search fallback: ${err instanceof Error ? err.message : 'failed'}`);
+    }
+  }
+
+  // Deduplicate & sanitize to prevent any null/NaN objects
+  const byId = new Map<string, TrendCandidate>();
+  for (const c of rawDiscovered) {
+    if (!c || !c.video_id || !/^[A-Za-z0-9_-]{6,20}$/.test(c.video_id)) continue;
+    const safeVel = Number.isFinite(c.velocity_score) ? c.velocity_score : 100;
+    const safeEng = Number.isFinite(c.engagement_score ?? safeVel) ? (c.engagement_score ?? safeVel) : safeVel;
+    const clean: TrendCandidate = {
+      ...c,
+      title: (c.title || 'Untitled Kids Clip').trim().slice(0, 160),
+      description: (c.description || '').trim().slice(0, 800),
+      published_at: safeIsoDateWorker(c.published_at),
+      view_count: Number.isFinite(c.view_count) ? c.view_count : 0,
+      like_count: Number.isFinite(c.like_count) ? c.like_count : 0,
+      velocity_score: safeVel,
+      engagement_score: safeEng,
+    };
+    const prev = byId.get(clean.video_id);
+    if (!prev || clean.view_count > prev.view_count) {
+      byId.set(clean.video_id, clean);
+    }
+  }
+  const discovered = Array.from(byId.values());
+
   let enriched = 0;
-  const ytKey = env.YOUTUBE_API_KEY?.trim();
   if (ytKey && discovered.length > 0) {
-    const ids = Array.from(new Set(discovered.map((c) => c.video_id))).slice(0, 50);
-    const apiResp = await fetch(
-      `https://www.googleapis.com/youtube/v3/videos?part=statistics&id=${encodeURIComponent(ids.join(','))}&key=${encodeURIComponent(ytKey)}`,
-    );
-    if (apiResp.ok) {
-      const payload = (await apiResp.json()) as {
-        items?: Array<{ id?: string; statistics?: { viewCount?: string; likeCount?: string } }>;
-      };
-      const map = new Map((payload.items ?? []).map((i) => [i.id, i.statistics]));
-      for (const c of discovered) {
-        const st = map.get(c.video_id);
-        if (!st) continue;
-        c.view_count = Math.max(c.view_count, Number.parseInt(st.viewCount ?? '0', 10) || 0);
-        c.like_count = Math.max(c.like_count, Number.parseInt(st.likeCount ?? '0', 10) || 0);
-        c.engagement_score = computeEngagementScore(c);
-        c.source_method = 'youtube_api';
-        enriched += 1;
+    const ids = discovered.map((c) => c.video_id).filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id)).slice(0, 50);
+    if (ids.length > 0) {
+      const apiResp = await fetch(
+        `https://www.googleapis.com/youtube/v3/videos?part=statistics,contentDetails,snippet&id=${encodeURIComponent(ids.join(','))}&key=${encodeURIComponent(ytKey)}`,
+      );
+      if (apiResp.ok) {
+        const payload = (await apiResp.json()) as {
+          items?: Array<{
+            id?: string;
+            statistics?: { viewCount?: string; likeCount?: string };
+            contentDetails?: { duration?: string };
+            snippet?: { title?: string; publishedAt?: string };
+          }>;
+        };
+        const map = new Map((payload.items ?? []).map((i) => [i.id, i]));
+        for (const c of discovered) {
+          const item = map.get(c.video_id);
+          if (!item) continue;
+          c.view_count = Math.max(c.view_count, Number.parseInt(item.statistics?.viewCount ?? '0', 10) || 0);
+          c.like_count = Math.max(c.like_count, Number.parseInt(item.statistics?.likeCount ?? '0', 10) || 0);
+          const dur = parseIsoDurationWorker(item.contentDetails?.duration);
+          if (dur !== null) {
+            c.duration_seconds = dur;
+            if (dur > 0 && dur <= 62) {
+              c.is_short = true;
+              c.url = `https://www.youtube.com/shorts/${c.video_id}`;
+            }
+          }
+          if (item.snippet?.title) c.title = item.snippet.title.slice(0, 160);
+          if (item.snippet?.publishedAt) c.published_at = safeIsoDateWorker(item.snippet.publishedAt);
+          c.engagement_score = computeEngagementScore(c);
+          c.source_method = 'youtube_api';
+          enriched += 1;
+        }
       }
     }
   }
@@ -1269,10 +1755,13 @@ async function runScoutD1(env: Env, trigger: 'daemon_24x7' | 'manual' | 'cron') 
           category, is_short, processed, source_method, queue_status, discovered_at, last_refreshed_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'queued', ?, ?)
         ON CONFLICT(video_id) DO UPDATE SET
+          title = CASE WHEN length(excluded.title) > length(title) THEN excluded.title ELSE title END,
+          duration_seconds = COALESCE(excluded.duration_seconds, duration_seconds),
           view_count = MAX(view_count, excluded.view_count),
           like_count = MAX(like_count, excluded.like_count),
           velocity_score = excluded.velocity_score,
           engagement_score = excluded.engagement_score,
+          is_short = MAX(is_short, excluded.is_short),
           last_refreshed_at = excluded.last_refreshed_at
       `).bind(
         cand.video_id,
@@ -1631,6 +2120,8 @@ async function produceJobD1(
     .bind(jobId, cand.video_id)
     .run();
 
+  await rebalanceBatchesD1(env.DB, Math.max(1, settings.videos_per_day || 6));
+
   return job;
 }
 
@@ -1857,7 +2348,7 @@ export default {
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
         const job = JSON.parse(row.payload_json) as ProductionJob;
         job.rendered_video_path = mediaKey;
-        job.render_engine_used = 'local_storybook';
+        job.render_engine_used = 'threejs_3d';
         job.error_message = null;
         job.status = settings.human_approval_required ? 'awaiting_human_approval' : 'ready_to_publish';
         job.updated_at = new Date().toISOString();
@@ -2135,9 +2626,35 @@ export default {
       return jsonResponse({ settings: updated });
     }
 
-    if ((reqPath === '/api/scout' || reqPath === '/api/agent/run-now') && request.method === 'POST') {
+    if (reqPath === '/api/scout' && request.method === 'POST') {
       const res = await runScoutD1(env, 'manual');
       return jsonResponse({ total_seen: res.videos_scanned, newly_added: res.new_trends_saved, ...res });
+    }
+
+    if (reqPath === '/api/agent/run-now' && request.method === 'POST') {
+      const res = await runScoutD1(env, 'manual');
+      const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+      let batchProduced = 0;
+      if (settings.auto_produce_enabled && (env.GEMINI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim())) {
+        const queued = await env.DB.prepare(
+          'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 2',
+        ).all<TrendCandidate>();
+        for (const c of queued.results) {
+          try {
+            await produceJobD1(env, c);
+            batchProduced += 1;
+          } catch {
+            break;
+          }
+        }
+      }
+      return jsonResponse({
+        skipped: false,
+        total_seen: res.videos_scanned,
+        newly_added: res.new_trends_saved,
+        batch_produced_count: batchProduced,
+        ...res,
+      });
     }
 
     if (reqPath === '/api/jobs/produce' && request.method === 'POST') {
@@ -2561,6 +3078,51 @@ export default {
         )
         .run();
       return jsonResponse({ content_format: fmt, updated_weight: nextWeight });
+    }
+
+    const uploadRenderMatch = reqPath.match(/^\/api\/jobs\/(job_[a-f0-9]{6,20})\/upload-render$/);
+    if (uploadRenderMatch && request.method === 'POST') {
+      const [, jobId] = uploadRenderMatch;
+      if (!request.body) {
+        return jsonResponse({ error: 'Video body is required.' }, 400);
+      }
+      const row = await env.DB.prepare('SELECT payload_json FROM production_jobs WHERE job_id = ?')
+        .bind(jobId)
+        .first<{ payload_json: string }>();
+      if (!row) return jsonResponse({ error: 'Job not found' }, 404);
+      const buf = await request.arrayBuffer();
+      const maxBytes = env.MEDIA_BUCKET ? 50 * 1024 * 1024 : MAX_D1_MP4_BYTES;
+      if (buf.byteLength < 1024 || buf.byteLength > maxBytes) {
+        return jsonResponse({ error: 'Recorded 3D video exceeds size limits or is empty.' }, 400);
+      }
+      const headBytes = new Uint8Array(buf.slice(0, 8));
+      const isMp4 = String.fromCharCode(...headBytes.slice(4, 8)) === 'ftyp';
+      const isWebm =
+        headBytes[0] === 0x1a &&
+        headBytes[1] === 0x45 &&
+        headBytes[2] === 0xdf &&
+        headBytes[3] === 0xa3;
+      if (!isMp4 && !isWebm) {
+        return jsonResponse({ error: 'Video must be a valid MP4 or WebM container.' }, 400);
+      }
+      const mediaKey = await saveMediaMp4(env, jobId, buf);
+      const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+      const job = JSON.parse(row.payload_json) as ProductionJob;
+      job.rendered_video_path = mediaKey;
+      job.render_engine_used = 'threejs_3d';
+      job.flow_renders_received = job.script?.scenes.length ?? 1;
+      job.error_message = null;
+      if (job.status === 'awaiting_flow_render') {
+        job.status = settings.human_approval_required ? 'awaiting_human_approval' : 'ready_to_publish';
+      }
+      job.updated_at = new Date().toISOString();
+      await saveJobD1(env.DB, job);
+      return jsonResponse({
+        job: {
+          ...job,
+          rendered_video_url: `/api/media/render/${job.job_id}.mp4`,
+        },
+      });
     }
 
     // Job actions: approve, reject, render, flow-complete, qa, seo, audio

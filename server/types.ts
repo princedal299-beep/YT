@@ -244,7 +244,7 @@ export interface ProductionJob {
   error_message: string | null;
   clip_plan?: SafeClipPlan | null;
   rendered_video_path?: string | null;
-  render_engine_used?: 'gemini_omni' | 'local_storybook' | 'flow_hybrid' | null;
+  render_engine_used?: 'gemini_omni' | 'threejs_3d' | 'local_storybook' | 'flow_hybrid' | null;
   upload_mode?: 'youtube_live' | 'dry_run' | null;
   created_at: string;
   updated_at: string;

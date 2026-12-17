@@ -206,12 +206,14 @@ function writeSilentWav(wavPath, durationSec = 4.0) {
 
 function mapJobToStageProject(job) {
   const script = job.script || {};
+  const sceneCharIds = (script.scenes || []).flatMap((s) => s.character_ids || []).join(' ');
   const textBlob = [
     job.source_title,
     script.title_working || '',
     script.unique_world || '',
     script.visual_mood || '',
     script.full_narration_text || '',
+    sceneCharIds,
     ...(script.scenes || []).map((s) => `${s.narration_or_lyric} ${s.visual_prompt}`),
   ]
     .join(' ')
@@ -221,24 +223,43 @@ function mapJobToStageProject(job) {
   let melodyPreset = 'farm';
   let timeOfDay = 'day';
 
-  if (/ocean|sea|water|river|swim|pool|boat|submarine|whale|fish|pond/.test(textBlob)) {
+  if (/coral|submarine|reef|bubble|underwater|ocean|whale|seashell|tidepool/.test(textBlob)) {
+    worldTheme = 'coral';
+    melodyPreset = 'boat';
+  } else if (/apple|orchard|fruit|tree bridge|picnic|farmers market|sunflower/.test(textBlob)) {
+    worldTheme = 'orchard';
+    melodyPreset = 'farm';
+  } else if (/river|water|swim|pool|boat|pond|stream|origami/.test(textBlob)) {
     worldTheme = 'river';
     melodyPreset = 'boat';
-  } else if (/star|moon|night|sleep|bedtime|lullaby|dream|twilight|twinkle|space/.test(textBlob)) {
+  } else if (/star|moon|night|sleep|bedtime|lullaby|dream|twilight|twinkle|observatory|lantern/.test(textBlob)) {
     worldTheme = 'starlight';
     melodyPreset = 'twinkle';
     timeOfDay = 'night';
-  } else if (/bus|car|train|town|street|wheel|school|drive|traffic/.test(textBlob)) {
+  } else if (/bus|car|train|town|street|wheel|school|drive|traffic|workshop/.test(textBlob)) {
     worldTheme = 'town';
     melodyPreset = 'bus';
-  } else if (/sunset|golden|warm|evening|lantern/.test(textBlob)) {
+  } else if (/sunset|golden|warm|evening/.test(textBlob)) {
     worldTheme = 'meadow';
     melodyPreset = 'farm';
     timeOfDay = 'sunset';
   }
 
-  if (/twilight|moon|night|bedtime|sleep/.test(textBlob)) timeOfDay = 'night';
-  else if (/sunset|lantern|golden/.test(textBlob)) timeOfDay = 'sunset';
+  const worldBlob = [
+    job.source_title,
+    script.title_working || '',
+    script.unique_world || '',
+    script.visual_mood || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  if (/twilight|moon|night|bedtime|starlight|lullaby/.test(worldBlob)) timeOfDay = 'night';
+  else if (/sunset|golden|lantern glow/.test(worldBlob) && worldTheme !== 'coral') timeOfDay = 'sunset';
+  else if (!/sunlit|morning|daylight|sunny|afternoon/.test(worldBlob)) {
+    if (/twilight|moon|night|bedtime/.test(textBlob)) timeOfDay = 'night';
+    else if (/sunset|golden/.test(textBlob) && worldTheme !== 'coral') timeOfDay = 'sunset';
+  }
 
   const characters = [];
   const addChar = (kind, name, accentColor) => {
@@ -246,23 +267,26 @@ function mapJobToStageProject(job) {
       characters.push({ id: `${job.job_id}-${kind}`, name, kind, accentColor });
     }
   };
-  if (worldTheme === 'river' || /boat|submarine|ship|whale|swim/.test(textBlob)) {
+  if (worldTheme === 'coral' && /submarine|\bsub\b/.test(textBlob)) addChar('submarine', 'Rainbow Sub', '#38bdf8');
+  else if (worldTheme === 'river' || /boat|ship|origami/.test(textBlob)) {
     addChar('boat', 'Rainbow Explorer', '#f97316');
     addChar('duck', 'Sunny Duck', '#facc15');
   }
   if (worldTheme === 'town' || /bus|wheel|drive/.test(textBlob)) addChar('bus', 'Happy Town Bus', '#f59e0b');
-  if (worldTheme === 'starlight' || /star|sunny_star|twinkle/.test(textBlob)) addChar('star', 'Sunny Star', '#fde047');
-  if (/panda|bear|pip_panda/.test(textBlob)) addChar('bear', 'Pip Bear', '#b47b4e');
+  if (/pip_panda|panda/.test(textBlob)) addChar('panda', 'Pip Panda', '#facc15');
+  if (/milo_elephant|elephant/.test(textBlob)) addChar('elephant', 'Milo Elephant', '#7dd3fc');
+  if (worldTheme === 'starlight' || /sunny_star|\bstar\b|twinkle/.test(textBlob)) addChar('star', 'Sunny Star', '#fde047');
   if (/bunny|rabbit|hop/.test(textBlob)) addChar('bunny', 'Clover Bunny', '#f5ebe0');
-  if (/sheep|lamb|farm/.test(textBlob)) addChar('sheep', 'Woolly Lamb', '#f8fafc');
+  if (/\bbear\b/.test(textBlob)) addChar('bear', 'Barnaby Bear', '#b47b4e');
+  if (/sheep|lamb/.test(textBlob)) addChar('sheep', 'Woolly Lamb', '#f8fafc');
   if (/fox|forest/.test(textBlob)) addChar('fox', 'Rusty Fox', '#ea580c');
 
   for (const fallback of [
-    { kind: 'bunny', name: 'Clover Bunny', accentColor: '#f5ebe0' },
-    { kind: 'bear', name: 'Pip Bear', accentColor: '#c08457' },
-    { kind: 'duck', name: 'Sunny Duck', accentColor: '#facc15' },
+    { kind: 'panda', name: 'Pip Panda', accentColor: '#facc15' },
+    { kind: 'elephant', name: 'Milo Elephant', accentColor: '#7dd3fc' },
+    { kind: 'star', name: 'Sunny Star', accentColor: '#fde047' },
   ]) {
-    if (characters.length >= 2) break;
+    if (characters.length >= 3) break;
     addChar(fallback.kind, fallback.name, fallback.accentColor);
   }
 

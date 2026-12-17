@@ -1,8 +1,11 @@
 import * as THREE from 'three';
 import type { CharacterKind, ChoreographyMove } from './types';
 
+export type CharacterReactionKind = 'jump' | 'spin' | 'wave' | 'giggle';
+
 export interface CharacterRig {
   id: string;
+  name: string;
   kind: CharacterKind;
   root: THREE.Group;
   body: THREE.Group;
@@ -12,6 +15,9 @@ export interface CharacterRig {
   leftEar?: THREE.Object3D;
   rightEar?: THREE.Object3D;
   tail?: THREE.Object3D;
+  trunk?: THREE.Object3D;
+  propeller?: THREE.Object3D;
+  eyelids?: THREE.Object3D[];
   wheels?: THREE.Object3D[];
   oars?: THREE.Object3D[];
   sparkles?: THREE.Object3D[];
@@ -19,13 +25,46 @@ export interface CharacterRig {
   homePos: THREE.Vector3;
   homeRotY: number;
   baseFloatY: number;
+  reactionTimer: number;
+  reactionKind: CharacterReactionKind;
+  blinkOffset: number;
+  hoverBoost: number;
 }
 
-function addGlossyEyes(parent: THREE.Group, y: number, z: number, spacing: number, scale = 1) {
+type RigParts = Omit<
+  CharacterRig,
+  | 'id'
+  | 'name'
+  | 'kind'
+  | 'root'
+  | 'contactShadow'
+  | 'homePos'
+  | 'homeRotY'
+  | 'baseFloatY'
+  | 'reactionTimer'
+  | 'reactionKind'
+  | 'blinkOffset'
+  | 'hoverBoost'
+>;
+
+function addGlossyEyes(
+  parent: THREE.Group,
+  y: number,
+  z: number,
+  spacing: number,
+  scale = 1,
+  options: { irisColor?: number; withSmile?: boolean; withEyelids?: boolean; eyelidColor?: number } = {}
+): THREE.Object3D[] {
+  const irisColor = options.irisColor ?? 0x111827;
   const eyeMat = new THREE.MeshPhysicalMaterial({
-    color: 0x111827,
+    color: irisColor,
     roughness: 0.08,
     metalness: 0.05,
+    clearcoat: 1.0,
+  });
+  const pupilMat = new THREE.MeshPhysicalMaterial({
+    color: 0x090d16,
+    roughness: 0.05,
     clearcoat: 1.0,
   });
   const catchlightMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
@@ -34,25 +73,64 @@ function addGlossyEyes(parent: THREE.Group, y: number, z: number, spacing: numbe
     roughness: 0.85,
     metalness: 0,
   });
+  const smileMat = new THREE.MeshStandardMaterial({
+    color: 0x334155,
+    roughness: 0.4,
+  });
+  const eyelidMat = new THREE.MeshStandardMaterial({
+    color: options.eyelidColor ?? 0x1e293b,
+    roughness: 0.7,
+  });
 
-  const eyeGeo = new THREE.SphereGeometry(0.085 * scale, 16, 16);
+  const eyeGeo = new THREE.SphereGeometry(0.088 * scale, 16, 16);
+  const pupilGeo = new THREE.SphereGeometry(0.055 * scale, 12, 12);
   const catchGeo = new THREE.SphereGeometry(0.028 * scale, 10, 10);
   const cheekGeo = new THREE.SphereGeometry(0.095 * scale, 12, 12);
+  const eyelidGeo = new THREE.SphereGeometry(0.094 * scale, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55);
+
+  const eyelids: THREE.Object3D[] = [];
 
   for (const side of [-1, 1]) {
     const eye = new THREE.Mesh(eyeGeo, eyeMat);
     eye.position.set(side * spacing, y, z);
     parent.add(eye);
 
+    if (options.irisColor && options.irisColor !== 0x111827) {
+      const pupil = new THREE.Mesh(pupilGeo, pupilMat);
+      pupil.position.set(side * spacing, y, z + 0.042 * scale);
+      parent.add(pupil);
+    }
+
     const catchlight = new THREE.Mesh(catchGeo, catchlightMat);
-    catchlight.position.set(side * spacing + 0.025 * scale, y + 0.03 * scale, z + 0.068 * scale);
+    catchlight.position.set(side * spacing + 0.025 * scale, y + 0.03 * scale, z + 0.072 * scale);
     parent.add(catchlight);
 
     const cheek = new THREE.Mesh(cheekGeo, cheekMat);
     cheek.scale.set(1.2, 0.7, 0.45);
     cheek.position.set(side * (spacing + 0.12 * scale), y - 0.1 * scale, z - 0.02 * scale);
     parent.add(cheek);
+
+    if (options.withEyelids !== false) {
+      const lid = new THREE.Mesh(eyelidGeo, eyelidMat);
+      lid.position.set(side * spacing, y, z);
+      lid.rotation.x = -0.3;
+      lid.scale.set(1.02, 0.08, 1.02);
+      parent.add(lid);
+      eyelids.push(lid);
+    }
   }
+
+  if (options.withSmile !== false) {
+    const smile = new THREE.Mesh(
+      new THREE.TorusGeometry(0.09 * scale, 0.022 * scale, 8, 16, Math.PI * 0.85),
+      smileMat
+    );
+    smile.rotation.z = Math.PI * 1.075;
+    smile.position.set(0, y - 0.12 * scale, z + 0.04 * scale);
+    parent.add(smile);
+  }
+
+  return eyelids;
 }
 
 function addContactShadow(
@@ -74,7 +152,7 @@ function addContactShadow(
   return shadow;
 }
 
-function buildBunny(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root' | 'contactShadow' | 'homePos' | 'homeRotY' | 'baseFloatY'> {
+function buildBunny(accentHex: string): RigParts {
   const body = new THREE.Group();
   const furMat = new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.88, metalness: 0 });
   const creamMat = new THREE.MeshStandardMaterial({ color: 0xfff7ed, roughness: 0.9, metalness: 0 });
@@ -167,7 +245,7 @@ function buildBunny(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root
   return { body, head, leftArm, rightArm, leftEar, rightEar, tail };
 }
 
-function buildBear(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root' | 'contactShadow' | 'homePos' | 'homeRotY' | 'baseFloatY'> {
+function buildBear(accentHex: string): RigParts {
   const body = new THREE.Group();
   const furMat = new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.86, metalness: 0 });
   const muzzleMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.88, metalness: 0 });
@@ -253,7 +331,7 @@ function buildBear(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root'
   return { body, head, leftArm, rightArm, leftEar, rightEar };
 }
 
-function buildDuck(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root' | 'contactShadow' | 'homePos' | 'homeRotY' | 'baseFloatY'> {
+function buildDuck(accentHex: string): RigParts {
   const body = new THREE.Group();
   const featherMat = new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.76, metalness: 0 });
   const billMat = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.38, metalness: 0.05 });
@@ -315,7 +393,7 @@ function buildDuck(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root'
   return { body, head, leftArm, rightArm, tail };
 }
 
-function buildSheep(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root' | 'contactShadow' | 'homePos' | 'homeRotY' | 'baseFloatY'> {
+function buildSheep(accentHex: string): RigParts {
   const body = new THREE.Group();
   const woolMat = new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.95, metalness: 0 });
   const faceMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.65, metalness: 0 });
@@ -383,7 +461,7 @@ function buildSheep(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root
   return { body, head, leftEar, rightEar };
 }
 
-function buildFox(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root' | 'contactShadow' | 'homePos' | 'homeRotY' | 'baseFloatY'> {
+function buildFox(accentHex: string): RigParts {
   const body = new THREE.Group();
   const furMat = new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.82, metalness: 0 });
   const creamMat = new THREE.MeshStandardMaterial({ color: 0xfffbeb, roughness: 0.88, metalness: 0 });
@@ -466,7 +544,7 @@ function buildFox(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root' 
   return { body, head, leftArm, rightArm, leftEar, rightEar, tail };
 }
 
-function buildSchoolBus(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root' | 'contactShadow' | 'homePos' | 'homeRotY' | 'baseFloatY'> {
+function buildSchoolBus(accentHex: string): RigParts {
   const body = new THREE.Group();
   const paintMat = new THREE.MeshPhysicalMaterial({
     color: accentHex,
@@ -570,7 +648,7 @@ function buildSchoolBus(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | '
   return { body, wheels };
 }
 
-function buildRowBoat(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root' | 'contactShadow' | 'homePos' | 'homeRotY' | 'baseFloatY'> {
+function buildRowBoat(accentHex: string): RigParts {
   const body = new THREE.Group();
   const hullMat = new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.55, metalness: 0.05 });
   const trimMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.48, metalness: 0.05 });
@@ -625,7 +703,324 @@ function buildRowBoat(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'ro
   return { body, oars };
 }
 
-function buildHeroStar(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'root' | 'contactShadow' | 'homePos' | 'homeRotY' | 'baseFloatY'> {
+function buildPanda(accentHex: string): RigParts {
+  const body = new THREE.Group();
+  const whiteFurMat = new THREE.MeshStandardMaterial({ color: 0xfafaf9, roughness: 0.85, metalness: 0 });
+  const blackFurMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.78, metalness: 0.02 });
+  const overallMat = new THREE.MeshStandardMaterial({ color: accentHex || '#facc15', roughness: 0.55, metalness: 0.04 });
+  const strapMat = new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.5 });
+  const redStarMat = new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.35, metalness: 0.1 });
+  const buttonMat = new THREE.MeshStandardMaterial({ color: 0xfef08a, roughness: 0.25, metalness: 0.65 });
+
+  // Chubby panda torso + yellow overalls
+  const torso = new THREE.Mesh(new THREE.SphereGeometry(0.58, 24, 20), overallMat);
+  torso.scale.set(1.04, 1.12, 0.96);
+  torso.position.y = 0.7;
+  torso.castShadow = true;
+  body.add(torso);
+
+  const upperChest = new THREE.Mesh(new THREE.SphereGeometry(0.46, 20, 18), whiteFurMat);
+  upperChest.scale.set(1.02, 0.72, 0.92);
+  upperChest.position.set(0, 1.04, 0.02);
+  upperChest.castShadow = true;
+  body.add(upperChest);
+
+  const bib = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.34, 0.12), overallMat);
+  bib.position.set(0, 0.98, 0.48);
+  body.add(bib);
+
+  // Tiny red star pocket on overalls
+  const starPocket = new THREE.Mesh(new THREE.OctahedronGeometry(0.11, 0), redStarMat);
+  starPocket.scale.set(1.1, 1.1, 0.45);
+  starPocket.position.set(0, 0.97, 0.55);
+  body.add(starPocket);
+
+  for (const side of [-1, 1]) {
+    const strap = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.34, 0.42), strapMat);
+    strap.position.set(side * 0.2, 1.14, 0.24);
+    strap.rotation.x = 0.22;
+    body.add(strap);
+
+    const btn = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.03, 12), buttonMat);
+    btn.rotation.x = Math.PI / 2;
+    btn.position.set(side * 0.17, 1.1, 0.54);
+    body.add(btn);
+
+    const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.17, 0.22, 8, 12), overallMat);
+    leg.position.set(side * 0.27, 0.26, 0.06);
+    leg.castShadow = true;
+    body.add(leg);
+
+    const paw = new THREE.Mesh(new THREE.SphereGeometry(0.18, 14, 12), blackFurMat);
+    paw.scale.set(0.95, 0.68, 1.25);
+    paw.position.set(side * 0.27, 0.11, 0.14);
+    paw.castShadow = true;
+    body.add(paw);
+  }
+
+  const leftArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 0.3, 8, 12), blackFurMat);
+  leftArm.position.set(-0.56, 0.9, 0.08);
+  leftArm.rotation.z = 0.62;
+  leftArm.castShadow = true;
+  body.add(leftArm);
+
+  const rightArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 0.3, 8, 12), blackFurMat);
+  rightArm.position.set(0.56, 0.9, 0.08);
+  rightArm.rotation.z = -0.62;
+  rightArm.castShadow = true;
+  body.add(rightArm);
+
+  const tail = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 12), blackFurMat);
+  tail.position.set(0, 0.46, -0.54);
+  body.add(tail);
+
+  const head = new THREE.Group();
+  head.position.set(0, 1.68, 0.06);
+  body.add(head);
+
+  const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.52, 26, 22), whiteFurMat);
+  cranium.scale.set(1.08, 0.95, 0.98);
+  cranium.castShadow = true;
+  head.add(cranium);
+
+  // Iconic oval panda eye patches
+  for (const side of [-1, 1]) {
+    const patch = new THREE.Mesh(new THREE.SphereGeometry(0.16, 16, 14), blackFurMat);
+    patch.scale.set(0.95, 1.22, 0.45);
+    patch.position.set(side * 0.2, 0.06, 0.43);
+    patch.rotation.z = side * -0.22;
+    head.add(patch);
+  }
+
+  const muzzle = new THREE.Mesh(new THREE.SphereGeometry(0.18, 16, 14), whiteFurMat);
+  muzzle.scale.set(1.25, 0.85, 0.85);
+  muzzle.position.set(0, -0.1, 0.44);
+  head.add(muzzle);
+
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.072, 12, 12), blackFurMat);
+  nose.scale.set(1.3, 0.85, 0.85);
+  nose.position.set(0, -0.02, 0.56);
+  head.add(nose);
+
+  const eyelids = addGlossyEyes(head, 0.07, 0.48, 0.2, 1.02, {
+    irisColor: 0xd97706,
+    withSmile: true,
+    withEyelids: true,
+    eyelidColor: 0x1e293b,
+  });
+
+  const makeEar = (side: number) => {
+    const g = new THREE.Group();
+    g.position.set(side * 0.4, 0.4, -0.02);
+    const outer = new THREE.Mesh(new THREE.SphereGeometry(0.19, 16, 14), blackFurMat);
+    outer.scale.set(1, 0.95, 0.65);
+    outer.castShadow = true;
+    g.add(outer);
+    return g;
+  };
+  const leftEar = makeEar(-1);
+  const rightEar = makeEar(1);
+  head.add(leftEar, rightEar);
+
+  return { body, head, leftArm, rightArm, leftEar, rightEar, tail, eyelids };
+}
+
+function buildElephant(accentHex: string): RigParts {
+  const body = new THREE.Group();
+  const skinMat = new THREE.MeshStandardMaterial({ color: accentHex || '#7dd3fc', roughness: 0.78, metalness: 0.02 });
+  const bellyMat = new THREE.MeshStandardMaterial({ color: 0xe0f2fe, roughness: 0.85 });
+  const earInnerMat = new THREE.MeshStandardMaterial({ color: 0xfbcfe8, roughness: 0.78 });
+  const sneakerMat = new THREE.MeshPhysicalMaterial({ color: 0xf97316, roughness: 0.4, clearcoat: 0.35 });
+  const soleMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5 });
+
+  const torso = new THREE.Mesh(new THREE.SphereGeometry(0.6, 24, 20), skinMat);
+  torso.scale.set(1.04, 1.08, 0.98);
+  torso.position.y = 0.72;
+  torso.castShadow = true;
+  body.add(torso);
+
+  const belly = new THREE.Mesh(new THREE.SphereGeometry(0.42, 18, 16), bellyMat);
+  belly.scale.set(0.95, 1.0, 0.55);
+  belly.position.set(0, 0.68, 0.35);
+  body.add(belly);
+
+  // Striped orange sneakers!
+  for (const side of [-1, 1]) {
+    const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.16, 0.22, 8, 12), skinMat);
+    leg.position.set(side * 0.28, 0.28, 0.06);
+    leg.castShadow = true;
+    body.add(leg);
+
+    const shoe = new THREE.Mesh(new THREE.SphereGeometry(0.21, 16, 14), sneakerMat);
+    shoe.scale.set(0.9, 0.65, 1.35);
+    shoe.position.set(side * 0.28, 0.14, 0.14);
+    shoe.castShadow = true;
+    body.add(shoe);
+
+    const sole = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.2, 0.06, 14), soleMat);
+    sole.scale.set(0.9, 1, 1.32);
+    sole.position.set(side * 0.28, 0.05, 0.14);
+    body.add(sole);
+  }
+
+  const leftArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 0.3, 8, 12), skinMat);
+  leftArm.position.set(-0.6, 0.88, 0.08);
+  leftArm.rotation.z = 0.6;
+  leftArm.castShadow = true;
+  body.add(leftArm);
+
+  const rightArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 0.3, 8, 12), skinMat);
+  rightArm.position.set(0.6, 0.88, 0.08);
+  rightArm.rotation.z = -0.6;
+  rightArm.castShadow = true;
+  body.add(rightArm);
+
+  const tail = new THREE.Mesh(new THREE.CapsuleGeometry(0.045, 0.26, 6, 8), skinMat);
+  tail.position.set(0, 0.56, -0.56);
+  tail.rotation.x = -0.7;
+  body.add(tail);
+
+  const head = new THREE.Group();
+  head.position.set(0, 1.66, 0.08);
+  body.add(head);
+
+  const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.5, 24, 20), skinMat);
+  cranium.scale.set(1.06, 0.96, 1.0);
+  cranium.castShadow = true;
+  head.add(cranium);
+
+  // Cute hair tuft on top
+  const tuft = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.24, 10), skinMat);
+  tuft.position.set(0, 0.52, 0.04);
+  tuft.rotation.x = 0.18;
+  head.add(tuft);
+
+  // Articulated cute upward-curling elephant trunk
+  const trunk = new THREE.Group();
+  trunk.position.set(0, -0.06, 0.44);
+  const seg1 = new THREE.Mesh(new THREE.CapsuleGeometry(0.11, 0.22, 8, 12), skinMat);
+  seg1.rotation.x = 1.15;
+  seg1.position.set(0, -0.04, 0.12);
+  seg1.castShadow = true;
+  const seg2 = new THREE.Mesh(new THREE.CapsuleGeometry(0.085, 0.2, 8, 12), skinMat);
+  seg2.rotation.x = 0.45;
+  seg2.position.set(0, -0.06, 0.29);
+  seg2.castShadow = true;
+  const tip = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 12), earInnerMat);
+  tip.position.set(0, 0.06, 0.36);
+  trunk.add(seg1, seg2, tip);
+  head.add(trunk);
+
+  const eyelids = addGlossyEyes(head, 0.1, 0.44, 0.22, 1.05, {
+    irisColor: 0x0f172a,
+    withSmile: true,
+    withEyelids: true,
+    eyelidColor: 0x38bdf8,
+  });
+
+  const makeEar = (side: number) => {
+    const g = new THREE.Group();
+    g.position.set(side * 0.46, 0.04, -0.05);
+    const outer = new THREE.Mesh(new THREE.SphereGeometry(0.42, 18, 16), skinMat);
+    outer.scale.set(0.95, 1.18, 0.22);
+    outer.position.set(side * 0.18, 0, 0);
+    outer.castShadow = true;
+
+    const inner = new THREE.Mesh(new THREE.SphereGeometry(0.28, 16, 14), earInnerMat);
+    inner.scale.set(0.9, 1.12, 0.18);
+    inner.position.set(side * 0.18, -0.02, 0.04);
+
+    g.add(outer, inner);
+    return g;
+  };
+  const leftEar = makeEar(-1);
+  const rightEar = makeEar(1);
+  head.add(leftEar, rightEar);
+
+  return { body, head, leftArm, rightArm, leftEar, rightEar, tail, trunk, eyelids };
+}
+
+function buildSubmarine(accentHex: string): RigParts {
+  const body = new THREE.Group();
+  const hullMat = new THREE.MeshPhysicalMaterial({
+    color: accentHex || '#38bdf8',
+    roughness: 0.25,
+    metalness: 0.12,
+    clearcoat: 0.8,
+  });
+  const trimMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.35, metalness: 0.25 });
+  const coralMat = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.4 });
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0xe0f2fe,
+    roughness: 0.08,
+    metalness: 0.05,
+    transparent: true,
+    opacity: 0.55,
+    clearcoat: 1.0,
+  });
+
+  const hull = new THREE.Mesh(new THREE.CapsuleGeometry(0.75, 1.35, 14, 24), hullMat);
+  hull.rotation.x = Math.PI / 2;
+  hull.position.set(0, 1.05, 0);
+  hull.castShadow = true;
+  body.add(hull);
+
+  // Rainbow glass observation dome on top
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(0.56, 22, 16, 0, Math.PI * 2, 0, Math.PI * 0.6), glassMat);
+  dome.position.set(0, 1.62, 0.1);
+  body.add(dome);
+
+  const domeRing = new THREE.Mesh(new THREE.TorusGeometry(0.55, 0.07, 10, 24), trimMat);
+  domeRing.rotation.x = Math.PI / 2;
+  domeRing.position.set(0, 1.62, 0.1);
+  body.add(domeRing);
+
+  // Periscope
+  const periStick = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.065, 0.55, 12), coralMat);
+  periStick.position.set(0, 2.25, -0.1);
+  const periHead = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 0.22, 12), trimMat);
+  periHead.rotation.x = Math.PI / 2;
+  periHead.position.set(0, 2.5, -0.02);
+  body.add(periStick, periHead);
+
+  // Side portholes
+  for (const side of [-1, 1]) {
+    for (const pz of [-0.35, 0.35]) {
+      const frame = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.04, 10, 20), trimMat);
+      frame.rotation.y = Math.PI / 2;
+      frame.position.set(side * 0.74, 1.05, pz);
+      const pane = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.15, 0.04, 16), glassMat);
+      pane.rotation.z = Math.PI / 2;
+      pane.position.set(side * 0.73, 1.05, pz);
+      body.add(frame, pane);
+    }
+  }
+
+  // Friendly smiling face on submarine nose
+  const eyelids = addGlossyEyes(body, 1.14, 1.38, 0.24, 0.95, {
+    withSmile: true,
+    withEyelids: true,
+    eyelidColor: 0x0284c7,
+  });
+
+  // Spinning rear propeller
+  const propeller = new THREE.Group();
+  propeller.position.set(0, 1.05, -1.52);
+  const hub = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 12), trimMat);
+  propeller.add(hub);
+  for (let b = 0; b < 3; b++) {
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.52, 0.05), coralMat);
+    const a = (b / 3) * Math.PI * 2;
+    blade.rotation.z = a;
+    blade.position.set(-Math.sin(a) * 0.26, Math.cos(a) * 0.26, 0);
+    propeller.add(blade);
+  }
+  body.add(propeller);
+
+  return { body, propeller, eyelids };
+}
+
+function buildHeroStar(accentHex: string): RigParts {
   const body = new THREE.Group();
   const starShape = new THREE.Shape();
   const points = 5;
@@ -664,23 +1059,34 @@ function buildHeroStar(accentHex: string): Omit<CharacterRig, 'id' | 'kind' | 'r
   starMesh.castShadow = true;
   body.add(starMesh);
 
-  addGlossyEyes(body, 0.06, 0.23, 0.18, 0.9);
+  const eyelids = addGlossyEyes(body, 0.06, 0.23, 0.18, 0.9, {
+    withSmile: true,
+    withEyelids: true,
+    eyelidColor: 0xeab308,
+  });
 
   const sparkles: THREE.Object3D[] = [];
   const sparkleMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     const sp = new THREE.Mesh(new THREE.OctahedronGeometry(0.1, 0), sparkleMat);
-    const angle = (i / 4) * Math.PI * 2;
+    const angle = (i / 6) * Math.PI * 2;
     sp.position.set(Math.cos(angle) * 1.15, Math.sin(angle) * 1.15, 0.05);
     body.add(sp);
     sparkles.push(sp);
   }
 
-  return { body, sparkles };
+  return { body, sparkles, eyelids };
+}
+
+export function triggerCharacterReaction(rig: CharacterRig, kind?: CharacterReactionKind) {
+  const choices: CharacterReactionKind[] = ['jump', 'spin', 'wave', 'giggle'];
+  rig.reactionKind = kind ?? choices[Math.floor(Math.random() * choices.length)];
+  rig.reactionTimer = 1.1;
 }
 
 export function createCharacterRig(
   id: string,
+  name: string,
   kind: CharacterKind,
   accentColor: string,
   homePos: THREE.Vector3,
@@ -693,10 +1099,19 @@ export function createCharacterRig(
 
   let parts: Omit<
     CharacterRig,
-    'id' | 'kind' | 'root' | 'contactShadow' | 'homePos' | 'homeRotY' | 'baseFloatY'
+    'id' | 'name' | 'kind' | 'root' | 'contactShadow' | 'homePos' | 'homeRotY' | 'baseFloatY' | 'reactionTimer' | 'reactionKind' | 'blinkOffset' | 'hoverBoost'
   >;
 
   switch (kind) {
+    case 'panda':
+      parts = buildPanda(accentColor);
+      break;
+    case 'elephant':
+      parts = buildElephant(accentColor);
+      break;
+    case 'submarine':
+      parts = buildSubmarine(accentColor);
+      break;
     case 'bunny':
       parts = buildBunny(accentColor);
       break;
@@ -723,15 +1138,21 @@ export function createCharacterRig(
       break;
   }
 
-  const baseFloatY = kind === 'star' ? 2.55 : kind === 'boat' ? 0.12 : 0;
+  const baseFloatY = kind === 'star' ? 2.45 : kind === 'boat' ? 0.12 : kind === 'submarine' ? 0.35 : 0;
   parts.body.position.y = baseFloatY;
   root.add(parts.body);
 
-  const shadowRadius = kind === 'bus' ? 1.85 : kind === 'boat' ? 1.7 : 0.85;
+  root.traverse((obj) => {
+    obj.userData.characterId = id;
+    obj.userData.characterName = name;
+  });
+
+  const shadowRadius = kind === 'bus' || kind === 'submarine' ? 1.85 : kind === 'boat' ? 1.7 : 0.85;
   const contactShadow = addContactShadow(root, shadowTexture, shadowRadius);
 
   return {
     id,
+    name,
     kind,
     root,
     ...parts,
@@ -739,6 +1160,10 @@ export function createCharacterRig(
     homePos: homePos.clone(),
     homeRotY,
     baseFloatY,
+    reactionTimer: 0,
+    reactionKind: 'jump',
+    blinkOffset: Math.random() * 5,
+    hoverBoost: 0,
   };
 }
 
@@ -752,7 +1177,13 @@ export function animateCharacterRig(
   dt = 0.0333
 ) {
   const phase = elapsed * beatHz * Math.PI * 2 + index * 1.15;
-  const amp = isPlaying ? 1 : 0.25;
+  const amp = isPlaying ? 1 : 0.3;
+
+  if (rig.reactionTimer > 0) {
+    rig.reactionTimer = Math.max(0, rig.reactionTimer - dt);
+  }
+  const reactProgress = rig.reactionTimer > 0 ? 1 - rig.reactionTimer / 1.1 : 0;
+  const reactArc = rig.reactionTimer > 0 ? Math.sin(reactProgress * Math.PI) : 0;
 
   let targetY = rig.baseFloatY;
   let targetRotY = rig.homeRotY;
@@ -777,9 +1208,9 @@ export function animateCharacterRig(
     targetRotZ = Math.sin(phase * 0.5) * 0.16 * amp;
   } else if (move === 'parade') {
     const march = Math.sin(phase * 0.45);
-    if (rig.kind === 'bus' || rig.kind === 'boat') {
-      offsetZ = Math.sin(elapsed * 0.9 + index) * 1.6 * amp;
-      targetY = rig.baseFloatY + Math.abs(Math.sin(phase)) * 0.08 * amp;
+    if (rig.kind === 'bus' || rig.kind === 'boat' || rig.kind === 'submarine') {
+      offsetZ = Math.sin(elapsed * 0.9 + index) * 1.5 * amp;
+      targetY = rig.baseFloatY + Math.abs(Math.sin(phase)) * 0.12 * amp;
     } else {
       offsetX = Math.cos(elapsed * 1.1 + index * 2.1) * 0.55 * amp;
       offsetZ = Math.sin(elapsed * 1.1 + index * 2.1) * 0.55 * amp;
@@ -789,7 +1220,10 @@ export function animateCharacterRig(
   } else if (move === 'float') {
     targetY =
       rig.baseFloatY +
-      (rig.kind === 'star' ? Math.sin(elapsed * 2.0) * 0.42 : Math.sin(phase * 0.4) * 0.28 + 0.18) * amp;
+      (rig.kind === 'star' || rig.kind === 'submarine'
+        ? Math.sin(elapsed * 2.0 + index) * 0.42
+        : Math.sin(phase * 0.4) * 0.28 + 0.18) *
+        amp;
     targetRotZ = Math.sin(elapsed * 1.6 + index) * 0.11 * amp;
     targetRotX = Math.cos(elapsed * 1.3 + index) * 0.07 * amp;
   } else if (move === 'sleep') {
@@ -798,6 +1232,25 @@ export function animateCharacterRig(
     squashY = 1 + Math.sin(elapsed * 1.8) * 0.035;
   }
 
+  // Interactive click reaction overlay!
+  if (rig.reactionTimer > 0) {
+    if (rig.reactionKind === 'jump') {
+      targetY += reactArc * 1.15;
+      squashY *= 1 + reactArc * 0.22;
+      squashXZ = 1 / Math.sqrt(squashY);
+    } else if (rig.reactionKind === 'spin') {
+      targetY += reactArc * 0.7;
+      targetRotY += reactProgress * Math.PI * 2;
+    } else if (rig.reactionKind === 'wave') {
+      targetY += reactArc * 0.45;
+      targetRotZ += Math.sin(reactProgress * Math.PI * 6) * 0.24;
+    } else {
+      squashY *= 1 + Math.sin(reactProgress * Math.PI * 4) * 0.14;
+      squashXZ = 1 / Math.sqrt(squashY);
+    }
+  }
+
+  const hoverScale = 1 + rig.hoverBoost * 0.08;
   rig.root.position.x = rig.homePos.x + offsetX;
   rig.root.position.z = rig.homePos.z + offsetZ;
   rig.root.rotation.y = targetRotY;
@@ -805,24 +1258,44 @@ export function animateCharacterRig(
   rig.body.position.y = targetY;
   rig.body.rotation.z = targetRotZ;
   rig.body.rotation.x = targetRotX;
-  rig.body.scale.set(squashXZ, squashY, squashXZ);
+  rig.body.scale.set(squashXZ * hoverScale, squashY * hoverScale, squashXZ * hoverScale);
 
   const heightAbove = Math.max(0, targetY - rig.baseFloatY);
   const shadowScale = Math.max(0.55, 1 - heightAbove * 0.25);
   rig.contactShadow.scale.setScalar(shadowScale);
 
   if (rig.head) {
-    rig.head.rotation.z = Math.sin(phase * 0.5) * 0.16 * amp;
+    rig.head.rotation.z = Math.sin(phase * 0.5) * 0.16 * amp + (rig.reactionTimer > 0 ? Math.sin(reactProgress * Math.PI * 4) * 0.18 : 0);
     rig.head.rotation.x = move === 'sleep' ? 0.18 : Math.sin(phase * 0.25) * 0.1 * amp;
   }
   if (rig.leftArm && rig.rightArm) {
-    const armWave = move === 'wave' ? 0.95 : 0.4;
-    rig.leftArm.rotation.z = 0.58 + Math.sin(phase) * armWave * amp;
-    rig.rightArm.rotation.z = -0.58 - Math.sin(phase + 0.5) * armWave * amp;
+    const armWave = move === 'wave' || rig.reactionTimer > 0 ? 1.05 : 0.42;
+    const armSpeed = rig.reactionTimer > 0 ? phase * 2.2 : phase;
+    rig.leftArm.rotation.z = 0.58 + Math.sin(armSpeed) * armWave * (rig.reactionTimer > 0 ? 1 : amp);
+    rig.rightArm.rotation.z = -0.58 - Math.sin(armSpeed + 0.5) * armWave * (rig.reactionTimer > 0 ? 1 : amp);
   }
   if (rig.leftEar && rig.rightEar) {
-    rig.leftEar.rotation.z = 0.16 + Math.sin(phase * 0.7) * 0.18 * amp;
-    rig.rightEar.rotation.z = -0.16 - Math.sin(phase * 0.7) * 0.18 * amp;
+    const earScale = rig.kind === 'elephant' ? 0.28 : 0.18;
+    rig.leftEar.rotation.z = (rig.kind === 'elephant' ? 0.05 : 0.16) + Math.sin(phase * 0.7) * earScale * amp;
+    rig.rightEar.rotation.z = (rig.kind === 'elephant' ? -0.05 : -0.16) - Math.sin(phase * 0.7) * earScale * amp;
+    if (rig.kind === 'elephant') {
+      rig.leftEar.rotation.y = Math.sin(phase * 0.8) * 0.26 * (rig.reactionTimer > 0 ? 1.5 : amp);
+      rig.rightEar.rotation.y = -Math.sin(phase * 0.8) * 0.26 * (rig.reactionTimer > 0 ? 1.5 : amp);
+    }
+  }
+  if (rig.trunk) {
+    rig.trunk.rotation.x = Math.sin(phase * 0.65) * 0.2 * amp - reactArc * 0.48;
+  }
+  if (rig.propeller) {
+    rig.propeller.rotation.z += (isPlaying ? 9.5 : 2.5) * dt;
+  }
+  if (rig.eyelids && rig.eyelids.length > 0) {
+    const blinkCycle = (elapsed + rig.blinkOffset) % 3.8;
+    const isBlinking = move === 'sleep' || (blinkCycle > 3.62 && blinkCycle < 3.78);
+    const lidScaleY = isBlinking ? 1.08 : 0.08;
+    for (const lid of rig.eyelids) {
+      lid.scale.y = lidScaleY;
+    }
   }
   if (rig.tail) {
     rig.tail.rotation.y = Math.sin(phase * 1.2) * 0.35 * amp;
@@ -843,10 +1316,11 @@ export function animateCharacterRig(
   if (rig.sparkles) {
     rig.sparkles.forEach((sp, i) => {
       const a = elapsed * 1.6 + (i / rig.sparkles!.length) * Math.PI * 2;
-      sp.position.x = Math.cos(a) * 1.22;
-      sp.position.y = Math.sin(a) * 1.22;
+      const rad = 1.22 + reactArc * 0.45;
+      sp.position.x = Math.cos(a) * rad;
+      sp.position.y = Math.sin(a) * rad;
       sp.rotation.y = elapsed * 3;
-      const s = 0.75 + Math.sin(elapsed * 4 + i) * 0.35;
+      const s = 0.75 + Math.sin(elapsed * 4 + i) * 0.35 + reactArc * 0.4;
       sp.scale.setScalar(s);
     });
   }

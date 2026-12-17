@@ -11,6 +11,7 @@ import type {
 import {
   animateCharacterRig,
   createCharacterRig,
+  triggerCharacterReaction,
   type CharacterRig,
 } from './characters';
 import {
@@ -29,11 +30,33 @@ export interface StageSyncState {
   tempoBpm: number;
 }
 
+export interface StageInteractEvent {
+  kind: 'character' | 'prop' | 'celebrate';
+  id: string;
+  name: string;
+  message: string;
+  propKind?: string;
+}
+
 export interface StageControllerOptions {
   manualStep?: boolean;
   width?: number;
   height?: number;
+  onInteract?: (event: StageInteractEvent) => void;
 }
+
+interface BurstParticle {
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  life: number;
+  maxLife: number;
+  scale: number;
+  color: THREE.Color;
+}
+
+const MAX_BURST_PARTICLES = 64;
+const _dummyParticle = new THREE.Object3D();
+const _worldPosTmp = new THREE.Vector3();
 
 const _camTargetPos = new THREE.Vector3();
 const _camTargetLook = new THREE.Vector3();
@@ -71,8 +94,16 @@ export class NurseryStageController {
   private skyTexture: THREE.CanvasTexture | null = null;
 
   private worldHandles: WorldHandles | null = null;
+  private currentWorldTheme: WorldTheme = 'meadow';
   private charactersGroup: THREE.Group;
   private characterRigs: CharacterRig[] = [];
+
+  private burstMesh: THREE.InstancedMesh;
+  private burstParticles: BurstParticle[] = [];
+  private raycaster = new THREE.Raycaster();
+  private pointerNdc = new THREE.Vector2();
+  private pointerDownPos = { x: 0, y: 0 };
+  private hoveredCharacterId: string | null = null;
 
   private state: StageSyncState = {
     isPlaying: false,
@@ -89,6 +120,7 @@ export class NurseryStageController {
   private elapsed = 0;
   private onAfterRenderCallback: ((canvas: HTMLCanvasElement) => void) | null = null;
   private onContextLostCallback: ((lost: boolean) => void) | null = null;
+  private onInteractCallback: ((event: StageInteractEvent) => void) | null = null;
 
   constructor(
     container: HTMLElement,
@@ -99,6 +131,7 @@ export class NurseryStageController {
     this.container = container;
     this.onAfterRenderCallback = onAfterRender || null;
     this.onContextLostCallback = onContextLost || null;
+    this.onInteractCallback = options.onInteract || null;
     this.manualStep = Boolean(options.manualStep);
     this.isSoftwareGl = detectSoftwareGl();
 
@@ -169,6 +202,13 @@ export class NurseryStageController {
     this.charactersGroup = new THREE.Group();
     this.scene.add(this.charactersGroup);
 
+    const burstGeo = new THREE.OctahedronGeometry(0.11, 0);
+    const burstMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    this.burstMesh = new THREE.InstancedMesh(burstGeo, burstMat, MAX_BURST_PARTICLES);
+    this.burstMesh.frustumCulled = false;
+    this.burstMesh.count = 0;
+    this.scene.add(this.burstMesh);
+
     if (!this.manualStep) {
       this.controls = new OrbitControls(this.camera, this.renderer.domElement);
       this.controls.enableDamping = !this.isSoftwareGl;
@@ -182,6 +222,9 @@ export class NurseryStageController {
         this.manualOrbitActive = true;
       });
       window.addEventListener('resize', this.handleResize);
+      this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
+      this.renderer.domElement.addEventListener('pointermove', this.handlePointerMove);
+      this.renderer.domElement.addEventListener('pointerup', this.handlePointerUp);
     }
 
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
@@ -218,13 +261,163 @@ export class NurseryStageController {
     this.renderer.setSize(width, height, false);
   };
 
-  public loadScene(
-    worldTheme: WorldTheme,
-    timeOfDay: TimeOfDay,
-    characters: RhymeCharacter[]
-  ) {
-    this.elapsed = 0;
-    const palette = getAtmospherePalette(timeOfDay);
+  private updatePointerNdc(ev: PointerEvent) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    this.pointerNdc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNdc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+  }
+
+  private findPropId(obj: THREE.Object3D | null): string | null {
+    let cur: THREE.Object3D | null = obj;
+    while (cur) {
+      if (typeof cur.userData?.propId === 'string') return cur.userData.propId;
+      cur = cur.parent;
+    }
+    return null;
+  }
+
+  private findCharacterId(obj: THREE.Object3D | null): string | null {
+    let cur: THREE.Object3D | null = obj;
+    while (cur) {
+      if (typeof cur.userData?.characterId === 'string') return cur.userData.characterId;
+      cur = cur.parent;
+    }
+    return null;
+  }
+
+  private handlePointerDown = (ev: PointerEvent) => {
+    this.pointerDownPos = { x: ev.clientX, y: ev.clientY };
+  };
+
+  private handlePointerMove = (ev: PointerEvent) => {
+    if (this.destroyed || this.manualStep) return;
+    this.updatePointerNdc(ev);
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+
+    const targets: THREE.Object3D[] = [
+      ...this.characterRigs.map((r) => r.body),
+      ...(this.worldHandles?.interactiveProps.map((p) => p.mesh) || []),
+    ];
+    const hits = this.raycaster.intersectObjects(targets, true);
+    const charHitId = hits.length > 0 ? this.findCharacterId(hits[0].object) : null;
+    const propHitId = hits.length > 0 ? this.findPropId(hits[0].object) : null;
+
+    this.hoveredCharacterId = charHitId;
+    this.renderer.domElement.style.cursor = charHitId || propHitId ? 'pointer' : 'grab';
+  };
+
+  private handlePointerUp = (ev: PointerEvent) => {
+    if (this.destroyed || this.manualStep) return;
+    const dx = ev.clientX - this.pointerDownPos.x;
+    const dy = ev.clientY - this.pointerDownPos.y;
+    if (dx * dx + dy * dy > 36) return; // Dragged to orbit; do not treat as tap
+
+    this.updatePointerNdc(ev);
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+
+    const charHits = this.raycaster.intersectObjects(
+      this.characterRigs.map((r) => r.body),
+      true
+    );
+    if (charHits.length > 0) {
+      const charId = this.findCharacterId(charHits[0].object);
+      if (charId) {
+        this.triggerCharacterById(charId);
+        return;
+      }
+    }
+
+    if (this.worldHandles && this.worldHandles.interactiveProps.length > 0) {
+      const propHits = this.raycaster.intersectObjects(
+        this.worldHandles.interactiveProps.map((p) => p.mesh),
+        true
+      );
+      if (propHits.length > 0) {
+        const propId = this.findPropId(propHits[0].object);
+        const prop = this.worldHandles.interactiveProps.find((p) => p.id === propId);
+        if (prop) {
+          const message = prop.onTap();
+          prop.mesh.getWorldPosition(_worldPosTmp);
+          this.spawnBurst(_worldPosTmp, [0xfef08a, 0x38bdf8, 0xf472b6, 0x4ade80]);
+          this.onInteractCallback?.({
+            kind: 'prop',
+            id: prop.id,
+            name: prop.label,
+            propKind: prop.kind,
+            message,
+          });
+        }
+      }
+    }
+  };
+
+  public spawnBurst(origin: THREE.Vector3, palette = [0xfde047, 0xf472b6, 0x38bdf8, 0x4ade80]) {
+    for (let i = 0; i < 16; i++) {
+      if (this.burstParticles.length >= MAX_BURST_PARTICLES) {
+        this.burstParticles.shift();
+      }
+      const theta = Math.random() * Math.PI * 2;
+      const speed = 1.6 + Math.random() * 2.4;
+      this.burstParticles.push({
+        pos: origin.clone().add(new THREE.Vector3(0, 0.2, 0)),
+        vel: new THREE.Vector3(
+          Math.cos(theta) * speed,
+          2.2 + Math.random() * 2.4,
+          Math.sin(theta) * speed
+        ),
+        life: 0.85,
+        maxLife: 0.85,
+        scale: 0.85 + Math.random() * 0.65,
+        color: new THREE.Color(palette[i % palette.length]),
+      });
+    }
+  }
+
+  public triggerCharacterById(id: string) {
+    const rig = this.characterRigs.find((r) => r.id === id);
+    if (!rig) return;
+    triggerCharacterReaction(rig);
+    rig.root.getWorldPosition(_worldPosTmp);
+    _worldPosTmp.y += rig.baseFloatY + 1.35;
+    this.spawnBurst(_worldPosTmp);
+    const greetings: Record<string, string> = {
+      panda: 'Pip Panda: "Yay! Let\'s count & play together!"',
+      elephant: 'Milo Elephant: "Toot-toot! Happy dance time!"',
+      star: 'Sunny Star: "Twinkle! You found a golden wish!"',
+      submarine: 'Rainbow Sub: "Splash! Look at all the glowing bubbles!"',
+      bus: 'Happy Bus: "Beep beep! All aboard!"',
+      boat: 'Explorer Boat: "Row, row, row along the stream!"',
+    };
+    this.onInteractCallback?.({
+      kind: 'character',
+      id: rig.id,
+      name: rig.name,
+      message: greetings[rig.kind] || `${rig.name}: "Hooray!"`,
+    });
+  }
+
+  public triggerCelebration() {
+    for (const rig of this.characterRigs) {
+      triggerCharacterReaction(rig, 'jump');
+      rig.root.getWorldPosition(_worldPosTmp);
+      _worldPosTmp.y += rig.baseFloatY + 1.4;
+      this.spawnBurst(_worldPosTmp);
+    }
+    this.onInteractCallback?.({
+      kind: 'celebrate',
+      id: 'celebrate',
+      name: 'KikiMooTv Cast',
+      message: 'Sparkle Celebration! Everyone is dancing!',
+    });
+  }
+
+  public resetCamera() {
+    this.manualOrbitActive = false;
+  }
+
+  public setAtmosphere(timeOfDay: TimeOfDay) {
+    const palette = getAtmospherePalette(timeOfDay, this.currentWorldTheme);
     this.scene.fog = new THREE.FogExp2(palette.fogColor, palette.fogDensity);
     this.scene.background = new THREE.Color(palette.fogColor);
 
@@ -237,9 +430,19 @@ export class NurseryStageController {
     this.rimLight.intensity = palette.rimIntensity;
 
     if (this.skyTexture) this.skyTexture.dispose();
-    this.skyTexture = createSkyGradientTexture(timeOfDay);
+    this.skyTexture = createSkyGradientTexture(timeOfDay, this.currentWorldTheme);
     this.skyMat.map = this.skyTexture;
     this.skyMat.needsUpdate = true;
+  }
+
+  public loadScene(
+    worldTheme: WorldTheme,
+    timeOfDay: TimeOfDay,
+    characters: RhymeCharacter[]
+  ) {
+    this.elapsed = 0;
+    this.currentWorldTheme = worldTheme;
+    this.setAtmosphere(timeOfDay);
 
     if (this.worldHandles) {
       this.scene.remove(this.worldHandles.group);
@@ -259,7 +462,7 @@ export class NurseryStageController {
       let z = 0;
       let rotY = 0;
 
-      if (char.kind === 'bus') {
+      if (char.kind === 'bus' || char.kind === 'submarine') {
         x = 0;
         z = -0.35;
         rotY = 0.25;
@@ -281,12 +484,14 @@ export class NurseryStageController {
         rotY = idx === 0 ? 0.25 : -0.25;
       } else {
         const hasVehicleOrStar = characters.some(
-          (c) => c.kind === 'bus' || c.kind === 'boat' || c.kind === 'star'
+          (c) => c.kind === 'bus' || c.kind === 'boat' || c.kind === 'star' || c.kind === 'submarine'
         );
         if (hasVehicleOrStar) {
           const nonVehicleIdx = characters
             .slice(0, idx)
-            .filter((c) => c.kind !== 'bus' && c.kind !== 'boat' && c.kind !== 'star').length;
+            .filter(
+              (c) => c.kind !== 'bus' && c.kind !== 'boat' && c.kind !== 'star' && c.kind !== 'submarine'
+            ).length;
           x = (nonVehicleIdx === 0 ? -2.75 : 2.75) * spreadScale;
           z = 0.75;
           rotY = nonVehicleIdx === 0 ? 0.38 : -0.38;
@@ -300,6 +505,7 @@ export class NurseryStageController {
 
       const rig = createCharacterRig(
         char.id,
+        char.name,
         char.kind,
         char.accentColor,
         new THREE.Vector3(x, 0, z),
@@ -378,8 +584,11 @@ export class NurseryStageController {
 
     const beatHz = this.state.tempoBpm / 60;
     for (let i = 0; i < this.characterRigs.length; i++) {
+      const rig = this.characterRigs[i];
+      const targetHover = this.hoveredCharacterId === rig.id ? 1 : 0;
+      rig.hoverBoost = THREE.MathUtils.damp(rig.hoverBoost, targetHover, 10, dt);
       animateCharacterRig(
-        this.characterRigs[i],
+        rig,
         this.state.choreography,
         this.elapsed,
         beatHz,
@@ -387,6 +596,33 @@ export class NurseryStageController {
         this.state.isPlaying,
         dt
       );
+    }
+
+    // Step 3D interactive sparkle burst particles
+    for (let i = this.burstParticles.length - 1; i >= 0; i--) {
+      const p = this.burstParticles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        this.burstParticles.splice(i, 1);
+        continue;
+      }
+      p.vel.y -= 5.4 * dt;
+      p.pos.addScaledVector(p.vel, dt);
+    }
+    this.burstMesh.count = this.burstParticles.length;
+    for (let i = 0; i < this.burstParticles.length; i++) {
+      const p = this.burstParticles[i];
+      const ratio = Math.max(0, p.life / p.maxLife);
+      _dummyParticle.position.copy(p.pos);
+      _dummyParticle.rotation.set(this.elapsed * 5 + i, this.elapsed * 4, 0);
+      _dummyParticle.scale.setScalar(p.scale * ratio);
+      _dummyParticle.updateMatrix();
+      this.burstMesh.setMatrixAt(i, _dummyParticle.matrix);
+      this.burstMesh.setColorAt(i, p.color);
+    }
+    if (this.burstParticles.length > 0) {
+      this.burstMesh.instanceMatrix.needsUpdate = true;
+      if (this.burstMesh.instanceColor) this.burstMesh.instanceColor.needsUpdate = true;
     }
 
     if (!this.manualOrbitActive) {
@@ -467,10 +703,15 @@ export class NurseryStageController {
     window.clearTimeout(this.frameId);
     if (!this.manualStep) {
       window.removeEventListener('resize', this.handleResize);
+      this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
+      this.renderer.domElement.removeEventListener('pointermove', this.handlePointerMove);
+      this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp);
     }
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
+    this.burstMesh.geometry.dispose();
+    (this.burstMesh.material as THREE.Material).dispose();
     this.clearCharacters();
     if (this.worldHandles) {
       this.worldHandles.dispose();

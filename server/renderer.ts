@@ -1,8 +1,11 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { KidsScript } from './types.ts';
+import type { KidsScript, ProductionJob } from './types.ts';
+import { jobToStage3DProject } from '../src/engine3d/types.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -11,6 +14,7 @@ const RENDERS_DIR = path.resolve(DATA_DIR, 'renders');
 const RENDERS_TMP_DIR = path.resolve(DATA_DIR, 'renders_tmp');
 
 const SAFE_JOB_RE = /^job_[a-f0-9]{6,20}$/;
+const FPS = 30;
 
 export function getFfmpegExecutable(): string {
   const configured = process.env.FFMPEG_PATH?.trim();
@@ -78,7 +82,7 @@ function buildOmniTimecodePrompt(script: KidsScript): { prompt: string; duration
 }
 
 async function tryRenderWithGeminiOmni(
-  jobId: string,
+  _jobId: string,
   script: KidsScript,
   rawOutPath: string,
 ): Promise<boolean> {
@@ -97,7 +101,9 @@ async function tryRenderWithGeminiOmni(
 
   const { prompt, durationSec } = buildOmniTimecodePrompt(script);
 
-  const interaction = await (ai.interactions as any).create({
+  const interaction = await (ai.interactions as unknown as {
+    create: (arg: Record<string, unknown>) => Promise<{ output_video?: { data?: string; uri?: string } }>;
+  }).create({
     model: 'gemini-omni-1.2-flash',
     input: [{ type: 'text', text: prompt }],
     response_format: {
@@ -136,31 +142,121 @@ async function tryRenderWithGeminiOmni(
   return false;
 }
 
-function synthesizeSimpleKidsMelodyWav(wavPath: string, durationSec: number, bpm = 120): void {
-  const sampleRate = 22050;
-  const totalSamples = Math.max(sampleRate, Math.round(sampleRate * durationSec));
-  const beatSec = 60 / Math.max(60, Math.min(160, bpm));
-  const notes = [523.25, 587.33, 659.25, 783.99, 880.0, 783.99, 659.25, 523.25];
-  const samples = new Float32Array(totalSamples);
+const NURSERY_MELODIES: Record<string, Array<{ midi: number; beats: number; bass?: number }>> = {
+  twinkle: [
+    { midi: 60, beats: 1, bass: 48 },
+    { midi: 60, beats: 1 },
+    { midi: 67, beats: 1, bass: 55 },
+    { midi: 67, beats: 1 },
+    { midi: 69, beats: 1, bass: 53 },
+    { midi: 69, beats: 1 },
+    { midi: 67, beats: 2, bass: 48 },
+    { midi: 65, beats: 1, bass: 53 },
+    { midi: 65, beats: 1 },
+    { midi: 64, beats: 1, bass: 48 },
+    { midi: 64, beats: 1 },
+    { midi: 62, beats: 1, bass: 55 },
+    { midi: 62, beats: 1 },
+    { midi: 60, beats: 2, bass: 48 },
+  ],
+  bus: [
+    { midi: 60, beats: 0.5, bass: 48 },
+    { midi: 65, beats: 1, bass: 53 },
+    { midi: 65, beats: 0.5 },
+    { midi: 65, beats: 0.5 },
+    { midi: 65, beats: 1 },
+    { midi: 69, beats: 1, bass: 53 },
+    { midi: 72, beats: 1 },
+    { midi: 69, beats: 1 },
+    { midi: 65, beats: 1.5, bass: 53 },
+    { midi: 67, beats: 1, bass: 48 },
+    { midi: 64, beats: 1 },
+    { midi: 60, beats: 1.5 },
+  ],
+  farm: [
+    { midi: 67, beats: 1, bass: 55 },
+    { midi: 67, beats: 1 },
+    { midi: 67, beats: 1 },
+    { midi: 62, beats: 1, bass: 50 },
+    { midi: 64, beats: 1, bass: 48 },
+    { midi: 64, beats: 1 },
+    { midi: 62, beats: 2, bass: 55 },
+    { midi: 71, beats: 1, bass: 55 },
+    { midi: 71, beats: 1 },
+    { midi: 69, beats: 1, bass: 50 },
+    { midi: 69, beats: 1 },
+    { midi: 67, beats: 2, bass: 55 },
+  ],
+  boat: [
+    { midi: 60, beats: 1.5, bass: 48 },
+    { midi: 60, beats: 1.5 },
+    { midi: 60, beats: 1, bass: 48 },
+    { midi: 62, beats: 0.5 },
+    { midi: 64, beats: 1.5 },
+    { midi: 64, beats: 1, bass: 55 },
+    { midi: 62, beats: 0.5 },
+    { midi: 64, beats: 1 },
+    { midi: 65, beats: 0.5 },
+    { midi: 67, beats: 3, bass: 48 },
+  ],
+};
 
-  let t = 0;
-  let idx = 0;
+function midiToFreq(midi: number): number {
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+function synthesizeMarimbaMelodyWav(
+  wavPath: string,
+  durationSec: number,
+  preset = 'twinkle',
+  bpm = 110,
+): void {
+  const sampleRate = 24000;
+  const totalSamples = Math.max(sampleRate * 2, Math.floor(sampleRate * durationSec));
+  const samples = new Float32Array(totalSamples);
+  const melody = NURSERY_MELODIES[preset] || NURSERY_MELODIES.twinkle;
+  const secPerBeat = 60 / Math.max(84, Math.min(130, bpm));
+
+  let t = 0.04;
+  let noteIdx = 0;
   while (t < durationSec) {
-    const freq = notes[idx % notes.length];
-    const startI = Math.floor(t * sampleRate);
-    const noteLen = Math.floor(beatSec * 0.88 * sampleRate);
-    for (let j = 0; j < noteLen; j += 1) {
-      const pos = startI + j;
-      if (pos >= totalSamples) break;
-      const lt = j / sampleRate;
-      const env = Math.exp(-lt * 4.5) * Math.min(1, lt / 0.015);
-      const val =
-        0.55 * Math.sin(2 * Math.PI * freq * lt) +
-        0.22 * Math.sin(2 * Math.PI * freq * 2 * lt);
-      samples[pos] += val * env * 0.35;
+    const note = melody[noteIdx % melody.length];
+    const dur = note.beats * secPerBeat;
+
+    if (note.midi > 0) {
+      const freq = midiToFreq(note.midi);
+      const maxDur = Math.min(dur * 1.15, 0.85);
+      const startSample = Math.floor(t * sampleRate);
+      const endSample = Math.min(totalSamples, startSample + Math.floor(maxDur * sampleRate));
+      for (let s = startSample; s < endSample; s += 1) {
+        const dt = (s - startSample) / sampleRate;
+        const attack = Math.min(1, dt / 0.015);
+        const decay1 = Math.exp((-dt * 5.2) / maxDur);
+        const decay2 = Math.exp(-dt * 18);
+        const fund = Math.sin(2 * Math.PI * freq * dt) * 0.3 * attack * decay1;
+        const triPhase = (dt * freq * 2) % 1;
+        const tri = (4 * Math.abs(triPhase - 0.5) - 1) * 0.09 * attack * decay2;
+        samples[s] += fund + tri;
+      }
     }
-    t += beatSec;
-    idx += 1;
+
+    if (note.bass) {
+      const bFreq = midiToFreq(note.bass);
+      const bMax = Math.min(dur * 1.35, 1.1);
+      const startSample = Math.floor(t * sampleRate);
+      const endSample = Math.min(totalSamples, startSample + Math.floor(bMax * sampleRate));
+      for (let s = startSample; s < endSample; s += 1) {
+        const dt = (s - startSample) / sampleRate;
+        const attack = Math.min(1, dt / 0.03);
+        const decay = Math.exp((-dt * 3.8) / bMax);
+        const triPhase = (dt * bFreq) % 1;
+        const tri = (4 * Math.abs(triPhase - 0.5) - 1) * 0.22 * attack * decay;
+        samples[s] += tri;
+      }
+    }
+
+    t += dur;
+    noteIdx += 1;
   }
 
   const pcmBytes = totalSamples * 2;
@@ -180,59 +276,410 @@ function synthesizeSimpleKidsMelodyWav(wavPath: string, durationSec: number, bpm
   buf.writeUInt32LE(pcmBytes, 40);
 
   for (let i = 0; i < totalSamples; i += 1) {
-    const clamped = Math.max(-0.95, Math.min(0.95, samples[i]));
+    const clamped = Math.max(-0.92, Math.min(0.92, samples[i]));
     buf.writeInt16LE(Math.round(clamped * 32767), 44 + i * 2);
   }
   fs.writeFileSync(wavPath, buf);
 }
 
-async function tryRenderLocalStorybookMp4(
+function findChromiumExecutable(): string | null {
+  const fromEnv = process.env.CHROME_PATH?.trim() || process.env.PUPPETEER_EXECUTABLE_PATH?.trim();
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+          'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+          'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+          'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+        ]
+      : process.platform === 'darwin'
+        ? [
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+          ]
+        : [
+            '/usr/bin/google-chrome',
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser',
+            '/usr/bin/microsoft-edge',
+          ];
+
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return null;
+}
+
+function startStaticDistServer(distDir: string): Promise<{ server: http.Server; port: number }> {
+  const mime: Record<string, string> = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.json': 'application/json',
+  };
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url || '/').split('?')[0];
+      const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+      let filePath = path.join(distDir, rel);
+      if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        filePath = path.join(distDir, 'index.html');
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { 'Content-Type': mime[ext] || 'application/octet-stream' });
+      fs.createReadStream(filePath).pipe(res);
+    });
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as { port: number };
+      resolve({ server, port: addr.port });
+    });
+  });
+}
+
+class CdpSession {
+  private ws: WebSocket;
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as {
+        id?: number;
+        result?: unknown;
+        error?: { message?: string };
+      };
+      if (typeof msg.id === 'number') {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          if (msg.error) entry.reject(new Error(msg.error.message || 'CDP error'));
+          else entry.resolve(msg.result);
+        }
+      }
+    });
+  }
+
+  static async connect(wsUrl: string): Promise<CdpSession> {
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener('open', () => resolve(), { once: true });
+      ws.addEventListener('error', () => reject(new Error('Failed to connect CDP WebSocket.')), { once: true });
+    });
+    return new CdpSession(ws);
+  }
+
+  send<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, {
+        resolve: (v) => resolve(v as T),
+        reject,
+      });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async eval<T = unknown>(expression: string): Promise<T> {
+    const res = await this.send<{
+      result?: { value?: T };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(
+        res.exceptionDetails.exception?.description ||
+          res.exceptionDetails.text ||
+          'Browser evaluation failed',
+      );
+    }
+    return res.result?.value as T;
+  }
+
+  close() {
+    try {
+      this.ws.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function resolveStageUrl(): Promise<{ url: string; closeServer: () => void }> {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (fs.existsSync(path.join(distDir, 'index.html'))) {
+    const srv = await startStaticDistServer(distDir);
+    return {
+      url: `http://127.0.0.1:${srv.port}/?render3d=1`,
+      closeServer: () => srv.server.close(),
+    };
+  }
+
+  const localPort = Number(process.env.PORT || 3000);
+  const localUrl = `http://127.0.0.1:${localPort}/?render3d=1`;
+  return {
+    url: localUrl,
+    closeServer: () => {},
+  };
+}
+
+async function openHeadlessStageDriver(): Promise<{
+  evalFn: <T = unknown>(expr: string) => Promise<T>;
+  close: () => Promise<void>;
+}> {
+  const { url, closeServer } = await resolveStageUrl();
+
+  const chromeExe = findChromiumExecutable();
+  if (!chromeExe) {
+    closeServer();
+    throw new Error(
+      'No Chromium/Chrome/Edge browser found for 3D WebGL rendering. Use the Interactive 3D Stage in Studio and click "Save 3D Video to Job", or set CHROME_PATH.',
+    );
+  }
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimoo-cdp-'));
+  const proc = spawn(
+    chromeExe,
+    [
+      '--headless=new',
+      '--remote-debugging-port=0',
+      `--user-data-dir=${userDataDir}`,
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
+      '--enable-webgl',
+      '--ignore-gpu-blocklist',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--window-size=1080,1920',
+      '--no-sandbox',
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'ignore', 'pipe'] },
+  );
+
+  let wsEndpoint = '';
+  const stderrChunks: string[] = [];
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('Timed out starting headless 3D browser.')), 15_000);
+    proc.stderr?.on('data', (chunk) => {
+      const txt = chunk.toString();
+      stderrChunks.push(txt);
+      const match = txt.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (match) {
+        wsEndpoint = match[1];
+        clearTimeout(timeout);
+        resolve();
+      }
+    });
+    proc.on('exit', (code) => {
+      clearTimeout(timeout);
+      if (!wsEndpoint) {
+        reject(new Error(`Headless 3D browser exited (${code}): ${stderrChunks.join('').slice(-400)}`));
+      }
+    });
+  });
+
+  const parsedEp = new URL(wsEndpoint);
+  const targetsRes = await fetch(`http://127.0.0.1:${parsedEp.port}/json/list`);
+  const targets = (await targetsRes.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+  const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+  if (!pageTarget?.webSocketDebuggerUrl) {
+    proc.kill();
+    closeServer();
+    throw new Error('Could not find CDP page target.');
+  }
+
+  const cdp = await CdpSession.connect(pageTarget.webSocketDebuggerUrl);
+  await cdp.send('Page.enable');
+  await cdp.send('Runtime.enable');
+  await cdp.send('Page.navigate', { url });
+
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < 25_000) {
+    const ready = await cdp.eval<boolean>('Boolean(window.__KIKIMOOTV_STAGE__ && window.__KIKIMOOTV_STAGE__.ready)');
+    if (ready) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  const isReady = await cdp.eval<boolean>('Boolean(window.__KIKIMOOTV_STAGE__ && window.__KIKIMOOTV_STAGE__.ready)');
+  if (!isReady) {
+    cdp.close();
+    proc.kill();
+    closeServer();
+    throw new Error('Three.js 3D Stage did not initialize in headless browser (run `npm run build` first).');
+  }
+
+  return {
+    evalFn: <T = unknown>(expr: string) => cdp.eval<T>(expr),
+    close: async () => {
+      cdp.close();
+      proc.kill();
+      closeServer();
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function tryRenderThreeJs3DMp4(
   jobId: string,
   script: KidsScript,
   finalOutPath: string,
+  jobContext?: ProductionJob,
 ): Promise<void> {
   const ffmpeg = getFfmpegExecutable();
-  const duration = Math.max(12, Math.min(36, Math.round(script.total_target_seconds || 16)));
-  const wavPath = path.resolve(RENDERS_TMP_DIR, `${jobId}_melody.wav`);
-
-  synthesizeSimpleKidsMelodyWav(wavPath, duration, script.bpm || 118);
-
-  const safeTitle = (script.title_working || 'KikiMooTv Kids Short')
-    .replace(/[^a-zA-Z0-9 !?,.-]/g, '')
-    .slice(0, 42);
-  const safeCaption = (script.hook_line || script.moral_or_learning_goal || 'Learn & Sing Along!')
-    .replace(/[^a-zA-Z0-9 !?,.-]/g, '')
-    .slice(0, 48);
-
-  // Pure FFmpeg animated 9:16 pastel gradient + drawtext fallback (requires zero Python libs)
-  const paletteByFormat: Record<string, string> = {
-    nursery_rhyme: '#BAE6FD',
-    moral_story: '#FDE68A',
-    interactive_quiz: '#A7F3D0',
-    bedtime_lullaby: '#DDD6FE',
+  const fakeJob: ProductionJob = jobContext ?? {
+    job_id: jobId,
+    source_video_id: jobId,
+    source_title: script.title_working,
+    status: 'awaiting_flow_render',
+    brief: null,
+    script,
+    flow_pack_dir: null,
+    flow_renders_received: 0,
+    qa_report: null,
+    publish_metadata: null,
+    youtube_video_id: null,
+    scheduled_publish_at: null,
+    published_at: null,
+    error_message: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
   };
-  const bgHex = paletteByFormat[script.content_format] ?? '#BAE6FD';
 
-  const filter = [
-    `color=c=${bgHex}:s=1080x1920:r=30:d=${duration}`,
-    `drawbox=x=60:y=90:w=520:h=80:color=white@0.92:t=fill`,
-    `drawbox=x=60:y=1480:w=960:h=260:color=white@0.92:t=fill`,
-    `drawtext=text='KikiMooTv':x=95:y=114:fontsize=38:fontcolor=0x0f172a`,
-    `drawtext=text='${safeTitle}':x=(w-text_w)/2:y=320:fontsize=52:fontcolor=0x0f172a`,
-    `drawtext=text='${safeCaption}':x=(w-text_w)/2:y=1585:fontsize=40:fontcolor=0x0f172a`,
-  ].join(',');
+  const project = jobToStage3DProject(fakeJob);
+  let cursor = 0;
+  const verseTimings = project.verses.map((v) => {
+    const startSec = cursor;
+    cursor += v.durationSec;
+    return { ...v, startSec, endSec: cursor, actualDur: v.durationSec };
+  });
+  const totalDur = Math.max(4, cursor);
 
+  const bgmWav = path.resolve(RENDERS_TMP_DIR, `${jobId}_3d_bgm.wav`);
+  synthesizeMarimbaMelodyWav(bgmWav, totalDur + 0.3, project.melodyPreset, project.tempoBpm);
+
+  const driver = await openHeadlessStageDriver();
+  try {
+    await driver.evalFn(`window.__KIKIMOOTV_STAGE__.loadProject(${JSON.stringify(project)})`);
+
+    const ff = spawn(ffmpeg, [
+      '-y',
+      '-f', 'image2pipe',
+      '-vcodec', 'mjpeg',
+      '-r', String(FPS),
+      '-i', 'pipe:0',
+      '-i', bgmWav,
+      '-filter_complex', '[1:a]volume=0.85[aout]',
+      '-map', '0:v',
+      '-map', '[aout]',
+      '-c:v', 'libx264',
+      '-pix_fmt', 'yuv420p',
+      '-preset', 'medium',
+      '-crf', '21',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-t', totalDur.toFixed(3),
+      '-movflags', '+faststart',
+      finalOutPath,
+    ]);
+
+    let ffStderr = '';
+    ff.stderr?.on('data', (c) => {
+      ffStderr += c.toString();
+    });
+
+    const ffDone = new Promise<void>((resolve, reject) => {
+      ff.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`ffmpeg 3D pipe exited ${code}: ${ffStderr.slice(-500)}`));
+      });
+      ff.on('error', reject);
+    });
+
+    const dt = 1 / FPS;
+    const totalFrames = Math.ceil(totalDur * FPS);
+    for (let f = 0; f < totalFrames; f += 1) {
+      const elapsedSec = f * dt;
+      const activeVerse =
+        verseTimings.find((v) => elapsedSec >= v.startSec && elapsedSec < v.endSec) ||
+        verseTimings[verseTimings.length - 1];
+      const verseProgress = Math.min(
+        1,
+        Math.max(0, (elapsedSec - activeVerse.startSec) / activeVerse.actualDur),
+      );
+
+      const stateArg = JSON.stringify({
+        isPlaying: true,
+        choreography: activeVerse.choreography,
+        cameraPreset: 'auto',
+        verseCameraPreset: activeVerse.cameraPreset,
+        tempoBpm: project.tempoBpm,
+      });
+      const overlayArg = JSON.stringify({
+        title: project.title,
+        lyric: activeVerse.lyric,
+        showSubtitles: true,
+        elapsedSec,
+        verseProgress,
+      });
+
+      const dataUrl = await driver.evalFn<string>(
+        `window.__KIKIMOOTV_STAGE__.renderFrame(${dt}, ${stateArg}, ${overlayArg})`,
+      );
+      const base64 = dataUrl.split(',')[1];
+      const frameBuf = Buffer.from(base64, 'base64');
+      if (!ff.stdin!.write(frameBuf)) {
+        await new Promise<void>((r) => ff.stdin!.once('drain', () => r()));
+      }
+    }
+    ff.stdin!.end();
+    await ffDone;
+  } finally {
+    await driver.close();
+    if (fs.existsSync(bgmWav)) fs.unlinkSync(bgmWav);
+  }
+}
+
+export async function transcodeUploadedVideoToMp4(
+  jobId: string,
+  inputBuffer: Buffer,
+  isWebm: boolean,
+): Promise<string> {
+  if (!SAFE_JOB_RE.test(jobId)) {
+    throw new Error('Invalid job ID for video save.');
+  }
+  fs.mkdirSync(RENDERS_DIR, { recursive: true });
+  fs.mkdirSync(RENDERS_TMP_DIR, { recursive: true });
+
+  const finalOutPath = path.resolve(RENDERS_DIR, `${jobId}.mp4`);
+  if (!isWebm) {
+    fs.writeFileSync(finalOutPath, inputBuffer);
+    pruneOldRenders(40);
+    return path.relative(process.cwd(), finalOutPath);
+  }
+
+  const tmpWebm = path.resolve(RENDERS_TMP_DIR, `${jobId}_upload.webm`);
+  fs.writeFileSync(tmpWebm, inputBuffer);
+  const ffmpeg = getFfmpegExecutable();
   try {
     await execFileAsync(
       ffmpeg,
       [
         '-y',
-        '-f',
-        'lavfi',
         '-i',
-        filter,
-        '-i',
-        wavPath,
+        tmpWebm,
+        '-vf',
+        'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1',
+        '-r',
+        '30',
         '-c:v',
         'libx264',
         '-pix_fmt',
@@ -245,46 +692,16 @@ async function tryRenderLocalStorybookMp4(
         'aac',
         '-b:a',
         '128k',
-        '-shortest',
         '-movflags',
         '+faststart',
         finalOutPath,
       ],
       { timeout: 120_000 },
     );
-  } catch {
-    // Minimal drawtext-free fallback in case ffmpeg build lacks libfreetype
-    await execFileAsync(
-      ffmpeg,
-      [
-        '-y',
-        '-f',
-        'lavfi',
-        '-i',
-        `color=c=${bgHex}:s=1080x1920:r=30:d=${duration},drawbox=x=60:y=1480:w=960:h=260:color=white@0.92:t=fill`,
-        '-i',
-        wavPath,
-        '-c:v',
-        'libx264',
-        '-pix_fmt',
-        'yuv420p',
-        '-preset',
-        'fast',
-        '-crf',
-        '21',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
-        '-shortest',
-        '-movflags',
-        '+faststart',
-        finalOutPath,
-      ],
-      { timeout: 120_000 },
-    );
+    pruneOldRenders(40);
+    return path.relative(process.cwd(), finalOutPath);
   } finally {
-    if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
+    if (fs.existsSync(tmpWebm)) fs.unlinkSync(tmpWebm);
   }
 }
 
@@ -314,10 +731,11 @@ export function pruneOldRenders(maxKeep = 40): void {
 export async function renderShortVideo(
   jobId: string,
   script: KidsScript,
+  jobContext?: ProductionJob,
 ): Promise<{
   videoPath: string;
   srtPath: string;
-  engineUsed: 'gemini_omni' | 'local_storybook';
+  engineUsed: 'gemini_omni' | 'threejs_3d';
   warning?: string;
 }> {
   if (!SAFE_JOB_RE.test(jobId)) {
@@ -335,17 +753,18 @@ export async function renderShortVideo(
   let omniOk = false;
   let omniWarning: string | undefined;
 
-  try {
-    omniOk = await tryRenderWithGeminiOmni(jobId, script, rawOmniPath);
-  } catch (err) {
-    omniWarning = `Gemini Omni fallback to local renderer: ${
-      err instanceof Error ? err.message : 'Omni request failed'
-    }`;
+  if (process.env.GEMINI_API_KEY?.trim()) {
+    try {
+      omniOk = await tryRenderWithGeminiOmni(jobId, script, rawOmniPath);
+    } catch (err) {
+      omniWarning = `Gemini Omni fallback to Three.js 3D Stage renderer: ${
+        err instanceof Error ? err.message : 'Omni request failed'
+      }`;
+    }
   }
 
   try {
     if (omniOk && fs.existsSync(rawOmniPath)) {
-      // Normalize Omni output to exact 1080x1920 30fps H.264 + AAC
       await execFileAsync(
         ffmpeg,
         [
@@ -383,12 +802,12 @@ export async function renderShortVideo(
       };
     }
 
-    await tryRenderLocalStorybookMp4(jobId, script, finalOutPath);
+    await tryRenderThreeJs3DMp4(jobId, script, finalOutPath, jobContext);
     pruneOldRenders(40);
     return {
       videoPath: path.relative(process.cwd(), finalOutPath),
       srtPath,
-      engineUsed: 'local_storybook',
+      engineUsed: 'threejs_3d',
       warning: omniWarning,
     };
   } finally {

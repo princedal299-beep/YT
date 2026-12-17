@@ -69,7 +69,7 @@ function createMockEnv(overrides = {}) {
     async flush() {
       await Promise.all(pendingWaitUntil.splice(0));
     },
-    passThroughOnException() {},
+    passThroughOnException() { },
   };
   const call = (path, init = {}, ip = '10.0.0.10') => {
     const headers = new Headers(init.headers || {});
@@ -439,34 +439,34 @@ test('video 429 does not block script production or lock out panel', async () =>
     if (u.includes(':generateContent')) {
       const text = JSON.stringify(init?.body || '').includes('brief')
         ? JSON.stringify({
-            hook_pattern_0_3s: 'Wave!',
-            core_educational_theme: 'Counting',
-            emotional_tone: 'happy',
-            bpm_suggestion: 120,
-            color_palette: ['#fff'],
-            pacing_beats: ['a'],
-            trending_keywords: ['kids'],
-            originality_notes: 'original',
-          })
+          hook_pattern_0_3s: 'Wave!',
+          core_educational_theme: 'Counting',
+          emotional_tone: 'happy',
+          bpm_suggestion: 120,
+          color_palette: ['#fff'],
+          pacing_beats: ['a'],
+          trending_keywords: ['kids'],
+          originality_notes: 'original',
+        })
         : JSON.stringify({
-            title_working: 'Happy Rainbow Song',
-            hook_line: 'Sing!',
-            moral_or_learning_goal: 'Learn colors',
-            music_prompt: 'bright',
-            bpm: 120,
-            scenes: [
-              {
-                scene_index: 1,
-                duration_seconds: 4,
-                narration_or_lyric: 'Red and blue',
-                caption_text: 'Red!',
-                character_ids: ['kiki'],
-                camera_motion: 'zoom',
-                fresh_visual_focus: 'rainbow',
-                visual_prompt: 'rainbow bridge',
-              },
-            ],
-          });
+          title_working: 'Happy Rainbow Song',
+          hook_line: 'Sing!',
+          moral_or_learning_goal: 'Learn colors',
+          music_prompt: 'bright',
+          bpm: 120,
+          scenes: [
+            {
+              scene_index: 1,
+              duration_seconds: 4,
+              narration_or_lyric: 'Red and blue',
+              caption_text: 'Red!',
+              character_ids: ['kiki'],
+              camera_motion: 'zoom',
+              fresh_visual_focus: 'rainbow',
+              visual_prompt: 'rainbow bridge',
+            },
+          ],
+        });
       return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), { status: 200 });
     }
     return new Response('{}', { status: 404 });
@@ -563,34 +563,34 @@ test('auto-discovers live Gemini models when preset model IDs return 404', async
     if (u.includes('gemini-live-discovered-flash:generateContent')) {
       const text = JSON.stringify(init?.body || '').includes('brief')
         ? JSON.stringify({
-            hook_pattern_0_3s: 'Wave!',
-            core_educational_theme: 'Counting',
-            emotional_tone: 'happy',
-            bpm_suggestion: 120,
-            color_palette: ['#fff'],
-            pacing_beats: ['a'],
-            trending_keywords: ['kids'],
-            originality_notes: 'original',
-          })
+          hook_pattern_0_3s: 'Wave!',
+          core_educational_theme: 'Counting',
+          emotional_tone: 'happy',
+          bpm_suggestion: 120,
+          color_palette: ['#fff'],
+          pacing_beats: ['a'],
+          trending_keywords: ['kids'],
+          originality_notes: 'original',
+        })
         : JSON.stringify({
-            title_working: 'Auto Discovered Short',
-            hook_line: 'Sing!',
-            moral_or_learning_goal: 'Learn ABC',
-            music_prompt: 'bright',
-            bpm: 120,
-            scenes: [
-              {
-                scene_index: 1,
-                duration_seconds: 4,
-                narration_or_lyric: 'A B C',
-                caption_text: 'ABC!',
-                character_ids: ['kiki'],
-                camera_motion: 'zoom',
-                fresh_visual_focus: 'abc blocks',
-                visual_prompt: 'blocks',
-              },
-            ],
-          });
+          title_working: 'Auto Discovered Short',
+          hook_line: 'Sing!',
+          moral_or_learning_goal: 'Learn ABC',
+          music_prompt: 'bright',
+          bpm: 120,
+          scenes: [
+            {
+              scene_index: 1,
+              duration_seconds: 4,
+              narration_or_lyric: 'A B C',
+              caption_text: 'ABC!',
+              character_ids: ['kiki'],
+              camera_motion: 'zoom',
+              fresh_visual_focus: 'abc blocks',
+              visual_prompt: 'blocks',
+            },
+          ],
+        });
       return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), { status: 200 });
     }
     if (u.includes(':generateContent')) {
@@ -628,23 +628,23 @@ test('OpenRouter fallback + /api/cron/pending-jobs -> /api/cron/upload-render au
       const prompt = String(init?.body || '');
       const content = prompt.includes('brief')
         ? JSON.stringify({
-            hook_pattern_0_3s: 'Wave!',
-            core_educational_theme: 'Counting 1-5',
-            emotional_tone: 'happy',
-            bpm_suggestion: 120,
-            color_palette: ['#fff'],
-            pacing_beats: ['intro'],
-            trending_keywords: ['kids'],
-            originality_notes: 'original',
-          })
+          hook_pattern_0_3s: 'Wave!',
+          core_educational_theme: 'Counting 1-5',
+          emotional_tone: 'happy',
+          bpm_suggestion: 120,
+          color_palette: ['#fff'],
+          pacing_beats: ['intro'],
+          trending_keywords: ['kids'],
+          originality_notes: 'original',
+        })
         : JSON.stringify({
-            title_working: 'OpenRouter Sunny Apples',
-            hook_line: 'Count!',
-            moral_or_learning_goal: 'Learn 1-5',
-            music_prompt: 'bright',
-            bpm: 120,
-            scenes: [{ scene_index: 1, duration_seconds: 16, narration_or_lyric: 'One apple', caption_text: 'One Apple!', character_ids: ['kiki'], camera_motion: 'pan', fresh_visual_focus: 'apple', visual_prompt: 'red apple' }],
-          });
+          title_working: 'OpenRouter Sunny Apples',
+          hook_line: 'Count!',
+          moral_or_learning_goal: 'Learn 1-5',
+          music_prompt: 'bright',
+          bpm: 120,
+          scenes: [{ scene_index: 1, duration_seconds: 16, narration_or_lyric: 'One apple', caption_text: 'One Apple!', character_ids: ['kiki'], camera_motion: 'pan', fresh_visual_focus: 'apple', visual_prompt: 'red apple' }],
+        });
       return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
     }
     if (u.includes('oauth2.googleapis.com/token')) return new Response(JSON.stringify({ access_token: 'yt-tok' }), { status: 200 });
@@ -742,4 +742,271 @@ test('syncMaturedScheduledJobsD1 promotes past-due and YouTube-public scheduled 
   const jEarly = st.jobs.find((x) => x.job_id === 'job_early2222');
   assert.equal(jDue.status, 'published');
   assert.equal(jEarly.status, 'published');
+});
+
+test('interactive 3D upload-render saves WebM/MP4 render to job as threejs_3d and serves it', async () => {
+  const { call, sqlite } = createMockEnv({ VIDEO_ENGINE: 'flow_hybrid', HUMAN_APPROVAL_REQUIRED: 'false' });
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const { csrf_token: csrf } = await login.json();
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const nowIso = new Date().toISOString();
+  const job = {
+    job_id: 'job_3dabcdef',
+    source_video_id: 'src_3d',
+    source_title: 'Count the Glowing Bubbles in the Coral Reef',
+    status: 'awaiting_flow_render',
+    brief: null,
+    script: {
+      script_id: 'scr_3d',
+      brief_id: 'br_3d',
+      title_working: 'Count the Glowing Bubbles in the Coral Reef',
+      content_format: 'interactive_quiz',
+      age_group: '2-5',
+      language: 'en',
+      hook_line: 'Pop!',
+      moral_or_learning_goal: 'Counting',
+      music_prompt: 'Marimba',
+      bpm: 112,
+      total_target_seconds: 16,
+      scenes: [
+        {
+          scene_index: 1,
+          duration_seconds: 4,
+          narration_or_lyric: 'Look at the bubbles!',
+          caption_text: 'Look at the bubbles!',
+          character_ids: ['milo_elephant'],
+          camera_motion: 'wide',
+          visual_prompt: 'Coral reef 3D',
+        },
+      ],
+      full_narration_text: 'Look at the bubbles!',
+      unique_world: 'Rainbow Glass Submarine in a Friendly Coral Reef',
+      learning_angle: 'Counting',
+      visual_mood: 'Bright',
+      concept_fingerprint: 'abcd1234',
+      created_at: nowIso,
+    },
+    flow_pack_dir: null,
+    flow_renders_received: 0,
+    qa_report: null,
+    publish_metadata: null,
+    youtube_video_id: null,
+    scheduled_publish_at: null,
+    published_at: null,
+    error_message: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+  sqlite
+    .prepare(
+      'INSERT INTO production_jobs (job_id, source_video_id, source_title, status, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    )
+    .run(job.job_id, job.source_video_id, job.source_title, job.status, JSON.stringify(job), nowIso, nowIso);
+
+  const webm = Buffer.alloc(2048, 0xaa);
+  webm[0] = 0x1a;
+  webm[1] = 0x45;
+  webm[2] = 0xdf;
+  webm[3] = 0xa3;
+
+  const upRes = await call('/api/jobs/job_3dabcdef/upload-render', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf, 'content-type': 'video/webm' },
+    body: webm,
+  });
+  assert.equal(upRes.status, 200);
+  const upBody = await upRes.json();
+  assert.equal(upBody.job.render_engine_used, 'threejs_3d');
+  assert.equal(upBody.job.status, 'ready_to_publish');
+  assert.equal(upBody.job.rendered_video_url, '/api/media/render/job_3dabcdef.mp4');
+
+  const mediaRes = await call('/api/media/render/job_3dabcdef.mp4', { headers: { cookie } });
+  assert.equal(mediaRes.status, 200);
+  const mediaBuf = Buffer.from(await mediaRes.arrayBuffer());
+  assert.equal(mediaBuf.byteLength, 2048);
+});
+
+test('youtube scraper: falls back to channel /shorts HTML + search ytInitialData + API enrichment without null objects', async () => {
+  const { call, sqlite } = createMockEnv({ AUTO_PRODUCE_ENABLED: 'false' });
+
+  const channelShortsHtml = `<html><head><script>window["ytInitialData"] = ${JSON.stringify({
+    contents: {
+      twoColumnBrowseResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                richGridRenderer: {
+                  contents: [
+                    {
+                      richItemRenderer: {
+                        content: {
+                          shortsLockupViewModel: {
+                            entityId: 'shorts-shelf-item-shrtVid1234',
+                            overlayMetadata: {
+                              primaryText: { content: 'Counting Five Happy Ducks #Shorts' },
+                              secondaryText: { content: '1.4M views' },
+                            },
+                            onTap: {
+                              innertubeCommand: {
+                                reelWatchEndpoint: { videoId: 'shrtVid1234' },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  })}; window.ytcsi = {};</script></head></html>`;
+
+  const searchHtml = `<html><head><script>var ytInitialData = ${JSON.stringify({
+    contents: {
+      twoColumnSearchResultsRenderer: {
+        primaryContents: {
+          sectionListRenderer: {
+            contents: [
+              {
+                itemSectionRenderer: {
+                  contents: [
+                    {
+                      videoRenderer: {
+                        videoId: 'srchVid5678',
+                        title: { runs: [{ text: 'Color Mixing Rainbow Song' }] },
+                        ownerText: { runs: [{ text: 'Kids Learning Hub' }] },
+                        viewCountText: { simpleText: '850K views' },
+                        lengthText: { simpleText: '0:48' },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  })}; var otherVar = 1;</script></head></html>`;
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('youtube.com/feeds/videos.xml')) {
+      return new Response('Not Found', { status: 404 });
+    }
+    if (u.includes('youtube.com/channel/') && u.endsWith('/shorts')) {
+      return new Response(channelShortsHtml, { status: 200 });
+    }
+    if (u.includes('youtube.com/results?search_query=')) {
+      return new Response(searchHtml, { status: 200 });
+    }
+    if (u.includes('googleapis.com/youtube/v3/videos')) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 'shrtVid1234',
+              statistics: { viewCount: '1450000', likeCount: '32000' },
+              contentDetails: { duration: 'PT41S' },
+              snippet: { title: 'Counting Five Happy Ducks #Shorts', publishedAt: new Date().toISOString() },
+            },
+            {
+              id: 'srchVid5678',
+              statistics: { viewCount: '890000', likeCount: '21000' },
+              contentDetails: { duration: 'PT48S' },
+              snippet: { title: 'Color Mixing Rainbow Song', publishedAt: new Date().toISOString() },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const { csrf_token: csrf } = await login.json();
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const agentRes = await call('/api/agent/run-now', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+  });
+  assert.equal(agentRes.status, 200);
+  const agentBody = await agentRes.json();
+  assert.equal(agentBody.skipped, false);
+  assert.ok(agentBody.videos_scanned >= 2);
+  assert.ok(agentBody.new_trends_saved >= 2);
+  assert.equal(agentBody.enriched_with_stats, 2);
+
+  const stRes = await call('/api/state', { headers: { cookie } });
+  assert.equal(stRes.status, 200);
+  const st = await stRes.json();
+  assert.ok(st.candidates.length >= 2);
+  for (const c of st.candidates) {
+    assert.ok(c && typeof c.video_id === 'string');
+    assert.ok(typeof c.title === 'string' && c.title.length > 0);
+    assert.ok(Number.isFinite(c.engagement_score));
+    assert.ok(Number.isFinite(c.velocity_score));
+  }
+  const duck = st.candidates.find((c) => c.video_id === 'shrtVid1234');
+  assert.ok(duck);
+  assert.equal(duck.view_count, 1450000);
+  assert.equal(duck.duration_seconds, 41);
+  assert.equal(duck.is_short, true);
+  assert.ok(sqlite.prepare('SELECT COUNT(*) AS n FROM trending_items').get().n >= 2);
+});
+
+test('server/scraper.ts parses CDATA RSS, NaN-safe dates, and balanced ytInitialData cleanly', async () => {
+  const mod = await import('../server/scraper.ts');
+  const ch = {
+    name: 'Test Kids Channel',
+    channel_id: 'UCbCmjCuTUZos6Inko4u57UQ',
+    category: 'nursery_rhymes',
+    priority: 1,
+    enabled: true,
+  };
+  const xml = `<feed><entry>
+    <yt:videoId>vidCdata123</yt:videoId>
+    <title><![CDATA[Five Little Ducks & Friends #Shorts]]></title>
+    <published>invalid-date-string</published>
+    <link rel="alternate" href="https://www.youtube.com/shorts/vidCdata123"/>
+    <media:statistics views="54000"/>
+  </entry></feed>`;
+  const parsedRss = mod.parseYouTubeRss(xml, ch);
+  assert.equal(parsedRss.length, 1);
+  assert.equal(parsedRss[0].title, 'Five Little Ducks & Friends #Shorts');
+  assert.equal(parsedRss[0].is_short, true);
+  assert.ok(Number.isFinite(parsedRss[0].velocity_score));
+  assert.ok(Number.isFinite(parsedRss[0].engagement_score));
+  assert.ok(!Number.isNaN(Date.parse(parsedRss[0].published_at)));
+
+  const html = `<script>var ytInitialData = {"a":{"videoRenderer":{"videoId":"ytObj987654","title":{"simpleText":"ABC Song"},"viewCountText":{"simpleText":"2.3M views"},"lengthText":{"simpleText":"0:52"}}}}; window.ytcsi = 1;</script>`;
+  const json = mod.extractBalancedJsonObject(html);
+  assert.ok(json);
+  const cands = mod.extractYouTubeCandidatesFromInitialData(json, {
+    channelId: ch.channel_id,
+    channelName: ch.name,
+    category: ch.category,
+    priority: 1,
+    sourceMethod: 'keyword_search',
+  });
+  assert.equal(cands.length, 1);
+  assert.equal(cands[0].video_id, 'ytObj987654');
+  assert.equal(cands[0].view_count, 2300000);
+  assert.equal(cands[0].duration_seconds, 52);
+  assert.equal(cands[0].is_short, true);
 });
