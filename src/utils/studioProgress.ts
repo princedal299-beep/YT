@@ -62,7 +62,7 @@ export function computeStudioPipelineProgress(
   aiModels?: AiModelsInventory,
 ): StudioPipelineProgress {
   const hasTrendOrBrief = Boolean(job.brief || job.trend_comparison || job.source_video_id);
-  const hasScript = Boolean(job.script && job.script.scenes.length > 0);
+  const hasScript = Boolean(job.script && Array.isArray(job.script.scenes) && job.script.scenes.length > 0);
   const qaFailed = job.status === 'qa_failed' || job.qa_report?.passed === false;
   const qaPassed = Boolean(job.qa_report?.passed);
   const isRendered = Boolean(job.rendered_video_path || job.rendered_video_url);

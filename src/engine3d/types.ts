@@ -141,9 +141,9 @@ export function jobToStage3DProject(job: ProductionJob): Stage3DProject {
     .join(' ')
     .toLowerCase();
 
-  let worldTheme: WorldTheme = WORLDS_POOL[seedHash % WORLDS_POOL.length];
-  let melodyPreset: MelodyPreset = (['twinkle', 'bus', 'farm', 'boat'] as MelodyPreset[])[(seedHash >> 2) % 4];
-  let timeOfDay: TimeOfDay = (['day', 'sunset', 'night'] as TimeOfDay[])[(seedHash >> 4) % 3];
+  let worldTheme: WorldTheme = WORLDS_POOL[Math.abs(seedHash) % WORLDS_POOL.length] ?? 'meadow';
+  let melodyPreset: MelodyPreset = (['twinkle', 'bus', 'farm', 'boat'] as MelodyPreset[])[(seedHash >>> 2) % 4] ?? 'twinkle';
+  let timeOfDay: TimeOfDay = (['day', 'sunset', 'night'] as TimeOfDay[])[(seedHash >>> 4) % 3] ?? 'day';
 
   if (/dino|jungle|safari|volcano|trex|dinosaur|palm/.test(textBlob)) {
     worldTheme = 'dino_jungle';
@@ -229,7 +229,7 @@ export function jobToStage3DProject(job: ProductionJob): Stage3DProject {
   }
 
   // Include at least one Animated Human Toddler Kid (Leo Explorer or Maya Sunshine) for lively human presence!
-  const humanLead = HUMAN_POOL[(seedHash >> 1) % HUMAN_POOL.length];
+  const humanLead = HUMAN_POOL[(seedHash >>> 1) % HUMAN_POOL.length] ?? HUMAN_POOL[0];
   addChar(humanLead.kind, humanLead.name, humanLead.accentColor);
 
   if (/milo_elephant|elephant/.test(textBlob)) {

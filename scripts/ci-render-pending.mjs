@@ -356,9 +356,9 @@ function mapJobToStageProject(job) {
     .join(' ')
     .toLowerCase();
 
-  let worldTheme = WORLDS_POOL[seedHash % WORLDS_POOL.length];
-  let melodyPreset = ['twinkle', 'bus', 'farm', 'boat'][(seedHash >> 2) % 4];
-  let timeOfDay = ['day', 'sunset', 'night'][(seedHash >> 4) % 3];
+  let worldTheme = WORLDS_POOL[Math.abs(seedHash) % WORLDS_POOL.length] || 'meadow';
+  let melodyPreset = ['twinkle', 'bus', 'farm', 'boat'][(seedHash >>> 2) % 4] || 'twinkle';
+  let timeOfDay = ['day', 'sunset', 'night'][(seedHash >>> 4) % 3] || 'day';
 
   if (/dino|jungle|safari|volcano|trex|dinosaur|palm/.test(textBlob)) {
     worldTheme = 'dino_jungle';
@@ -424,7 +424,7 @@ function mapJobToStageProject(job) {
   else if (worldTheme === 'river' || /boat|ship|origami/.test(textBlob)) addChar('boat', 'Rainbow Explorer', '#f97316');
   if (worldTheme === 'town' || /bus|wheel|drive/.test(textBlob)) addChar('bus', 'Happy Town Bus', '#f59e0b');
 
-  const humanLead = HUMAN_POOL[(seedHash >> 1) % HUMAN_POOL.length];
+  const humanLead = HUMAN_POOL[(seedHash >>> 1) % HUMAN_POOL.length] || HUMAN_POOL[0];
   addChar(humanLead.kind, humanLead.name, humanLead.accentColor);
 
   if (/milo_elephant|elephant/.test(textBlob)) addChar('elephant', 'Milo Elephant', '#7dd3fc');

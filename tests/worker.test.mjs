@@ -1731,4 +1731,13 @@ test('creating an interactive_quiz preserves interactive_quiz format and display
   assert.equal(stateJob.script.content_format, 'interactive_quiz');
   assert.ok(histEntry);
   assert.equal(histEntry.content_format, 'interactive_quiz');
+
+  // Verify jobToStage3DProject never throws TypeError on unsigned/high-bit job hashes like job_ae7f59af75
+  const { jobToStage3DProject } = await import('../src/engine3d/types.ts');
+  for (const probeId of ['job_ae7f59af75', createdJob.job_id, 'job_00000000', 'job_ffffffff', 'job_95f72dfdda']) {
+    const proj = jobToStage3DProject({ ...createdJob, job_id: probeId });
+    assert.ok(proj.characters.length >= 2);
+    assert.ok(['twinkle', 'bus', 'farm', 'boat'].includes(proj.melodyPreset));
+    assert.ok(['day', 'sunset', 'night'].includes(proj.timeOfDay));
+  }
 });
