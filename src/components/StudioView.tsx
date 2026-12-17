@@ -15,7 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { fetchFlowPack } from '../api';
-import { FORMAT_LABELS, STATUS_LABELS, type PipelineSnapshot, type ProductionJob } from '../types';
+import { FORMAT_LABELS, STATUS_LABELS, type ContentFormat, type PipelineSnapshot, type ProductionJob } from '../types';
 import { computeStudioPipelineProgress } from '../utils/studioProgress';
 import { ErrorBoundary } from './ErrorBoundary';
 import { Stage3DPreview } from './Stage3DPreview';
@@ -57,6 +57,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
   onPublishInstagram,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'published'>('all');
+  const [formatFilter, setFormatFilter] = useState<'all' | ContentFormat>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
   const [uploadMode, setUploadMode] = useState<'schedule' | 'publish_now'>('schedule');
@@ -64,6 +65,10 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
   const jobsList = Array.isArray(data?.jobs) ? data.jobs : [];
   const filteredJobs = jobsList.filter((job) => {
+    const jobFmt = job.script?.content_format ?? job.brief?.target_format;
+    if (formatFilter !== 'all' && jobFmt !== formatFilter) {
+      return false;
+    }
     if (statusFilter === 'active') {
       return !['published', 'rejected'].includes(job.status);
     }
@@ -183,6 +188,34 @@ export const StudioView: React.FC<StudioViewProps> = ({
               </button>
             ))}
           </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setFormatFilter('all')}
+            className={`px-2 py-1 rounded text-[11px] font-medium ${
+              formatFilter === 'all'
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            All Formats
+          </button>
+          {(Object.keys(FORMAT_LABELS) as ContentFormat[]).map((fmt) => (
+            <button
+              key={fmt}
+              type="button"
+              onClick={() => setFormatFilter(fmt)}
+              className={`px-2 py-1 rounded text-[11px] font-medium ${
+                formatFilter === fmt
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {FORMAT_LABELS[fmt]}
+            </button>
+          ))}
         </div>
 
         {filteredJobs.length === 0 ? (
@@ -747,6 +780,11 @@ export const StudioView: React.FC<StudioViewProps> = ({
                             <span className="font-semibold text-slate-900">
                               Scene {String(scene.scene_index).padStart(2, '0')}
                             </span>
+                            {activeJob.script.content_format === 'interactive_quiz' && (
+                              <span className="ml-2 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-sans text-[10px] font-semibold">
+                                Quiz Round {scene.scene_index}
+                              </span>
+                            )}
                             {' · '}
                             {scene.duration_seconds}s
                             {' · '}

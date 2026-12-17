@@ -2179,12 +2179,21 @@ async function resolveNextTrendCandidateD1(
   env: Env,
   explicitVideoId?: string,
   customTheme?: string,
+  requestedFormat?: ContentFormat,
 ): Promise<TrendCandidate> {
   if (explicitVideoId) {
     const exact = await env.DB.prepare('SELECT * FROM trending_items WHERE video_id = ?')
       .bind(explicitVideoId)
       .first<TrendCandidate>();
     if (exact) return exact;
+  }
+  if (requestedFormat && !customTheme?.trim()) {
+    const byFormat = await env.DB.prepare(
+      'SELECT * FROM trending_items WHERE processed = 0 AND category = ? ORDER BY engagement_score DESC, velocity_score DESC LIMIT 1',
+    )
+      .bind(requestedFormat)
+      .first<TrendCandidate>();
+    if (byFormat) return byFormat;
   }
   let cand = await env.DB.prepare(
     'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC, velocity_score DESC LIMIT 1',
@@ -2419,7 +2428,7 @@ async function produceJobD1(
   };
 
   const winnerSource: TrendComparisonResult['winner_source'] =
-    scrapedScore > bestIdea.finalIdeaScore && !tmRisk && canClipCut && !isSyntheticCand
+    !requestedFormat && scrapedScore > bestIdea.finalIdeaScore && !tmRisk && canClipCut && !isSyntheticCand
       ? 'scraped_yt_trend'
       : 'our_ai_idea';
   const trendComparison: TrendComparisonResult = {
@@ -2438,13 +2447,17 @@ async function produceJobD1(
     compared_at: new Date().toISOString(),
   };
 
-  const fmt = bestIdea.target_format;
+  const fmt = requestedFormat && VALID_FORMATS.includes(requestedFormat) ? requestedFormat : bestIdea.target_format;
   brief.target_format = fmt;
+  const quizGuidance =
+    fmt === 'interactive_quiz'
+      ? ' Structure as an exciting Interactive Quiz with clear Guess the Sound/Color/Animal questions, countdown pause cues ("3, 2, 1!"), and joyful answer reveals!'
+      : '';
 
   const chosenPrompt =
     winnerSource === 'scraped_yt_trend'
-      ? `Create a fresh 5-scene 24s transformative commentary & rhyming voiceover script (${fmt}, strictly between 20 and 30 seconds total) matching winning scraped YouTube video "${cand.title}". Include varied expressive voice roles across character_ids (e.g. ["toddler_kid"], ["friendly_helper"], ["playful_singer"]) so different voices bring the rhyme and dialogue to life. Theme: ${brief.core_educational_theme}.`
-      : `Write a 5-scene 24s viral KikiMooTv Short script (${fmt}, strictly between 20 and 30 seconds total) implementing our winning trend-matched AI idea: "${bestIdea.title}". Setting/World: ${bestIdea.world_setting}. Visual Style: ${bestIdea.visual_style}. Cast/Characters: ${bestIdea.characters}. Hook: ${bestIdea.hook_line}. Learning/Story Angle: ${bestIdea.learning_angle}. Matched trend signals: ${trendComparison.matched_trend_keywords.join(', ')}. Avoid recent titles: ${recentTitles.slice(0, 6).join('; ')}. Include catchy rhyming lines/choruses, expressive reactions ("Whoa!", "Yay!", "Wheee!"), varied character_ids voice roles across scenes (mix ["toddler_kid"], ["friendly_helper"], ["playful_singer"] so multiple voices speak/sing), upbeat music_prompt for Lyria/marimba accompaniment, and richly detailed 3D CGI CoComelon/Pixar/photoreal visual_prompt per scene (big sparkling eyes, rounded joyful toddlers, everyday playground/store/safari/town detail, zero text in image).`;
+      ? `Create a fresh 5-scene 24s transformative commentary & rhyming voiceover script (${fmt}, strictly between 20 and 30 seconds total) matching winning scraped YouTube video "${cand.title}". Include varied expressive voice roles across character_ids (e.g. ["toddler_kid"], ["friendly_helper"], ["playful_singer"]) so different voices bring the rhyme and dialogue to life.${quizGuidance} Theme: ${brief.core_educational_theme}.`
+      : `Write a 5-scene 24s viral KikiMooTv Short script (${fmt}, strictly between 20 and 30 seconds total) implementing our winning trend-matched AI idea: "${bestIdea.title}". Setting/World: ${bestIdea.world_setting}. Visual Style: ${bestIdea.visual_style}. Cast/Characters: ${bestIdea.characters}. Hook: ${bestIdea.hook_line}. Learning/Story Angle: ${bestIdea.learning_angle}. Matched trend signals: ${trendComparison.matched_trend_keywords.join(', ')}. Avoid recent titles: ${recentTitles.slice(0, 6).join('; ')}.${quizGuidance} Include catchy rhyming lines/choruses, expressive reactions ("Whoa!", "Yay!", "Wheee!"), varied character_ids voice roles across scenes (mix ["toddler_kid"], ["friendly_helper"], ["playful_singer"] so multiple voices speak/sing), upbeat music_prompt for Lyria/marimba accompaniment, and richly detailed 3D CGI CoComelon/Pixar/photoreal visual_prompt per scene (big sparkling eyes, rounded joyful toddlers, everyday playground/store/safari/town detail, zero text in image).`;
 
   const scriptData = await callGeminiJson<Record<string, unknown>>(
     env.DB,
@@ -3449,8 +3462,11 @@ export default {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       const vid = typeof body.video_id === 'string' ? body.video_id.trim() : '';
       const customTheme = typeof body.custom_theme === 'string' ? body.custom_theme.trim() : '';
-      const cand = await resolveNextTrendCandidateD1(env, vid || undefined, customTheme || undefined);
-      const job = await produceJobD1(env, cand, body.target_format as ContentFormat | undefined);
+      const requestedFmt = VALID_FORMATS.includes(body.target_format as ContentFormat)
+        ? (body.target_format as ContentFormat)
+        : undefined;
+      const cand = await resolveNextTrendCandidateD1(env, vid || undefined, customTheme || undefined, requestedFmt);
+      const job = await produceJobD1(env, cand, requestedFmt);
       return jsonResponse({ job });
     }
 

@@ -1641,3 +1641,94 @@ test('produce-batch processes multiple queued videos in parallel without freezin
   assert.equal(batchJson.failed.length, 0);
   assert.ok(peakConcurrency >= 2, `Expected parallel execution (>=2 concurrent), saw ${peakConcurrency}`);
 });
+
+test('creating an interactive_quiz preserves interactive_quiz format and displays in state and history', async () => {
+  const { call, sqlite } = createMockEnv({ VIDEO_ENGINE: 'flow_hybrid' });
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const { csrf_token: csrf } = await login.json();
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const nowIso = new Date().toISOString();
+  sqlite
+    .prepare(
+      'INSERT INTO trending_items (video_id, channel_id, channel_name, title, description, published_at, url, duration_seconds, view_count, like_count, velocity_score, engagement_score, category, is_short, processed, discovered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    .run('quizVid101', 'UCcdwLMPsaU2ezNSJU1nFoBQ', 'Pinkfong', 'Guess the Jungle Animal Sound Quiz #Shorts', 'quiz', nowIso, 'https://www.youtube.com/shorts/quizVid101', 24, 500000, 12000, 5000, 9900, 'interactive_quiz', 1, 0, nowIso);
+
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes(':generateContent')) {
+      const bodyStr = String(init?.body || '');
+      const isBrief = bodyStr.includes('scraped_relevance_score');
+      const payload = isBrief
+        ? {
+            hook_pattern_0_3s: 'Can you guess who says ROAR?',
+            core_educational_theme: 'Animal sound guessing quiz',
+            emotional_tone: 'playful',
+            bpm_suggestion: 120,
+            trending_keywords: ['animal quiz', 'guess sound'],
+            originality_notes: 'Original quiz rounds',
+            scraped_relevance_score: 70,
+            our_ideas: [
+              {
+                title: 'Guess the Safari Animal Sound Quiz',
+                target_format: 'nursery_rhyme',
+                world_setting: 'Sunny Safari Meadow Quiz Stage',
+                visual_style: '3D NuNu-TV / Pixar animated kids host + friendly animals',
+                characters: 'Toddler quiz host + Lion + Elephant',
+                learning_angle: 'Animal sound recognition quiz',
+                hook_line: 'Listen closely! Who makes this silly sound?',
+                trend_relevance_score: 94,
+                matched_trend_keywords: ['animal quiz'],
+                reason: 'Interactive Q&A quiz keeps toddlers guessing',
+              },
+            ],
+          }
+        : {
+            title_working: 'Guess the Safari Animal Sound Quiz',
+            hook_line: 'Listen closely! 3, 2, 1 — Who is it?',
+            moral_or_learning_goal: 'Interactive animal sound quiz for toddlers',
+            music_prompt: 'bouncy quiz marimba',
+            bpm: 120,
+            scenes: [
+              {
+                scene_index: 1,
+                duration_seconds: 24,
+                narration_or_lyric: 'Who says ROAR in the tall green grass? Three, two, one... a happy baby lion!',
+                caption_text: 'Who says ROAR? Baby Lion!',
+                character_ids: ['toddler_kid', 'playful_singer'],
+                camera_motion: 'zoom in',
+                fresh_visual_focus: '3D toddler holding giant question mark beside smiling lion cub',
+                visual_prompt: '3D CGI kids animation toddler quiz host pointing playfully, sunny meadow, NO text',
+              },
+            ],
+          };
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }] }),
+        { status: 200 },
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const prodRes = await call('/api/jobs/produce', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ target_format: 'interactive_quiz' }),
+  });
+  assert.equal(prodRes.status, 200);
+  const createdJob = (await prodRes.json()).job;
+  assert.equal(createdJob.brief.target_format, 'interactive_quiz');
+  assert.equal(createdJob.script.content_format, 'interactive_quiz');
+
+  const st = await (await call('/api/state', { headers: { cookie } })).json();
+  const stateJob = st.jobs.find((j) => j.job_id === createdJob.job_id);
+  const histEntry = st.posted_history.entries.find((e) => e.job_id === createdJob.job_id);
+  assert.ok(stateJob);
+  assert.equal(stateJob.script.content_format, 'interactive_quiz');
+  assert.ok(histEntry);
+  assert.equal(histEntry.content_format, 'interactive_quiz');
+});

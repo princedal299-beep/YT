@@ -89,6 +89,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 }) => {
   const [customTheme, setCustomTheme] = useState('');
   const [targetFormat, setTargetFormat] = useState<ContentFormat>('nursery_rhyme');
+  const [queueFormatFilter, setQueueFormatFilter] = useState<'all' | ContentFormat>('all');
 
   const enabledChannels = data.channels.filter((c) => c.enabled).length;
   const readyCount = data.jobs.filter((j) => j.status === 'ready_to_publish').length;
@@ -107,6 +108,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     ? computeStudioPipelineProgress(spotlightJob, data.ai_models)
     : null;
   const aiModels = data.ai_models;
+  const jobsList = Array.isArray(data?.jobs) ? data.jobs : [];
+  const filteredQueueJobs =
+    queueFormatFilter === 'all'
+      ? jobsList
+      : jobsList.filter(
+          (j) => (j.script?.content_format ?? j.brief?.target_format) === queueFormatFilter,
+        );
 
   const handleQuickProduce = (e: React.FormEvent) => {
     e.preventDefault();
@@ -387,7 +395,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             )}
           </div>
 
-          {data.jobs.length === 0 ? (
+          {jobsList.length === 0 ? (
             <div className="flex-1 flex flex-col items-center justify-center py-12 text-center">
               <Film className="w-8 h-8 text-slate-300 mb-3" />
               <p className="text-sm font-medium text-slate-900">No Shorts produced yet</p>
@@ -396,8 +404,47 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 mt-1">
-              {data.jobs.slice(0, 6).map((job) => {
+            <>
+              <div className="flex flex-wrap items-center gap-1.5 pb-2 border-b border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setQueueFormatFilter('all')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                    queueFormatFilter === 'all'
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  All ({jobsList.length})
+                </button>
+                {(Object.keys(FORMAT_LABELS) as ContentFormat[]).map((fmt) => {
+                  const cnt = jobsList.filter(
+                    (j) => (j.script?.content_format ?? j.brief?.target_format) === fmt,
+                  ).length;
+                  return (
+                    <button
+                      key={fmt}
+                      type="button"
+                      onClick={() => setQueueFormatFilter(fmt)}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                        queueFormatFilter === fmt
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {FORMAT_LABELS[fmt]} ({cnt})
+                    </button>
+                  );
+                })}
+              </div>
+
+              {filteredQueueJobs.length === 0 ? (
+                <p className="py-8 text-center text-xs text-slate-500">
+                  No {FORMAT_LABELS[queueFormatFilter as ContentFormat]} videos yet — select it on the left and click Run Production Pipeline.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100 mt-1">
+                  {filteredQueueJobs.slice(0, 6).map((job) => {
                 const prog = computeStudioPipelineProgress(job, data.ai_models);
                 return (
                   <button
@@ -456,7 +503,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   </button>
                 );
               })}
-            </div>
+                </div>
+              )}
+            </>
           )}
         </div>
       </section>
