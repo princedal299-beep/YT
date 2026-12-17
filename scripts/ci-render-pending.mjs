@@ -12,7 +12,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 
 const execFileAsync = promisify(execFile);
 
@@ -1132,100 +1134,170 @@ async function openPlaywrightStage() {
   };
 }
 
+async function processSingleJobInWorker(job, commonHeaders) {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), `kikimootv-${job.job_id}-`));
+  let stageCtx = null;
+  const hfState = { exhausted: false };
+  try {
+    const project = mapJobToStageProject(job);
+    const audioBundle = await prepareSyncedAudio(project, outDir);
+
+    let mp4Path = null;
+    let engineKey = 'threejs_3d';
+    let usedEngine = 'Three.js 3D';
+
+    if (job.render_engine_used === 'clip_cut_ci' && job.clip_plan) {
+      try {
+        mp4Path = await renderJobSafeClipCut(job, audioBundle, outDir);
+        engineKey = 'clip_cut_ci';
+        usedEngine = 'Safe Clip Cut (yt-dlp + FFmpeg)';
+      } catch (clipErr) {
+        console.warn(`[${job.job_id}] Safe clip cut fallback to AI video:`, clipErr?.message || clipErr);
+      }
+    }
+
+    if (!mp4Path) {
+      const aiRes = await renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState).catch((err) => {
+        console.warn(`[${job.job_id}] AI diffusion/Pixar step fallback:`, err?.message || err);
+        return null;
+      });
+      if (aiRes?.mp4Path) {
+        mp4Path = aiRes.mp4Path;
+        engineKey = aiRes.engineKey;
+        usedEngine = aiRes.summary;
+      }
+    }
+
+    if (!mp4Path) {
+      stageCtx = await openPlaywrightStage().catch((err) => {
+        console.warn(`[${job.job_id}] Could not start headless WebGL 3D stage:`, err?.message || err);
+        return null;
+      });
+      if (stageCtx?.page) {
+        mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir);
+        engineKey = 'threejs_3d';
+        usedEngine = 'Three.js 3D';
+      } else {
+        mp4Path = await renderJobImageFallback(project, audioBundle, outDir);
+        engineKey = 'threejs_3d';
+        usedEngine = 'Pastel Fallback';
+      }
+    }
+
+    const mp4Buf = fs.readFileSync(mp4Path);
+    const sizeMb = (mp4Buf.byteLength / (1024 * 1024)).toFixed(2);
+    console.log(`[${job.job_id}] Rendered ${sizeMb} MB (${usedEngine})`);
+
+    const upRes = await fetch(
+      `${WORKER_URL}/api/cron/upload-render?job_id=${encodeURIComponent(job.job_id)}&engine=${encodeURIComponent(engineKey)}`,
+      {
+        method: 'POST',
+        headers: { ...commonHeaders, 'Content-Type': 'video/mp4' },
+        body: mp4Buf,
+      },
+    );
+    const upData = await upRes.json().catch(() => ({}));
+    if (!upRes.ok) {
+      throw new Error(`Upload failed (${upRes.status}): ${JSON.stringify(upData)}`);
+    }
+    console.log(
+      `[${job.job_id}] Rendered & scheduled -> status=${upData.job?.status}, yt=${upData.job?.youtube_video_id}`,
+    );
+    return { ok: true, job_id: job.job_id, engineKey, usedEngine };
+  } finally {
+    if (stageCtx) await stageCtx.close().catch(() => {});
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+}
+
+function runJobOnDedicatedThread(job, commonHeaders) {
+  return new Promise((resolve) => {
+    const selfPath = fileURLToPath(import.meta.url);
+    const w = new Worker(selfPath, {
+      workerData: { job, commonHeaders },
+    });
+    const timer = setTimeout(() => {
+      console.error(`[${job.job_id}] Thread exceeded 15m safety timeout — terminating so other videos continue.`);
+      void w.terminate();
+      resolve({ ok: false, job_id: job.job_id, error: 'Thread timeout (15m)' });
+    }, 15 * 60_000);
+
+    let settled = false;
+    w.on('message', (msg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(msg);
+    });
+    w.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      console.error(`[${job.job_id}] Worker thread error:`, err?.message || err);
+      resolve({ ok: false, job_id: job.job_id, error: err?.message || 'Worker error' });
+    });
+    w.on('exit', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        resolve({ ok: false, job_id: job.job_id, error: `Worker exited with code ${code}` });
+      } else {
+        resolve({ ok: true, job_id: job.job_id });
+      }
+    });
+  });
+}
+
 async function main() {
   if (!WORKER_URL.startsWith('https://') && !WORKER_URL.startsWith('http://')) {
     throw new Error(`Invalid CLOUDFLARE_WORKER_URL "${WORKER_URL}". Must start with https://`);
   }
   const commonHeaders = {
     'X-Cron-Token': CRON_TOKEN,
-    'User-Agent': 'KikiMooTv-CI-Renderer/2.0',
+    'User-Agent': 'KikiMooTv-CI-Renderer/3.0',
   };
   const pendingRes = await fetch(`${WORKER_URL}/api/cron/pending-jobs`, { headers: commonHeaders });
   if (!pendingRes.ok) {
     throw new Error(`pending-jobs HTTP ${pendingRes.status}: ${await pendingRes.text()}`);
   }
   const { jobs = [] } = await pendingRes.json();
-  console.log(`Found ${jobs.length} pending job(s) to render.`);
+  console.log(`Found ${jobs.length} pending job(s). Dispatching across parallel Worker threads...`);
   if (jobs.length === 0) return;
 
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimootv-ai-'));
-  let stageCtx = null;
-  const hfState = { exhausted: false };
-  try {
-    for (const job of jobs) {
-      const project = mapJobToStageProject(job);
-      const audioBundle = await prepareSyncedAudio(project, outDir);
+  const maxThreads = Math.min(jobs.length, 4);
+  let nextIdx = 0;
+  const results = [];
 
-      let mp4Path = null;
-      let engineKey = 'threejs_3d';
-      let usedEngine = 'Three.js 3D';
-
-      if (job.render_engine_used === 'clip_cut_ci' && job.clip_plan) {
-        try {
-          mp4Path = await renderJobSafeClipCut(job, audioBundle, outDir);
-          engineKey = 'clip_cut_ci';
-          usedEngine = 'Safe Clip Cut (yt-dlp + FFmpeg)';
-        } catch (clipErr) {
-          console.warn(`Safe clip cut fallback to AI video for ${job.job_id}:`, clipErr?.message || clipErr);
-        }
-      }
-
-      if (!mp4Path) {
-        const aiRes = await renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState).catch((err) => {
-          console.warn(`AI diffusion/Pixar step fallback for ${job.job_id}:`, err?.message || err);
-          return null;
-        });
-        if (aiRes?.mp4Path) {
-          mp4Path = aiRes.mp4Path;
-          engineKey = aiRes.engineKey;
-          usedEngine = aiRes.summary;
-        }
-      }
-
-      if (!mp4Path) {
-        if (!stageCtx) {
-          stageCtx = await openPlaywrightStage().catch((err) => {
-            console.warn('Could not start headless WebGL 3D stage, falling back:', err?.message || err);
-            return null;
-          });
-        }
-        if (stageCtx?.page) {
-          mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir);
-          engineKey = 'threejs_3d';
-          usedEngine = 'Three.js 3D';
-        } else {
-          mp4Path = await renderJobImageFallback(project, audioBundle, outDir);
-          engineKey = 'threejs_3d';
-          usedEngine = 'Pastel Fallback';
-        }
-      }
-
-      const mp4Buf = fs.readFileSync(mp4Path);
-      const sizeMb = (mp4Buf.byteLength / (1024 * 1024)).toFixed(2);
-      console.log(`Rendered ${job.job_id}: ${sizeMb} MB (${usedEngine})`);
-
-      const upRes = await fetch(
-        `${WORKER_URL}/api/cron/upload-render?job_id=${encodeURIComponent(job.job_id)}&engine=${encodeURIComponent(engineKey)}`,
-        {
-          method: 'POST',
-          headers: { ...commonHeaders, 'Content-Type': 'video/mp4' },
-          body: mp4Buf,
-        },
-      );
-      const upData = await upRes.json().catch(() => ({}));
-      if (!upRes.ok) {
-        console.error(`Failed upload for ${job.job_id} (${upRes.status}):`, upData);
-      } else {
-        console.log(`Rendered & scheduled ${job.job_id} -> status=${upData.job?.status}, yt=${upData.job?.youtube_video_id}`);
-      }
+  async function threadDispatcher() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= jobs.length) return;
+      const job = jobs[idx];
+      console.log(`Spawning dedicated thread for ${job.job_id} (${job.script?.title_working ?? job.source_title})`);
+      const res = await runJobOnDedicatedThread(job, commonHeaders);
+      results.push(res);
     }
-  } finally {
-    if (stageCtx) await stageCtx.close();
-    fs.rmSync(outDir, { recursive: true, force: true });
   }
+
+  await Promise.all(Array.from({ length: maxThreads }, () => threadDispatcher()));
+  const succeeded = results.filter((r) => r?.ok).length;
+  console.log(`Parallel Worker Threads finished: ${succeeded}/${jobs.length} rendered & uploaded.`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (isMainThread) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+} else {
+  const { job, commonHeaders } = workerData;
+  processSingleJobInWorker(job, commonHeaders)
+    .then((res) => {
+      parentPort?.postMessage(res);
+    })
+    .catch((err) => {
+      console.error(`[${job?.job_id || 'worker'}] Failed:`, err?.message || err);
+      parentPort?.postMessage({ ok: false, job_id: job?.job_id, error: err?.message || String(err) });
+    });
+}

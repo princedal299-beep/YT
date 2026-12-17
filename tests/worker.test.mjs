@@ -1543,3 +1543,94 @@ test('studio ai_models inventory and progress telemetry track scripting, renderi
   assert.equal(pPub.remainingPct, 0);
   assert.equal(pPub.stages.every((s) => s.state === 'completed'), true);
 });
+
+test('produce-batch processes multiple queued videos in parallel without freezing one behind another', async () => {
+  const { call, sqlite } = createMockEnv({ VIDEO_ENGINE: 'flow_hybrid' });
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const { csrf_token: csrf } = await login.json();
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const nowIso = new Date().toISOString();
+  const insTrend = sqlite.prepare(
+    'INSERT INTO trending_items (video_id, channel_id, channel_name, title, description, published_at, url, duration_seconds, view_count, like_count, velocity_score, engagement_score, category, is_short, processed, discovered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  insTrend.run('parVid111', 'UC_1', 'Creator One', 'Parallel Strawberry Laugh #Shorts', 'kids', nowIso, 'https://www.youtube.com/shorts/parVid111', 24, 90000, 3000, 900, 950, 'nursery_rhymes', 1, 0, nowIso);
+  insTrend.run('parVid222', 'UC_2', 'Creator Two', 'Parallel Banana Dance #Shorts', 'kids', nowIso, 'https://www.youtube.com/shorts/parVid222', 24, 80000, 2500, 800, 850, 'moral_story', 1, 0, nowIso);
+  insTrend.run('parVid333', 'UC_3', 'Creator Three', 'Parallel Space Puppy #Shorts', 'kids', nowIso, 'https://www.youtube.com/shorts/parVid333', 24, 70000, 2000, 700, 750, 'interactive_quiz', 1, 0, nowIso);
+
+  let inFlight = 0;
+  let peakConcurrency = 0;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes(':generateContent')) {
+      inFlight += 1;
+      if (inFlight > peakConcurrency) peakConcurrency = inFlight;
+      await new Promise((r) => setTimeout(r, 25));
+      inFlight -= 1;
+      const bodyStr = String(init?.body || '');
+      const isBrief = bodyStr.includes('scraped_relevance_score');
+      const payload = isBrief
+        ? {
+            hook_pattern_0_3s: 'Pop!',
+            core_educational_theme: 'Joy',
+            emotional_tone: 'happy',
+            bpm_suggestion: 120,
+            trending_keywords: ['kids'],
+            originality_notes: 'original',
+            scraped_relevance_score: 50,
+            our_ideas: [
+              {
+                title: `Parallel Idea ${Math.random().toString(36).slice(2, 7)}`,
+                target_format: 'nursery_rhyme',
+                world_setting: `World ${Math.random().toString(36).slice(2, 6)}`,
+                visual_style: 'Pixar 3D',
+                characters: 'Talking fruit',
+                learning_angle: 'Comedy',
+                hook_line: 'Look!',
+                trend_relevance_score: 94,
+                matched_trend_keywords: ['comedy'],
+                reason: 'Top trend match',
+              },
+            ],
+          }
+        : {
+            title_working: `Short ${Math.random().toString(36).slice(2, 7)}`,
+            hook_line: 'Ready!',
+            moral_or_learning_goal: 'Smile',
+            music_prompt: 'marimba',
+            bpm: 120,
+            scenes: [
+              {
+                scene_index: 1,
+                duration_seconds: 24,
+                narration_or_lyric: 'Hello friends!',
+                caption_text: 'Hello!',
+                character_ids: ['hero'],
+                camera_motion: 'zoom',
+                fresh_visual_focus: 'closeup',
+                visual_prompt: 'Bright 3D scene',
+              },
+            ],
+          };
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }] }),
+        { status: 200 },
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const batchRes = await call('/api/jobs/produce-batch', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ count: 3 }),
+  });
+  assert.equal(batchRes.status, 200);
+  const batchJson = await batchRes.json();
+  assert.equal(batchJson.produced.length, 3);
+  assert.equal(batchJson.failed.length, 0);
+  assert.ok(peakConcurrency >= 2, `Expected parallel execution (>=2 concurrent), saw ${peakConcurrency}`);
+});

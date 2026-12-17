@@ -2225,6 +2225,7 @@ async function produceJobD1(
   env: Env,
   cand: TrendCandidate,
   requestedFormat?: ContentFormat,
+  opts?: { skipRebalance?: boolean },
 ): Promise<ProductionJob> {
   const apiKey = env.GEMINI_API_KEY?.trim() || '';
   const orKey = env.OPENROUTER_API_KEY?.trim() || '';
@@ -2644,7 +2645,9 @@ async function produceJobD1(
     .bind(jobId, cand.video_id)
     .run();
 
-  await rebalanceBatchesD1(env.DB, Math.max(1, settings.videos_per_day || 6));
+  if (!opts?.skipRebalance) {
+    await rebalanceBatchesD1(env.DB, Math.max(1, settings.videos_per_day || 6));
+  }
 
   return job;
 }
@@ -2710,14 +2713,15 @@ async function runAutonomousCycleD1(
     let batchProduced = 0;
     if (settings.auto_produce_enabled && (env.GEMINI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim())) {
       const queued = await env.DB.prepare(
-        'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 2',
+        'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 4',
       ).all<TrendCandidate>();
-      for (const c of queued.results) {
-        try {
-          await produceJobD1(env, c);
-          batchProduced += 1;
-        } catch {
-          break;
+      if (queued.results.length > 0) {
+        const settled = await Promise.allSettled(
+          queued.results.map((c) => produceJobD1(env, c, undefined, { skipRebalance: true })),
+        );
+        batchProduced = settled.filter((r) => r.status === 'fulfilled').length;
+        if (batchProduced > 0) {
+          await rebalanceBatchesD1(env.DB, Math.max(1, settings.videos_per_day || 6));
         }
       }
     }
@@ -3453,14 +3457,19 @@ export default {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       const count = Math.max(1, Math.min(6, Number(body.count) || 6));
       const rows = await env.DB.prepare('SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT ?').bind(count).all<TrendCandidate>();
+      const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+      const settled = await Promise.allSettled(
+        rows.results.map((c) => produceJobD1(env, c, undefined, { skipRebalance: true })),
+      );
       const produced: ProductionJob[] = [];
       const failed: Array<{ video_id: string; title: string; error: string }> = [];
-      for (const c of rows.results) {
-        try {
-          produced.push(await produceJobD1(env, c));
-        } catch (err) {
-          failed.push({ video_id: c.video_id, title: c.title, error: err instanceof Error ? err.message : 'failed' });
-        }
+      settled.forEach((r, idx) => {
+        const c = rows.results[idx];
+        if (r.status === 'fulfilled') produced.push(r.value);
+        else failed.push({ video_id: c.video_id, title: c.title, error: r.reason instanceof Error ? r.reason.message : 'failed' });
+      });
+      if (produced.length > 0) {
+        await rebalanceBatchesD1(env.DB, Math.max(1, settings.videos_per_day || 6));
       }
       return jsonResponse({ produced, failed });
     }
