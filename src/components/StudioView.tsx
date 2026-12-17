@@ -91,7 +91,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
   useEffect(() => {
     return () => {
-      Object.values(audioUrls).forEach((url) => URL.revokeObjectURL(url));
+      Object.values(audioUrls).forEach((url) => {
+        if (typeof url === 'string') URL.revokeObjectURL(url);
+      });
     };
   }, [audioUrls]);
 
@@ -816,7 +818,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                             <span className="font-semibold text-slate-900">
                               Scene {String(scene.scene_index).padStart(2, '0')}
                             </span>
-                            {activeJob.script.content_format === 'interactive_quiz' && (
+                            {activeJob.script?.content_format === 'interactive_quiz' && (
                               <span className="ml-2 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-sans text-[10px] font-semibold">
                                 Quiz Round {scene.scene_index}
                               </span>
