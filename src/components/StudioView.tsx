@@ -3,16 +3,20 @@ import {
   Check,
   CheckCircle2,
   ClipboardCopy,
+  Cpu,
   Download,
   Film,
+  Loader2,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Volume2,
   XCircle,
 } from 'lucide-react';
 import { fetchFlowPack } from '../api';
 import { FORMAT_LABELS, STATUS_LABELS, type PipelineSnapshot, type ProductionJob } from '../types';
+import { computeStudioPipelineProgress } from '../utils/studioProgress';
 import { Stage3DPreview } from './Stage3DPreview';
 
 interface StudioViewProps {
@@ -69,6 +73,10 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
   const activeJob: ProductionJob | null =
     data.jobs.find((j) => j.job_id === selectedJobId) ?? filteredJobs[0] ?? data.jobs[0] ?? null;
+  const activeProgress = activeJob
+    ? computeStudioPipelineProgress(activeJob, data.ai_models)
+    : null;
+  const aiModels = data.ai_models;
 
   useEffect(() => {
     return () => {
@@ -241,12 +249,155 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
       {/* Right Inspector Column */}
       <section className="lg:col-span-8 space-y-6">
+        {/* KikiMooTv Own AI Studio — Model Stack & Live Progress Graphic */}
+        <div className="rounded-2xl bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-white p-6 border border-slate-800 shadow-sm">
+          <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-white/10">
+            <div>
+              <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-300">
+                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                <span>KikiMooTv AI Production Studio</span>
+              </div>
+              <h2 className="text-lg font-semibold text-white mt-1">
+                {activeJob
+                  ? activeJob.script?.title_working ?? activeJob.source_title
+                  : 'AI Scripting, Diffusion Video & Expressive Voice Engine'}
+              </h2>
+              {activeProgress && (
+                <p className="text-xs text-slate-300 mt-0.5">
+                  Active Stage: <strong className="text-white">{activeProgress.activeStageLabel}</strong>
+                  {' · '}
+                  <span className="text-slate-400">{activeProgress.remainingSummary}</span>
+                </p>
+              )}
+            </div>
+
+            {activeProgress && (
+              <div className="text-right shrink-0">
+                <div className="text-2xl font-bold font-mono tabular-nums text-emerald-300">
+                  {activeProgress.completedPct}%
+                </div>
+                <div className="text-[11px] font-mono text-slate-400 tabular-nums">
+                  {activeProgress.remainingPct}% remaining
+                </div>
+              </div>
+            )}
+          </div>
+
+          {activeProgress && (
+            <div className="mt-4">
+              <div className="h-2.5 w-full rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-emerald-400 via-sky-400 to-indigo-400 transition-all duration-500"
+                  style={{ width: `${activeProgress.completedPct}%` }}
+                />
+              </div>
+
+              <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2.5">
+                {activeProgress.stages.map((st) => (
+                  <div
+                    key={st.id}
+                    className={`rounded-xl p-3 border text-xs ${
+                      st.state === 'completed'
+                        ? 'bg-emerald-500/10 border-emerald-400/30'
+                        : st.state === 'active'
+                          ? 'bg-amber-500/15 border-amber-400/50'
+                          : st.state === 'failed'
+                            ? 'bg-red-500/15 border-red-400/40'
+                            : 'bg-white/5 border-white/10 opacity-75'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-mono text-[10px] text-slate-400">{st.step}</span>
+                      {st.state === 'completed' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : st.state === 'active' ? (
+                        <Loader2 className="w-3.5 h-3.5 text-amber-300 animate-spin" />
+                      ) : st.state === 'failed' ? (
+                        <XCircle className="w-3.5 h-3.5 text-red-400" />
+                      ) : (
+                        <span className="w-2 h-2 rounded-full bg-slate-600" />
+                      )}
+                    </div>
+                    <p className="font-semibold text-white mt-1.5 truncate">{st.label}</p>
+                    <p className="text-[10px] text-indigo-200 font-mono truncate mt-0.5" title={st.modelLabel}>
+                      {st.modelLabel}
+                    </p>
+                    <p className="text-[10px] text-slate-300 truncate mt-1" title={st.detail}>
+                      {st.detail}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Live AI Model Architecture Inventory */}
+          <div className="mt-5 pt-4 border-t border-white/10">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                <Cpu className="w-3.5 h-3.5 text-sky-400" />
+                <span>Studio Rendering &amp; Scripting Model Pipeline</span>
+              </div>
+              <div className="flex flex-wrap gap-2 text-[10px] font-mono">
+                <span className={aiModels?.keys_configured?.gemini ? 'text-emerald-300' : 'text-amber-300'}>
+                  Gemini: {aiModels?.keys_configured?.gemini ? 'Connected' : 'Missing'}
+                </span>
+                <span className={aiModels?.keys_configured?.huggingface ? 'text-emerald-300' : 'text-amber-300'}>
+                  HuggingFace: {aiModels?.keys_configured?.huggingface ? 'Connected' : 'Add HF_TOKEN'}
+                </span>
+                <span className={aiModels?.keys_configured?.cron_renderer ? 'text-emerald-300' : 'text-amber-300'}>
+                  Cloud CI: {aiModels?.keys_configured?.cron_renderer ? 'Ready' : 'Needs Token'}
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 text-[11px]">
+              <div className="rounded-lg bg-white/5 border border-white/10 p-2.5">
+                <p className="font-semibold text-sky-300">1. Trend &amp; Brief Analysis</p>
+                <p className="text-slate-300 font-mono mt-1 break-words">
+                  {(aiModels?.scripting_brief ?? ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.8-flash']).join(' -> ')}
+                </p>
+              </div>
+              <div className="rounded-lg bg-white/5 border border-white/10 p-2.5">
+                <p className="font-semibold text-indigo-300">2. Scriptwriter &amp; Storyboard</p>
+                <p className="text-slate-300 font-mono mt-1 break-words">
+                  {(aiModels?.script_generation ?? ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon']).join(' -> ')}
+                </p>
+              </div>
+              <div className="rounded-lg bg-white/5 border border-white/10 p-2.5">
+                <p className="font-semibold text-emerald-300">3. Photoreal / Pixar Keyframes</p>
+                <p className="text-slate-300 font-mono mt-1 break-words">
+                  {(aiModels?.keyframe_imaging ?? ['gemini-3.1-flash-image-preview', 'black-forest-labs/FLUX.1-schnell']).join(' -> ')}
+                </p>
+              </div>
+              <div className="rounded-lg bg-white/5 border border-white/10 p-2.5">
+                <p className="font-semibold text-amber-300">4. AI Video Rendering Engine</p>
+                <p className="text-slate-300 font-mono mt-1 break-words">
+                  {(aiModels?.video_rendering ?? ['Wan-AI/Wan2.2-I2V-A14B', 'Lightricks/LTX-2.3', 'Wan-AI/Wan2.2-TI2V-5B']).slice(0, 4).join(' -> ')}
+                </p>
+              </div>
+              <div className="rounded-lg bg-white/5 border border-white/10 p-2.5">
+                <p className="font-semibold text-pink-300">5. Expressive Kids Voice &amp; Audio</p>
+                <p className="text-slate-300 font-mono mt-1 break-words">
+                  {(aiModels?.voice_audio ?? ['gemini-2.5-pro-preview-tts', 'gemini-3.8-flash-tts', 'edge-tts']).slice(0, 3).join(' -> ')}
+                </p>
+              </div>
+              <div className="rounded-lg bg-white/5 border border-white/10 p-2.5">
+                <p className="font-semibold text-purple-300">6. Cloud Clip Cut &amp; Fallback 3D</p>
+                <p className="text-slate-300 font-mono mt-1 break-words">
+                  yt-dlp + FFmpeg Crop + Three.js WebGL 3D Stage
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+
         {!activeJob ? (
           <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
             <Film className="w-9 h-9 text-slate-300 mx-auto mb-3" />
             <h2 className="text-base font-semibold text-slate-900">Select or Produce a Short</h2>
             <p className="text-sm text-slate-500 mt-1 max-w-md mx-auto">
-              Each production job contains an original creative brief, 9:16 Google Flow scene prompts, voice narration preview, COPPA QA scores, and trending SEO metadata.
+              Each production job contains a dynamic trend comparison verdict, 9:16 scene prompts, voice narration preview, COPPA QA scores, and trending SEO metadata.
             </p>
           </div>
         ) : (
@@ -483,7 +634,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
                   <div>
                     <h3 className="text-base font-semibold text-slate-900">
-                      Google Flow Studio 9:16 Storyboard
+                      KikiMooTv Studio 9:16 Storyboard
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
                       {activeJob.script.scenes.length} scenes · {activeJob.script.total_target_seconds}s total · {activeJob.script.bpm} BPM · Pack folder: <code className="text-slate-700">{activeJob.flow_pack_dir ?? 'data/flow_packs'}</code>

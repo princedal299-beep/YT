@@ -68,7 +68,7 @@ type TabKey = 'overview' | 'scout' | 'studio' | 'schedule' | 'instagram' | 'hist
 const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { key: 'overview', label: 'Pipeline Overview', icon: LayoutDashboard },
   { key: 'scout', label: '24/7 Trend DB & Clips', icon: Radio },
-  { key: 'studio', label: 'Flow Studio & QA', icon: Film },
+  { key: 'studio', label: 'KikiMooTv Studio', icon: Film },
   { key: 'schedule', label: '4-Hour Schedule', icon: CalendarClock },
   { key: 'instagram', label: 'Instagram Reels', icon: Instagram },
   { key: 'history', label: 'Posted History & Audit', icon: History },

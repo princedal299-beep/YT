@@ -1414,3 +1414,114 @@ test('dynamic trend comparison picks higher relevance winner between scraped YT 
   assert.equal(jobB.script.visual_mood, 'Photorealistic cute toddler + Pixar talking mango glass');
   assert.ok(jobB.script.total_target_seconds >= 20 && jobB.script.total_target_seconds <= 30);
 });
+
+test('studio ai_models inventory and progress telemetry track scripting, rendering, completed vs remaining % accurately', async () => {
+  const { call } = createMockEnv({
+    HF_TOKEN: 'hf_inference_test_key',
+    CRON_AUTH_TOKEN: 'cron-tok-secret-123456',
+  });
+
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const stRes = await call('/api/state', { headers: { cookie } });
+  assert.equal(stRes.status, 200);
+  const st = await stRes.json();
+
+  assert.ok(st.ai_models);
+  assert.ok(st.ai_models.scripting_brief.includes('gemini-3.5-flash-lite'));
+  assert.ok(st.ai_models.script_generation.includes('gemini-4-hydrogen'));
+  assert.ok(st.ai_models.video_rendering.includes('Wan-AI/Wan2.2-I2V-A14B'));
+  assert.ok(st.ai_models.keyframe_imaging.includes('black-forest-labs/FLUX.1-schnell'));
+  assert.ok(st.ai_models.voice_audio.includes('gemini-2.5-pro-preview-tts'));
+  assert.equal(st.ai_models.keys_configured.huggingface, true);
+  assert.equal(st.ai_models.keys_configured.cron_renderer, true);
+
+  const { computeStudioPipelineProgress } = await import('../src/utils/studioProgress.ts');
+  const baseJob = {
+    job_id: 'job_abc123',
+    source_video_id: 'yt123',
+    source_title: 'Funny Talking Berry',
+    status: 'awaiting_flow_render',
+    brief: {
+      brief_id: 'br_1',
+      source_video_id: 'yt123',
+      target_format: 'nursery_rhyme',
+      hook_pattern_0_3s: 'Look!',
+      core_educational_theme: 'Comedy',
+      emotional_tone: 'happy',
+      bpm_suggestion: 120,
+      color_palette: [],
+      pacing_beats: [],
+      trending_keywords: [],
+      originality_notes: 'original',
+      created_at: new Date().toISOString(),
+    },
+    script: {
+      script_id: 'scr_1',
+      brief_id: 'br_1',
+      title_working: 'Talking Berry Short',
+      content_format: 'nursery_rhyme',
+      age_group: '2-5',
+      language: 'en',
+      hook_line: 'Hi!',
+      moral_or_learning_goal: 'Laugh',
+      music_prompt: 'marimba',
+      bpm: 120,
+      total_target_seconds: 24,
+      scenes: [{ scene_index: 1, duration_seconds: 24, narration_or_lyric: 'Hi', caption_text: 'Hi', character_ids: ['a'], camera_motion: 'pan', fresh_visual_focus: 'x', visual_prompt: 'y', sfx_cue: null }],
+      full_narration_text: 'Hi',
+      created_at: new Date().toISOString(),
+    },
+    flow_pack_dir: null,
+    flow_renders_received: 0,
+    qa_report: {
+      job_id: 'job_abc123',
+      passed: true,
+      technical_ok: true,
+      child_safe_score: 0.99,
+      originality_score: 0.98,
+      uniqueness_score: 0.95,
+      no_cached_image_reuse: true,
+      duration_seconds: 24,
+      resolution: '1080x1920',
+      reasons: [],
+      checked_at: new Date().toISOString(),
+    },
+    publish_metadata: null,
+    youtube_video_id: null,
+    scheduled_publish_at: null,
+    published_at: null,
+    error_message: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+
+  // Stage 4 active (awaiting AI video render) -> 50% completed / 50% remaining
+  const pRender = computeStudioPipelineProgress(baseJob, st.ai_models);
+  assert.equal(pRender.completedPct, 50);
+  assert.equal(pRender.remainingPct, 50);
+  assert.equal(pRender.stages.find((s) => s.id === 'render')?.state, 'active');
+  assert.ok(pRender.activeRenderModel.includes('Wan-AI/Wan2.2-I2V-A14B'));
+
+  // Rendered MP4 ready -> 78% completed / 22% remaining
+  const pReady = computeStudioPipelineProgress(
+    { ...baseJob, status: 'ready_to_publish', rendered_video_path: 'd1://job_abc123.mp4', render_engine_used: 'hf_wan22_i2v' },
+    st.ai_models,
+  );
+  assert.equal(pReady.completedPct, 78);
+  assert.equal(pReady.remainingPct, 22);
+  assert.equal(pReady.activeRenderModel, 'Hugging Face Wan2.2-I2V-A14B / LTX-2.3');
+
+  // Published -> 100% completed / 0% remaining
+  const pPub = computeStudioPipelineProgress(
+    { ...baseJob, status: 'published', rendered_video_path: 'd1://job_abc123.mp4', youtube_video_id: 'yt_999' },
+    st.ai_models,
+  );
+  assert.equal(pPub.completedPct, 100);
+  assert.equal(pPub.remainingPct, 0);
+  assert.equal(pPub.stages.every((s) => s.state === 'completed'), true);
+});

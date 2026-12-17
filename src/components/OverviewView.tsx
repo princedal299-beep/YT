@@ -3,14 +3,17 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  Cpu,
   Film,
   Layers,
   Play,
   Radio,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
 import { FORMAT_LABELS, STATUS_LABELS, type ContentFormat, type PipelineSnapshot } from '../types';
+import { computeStudioPipelineProgress } from '../utils/studioProgress';
 
 interface OverviewViewProps {
   data: PipelineSnapshot;
@@ -20,7 +23,7 @@ interface OverviewViewProps {
   onProduceBatch: () => void;
   onPublishNext: () => void;
   onNavigate: (
-    tab: 'overview' | 'scout' | 'studio' | 'schedule' | 'history' | 'settings',
+    tab: 'overview' | 'scout' | 'studio' | 'schedule' | 'instagram' | 'history' | 'settings',
     jobId?: string,
   ) => void;
 }
@@ -95,6 +98,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const todayUtc = new Date().toISOString().slice(0, 10);
   const todaySummary = data.posted_history?.daily.find((d) => d.date_utc === todayUtc);
   const dailyGoal = data.settings.videos_per_day ?? 6;
+  const spotlightJob =
+    data.jobs.find((j) => j.status === 'awaiting_flow_render') ||
+    data.jobs.find((j) => j.status === 'ready_to_publish') ||
+    data.jobs[0] ||
+    null;
+  const spotlightProg = spotlightJob
+    ? computeStudioPipelineProgress(spotlightJob, data.ai_models)
+    : null;
+  const aiModels = data.ai_models;
 
   const handleQuickProduce = (e: React.FormEvent) => {
     e.preventDefault();
@@ -310,13 +322,69 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               )}
               <button
                 type="button"
-                onClick={() => onNavigate('studio')}
-                className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-900 whitespace-nowrap"
+                onClick={() => onNavigate('studio', spotlightJob?.job_id)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 whitespace-nowrap"
               >
+                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
                 Open Studio
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>
+          </div>
+
+          {/* Live AI Studio Models & Progress Spotlight */}
+          <div className="mt-4 mb-3 rounded-xl bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-white p-4 border border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-indigo-200">
+                <Cpu className="w-3.5 h-3.5 text-emerald-400" />
+                <span>KikiMooTv Studio AI Stack</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                <span className="px-2 py-0.5 rounded bg-white/10 text-sky-200">
+                  Script: {aiModels?.script_generation?.[0] ?? 'gemini-4-hydrogen'}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-white/10 text-amber-200">
+                  Video: {aiModels?.video_rendering?.[0] ?? 'Wan-AI/Wan2.2-I2V-A14B'}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-white/10 text-emerald-200">
+                  Image: {aiModels?.keyframe_imaging?.[3] ?? 'FLUX.1-schnell'}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-white/10 text-pink-200">
+                  Voice: {aiModels?.voice_audio?.[0] ?? 'gemini-2.5-pro-preview-tts'}
+                </span>
+              </div>
+            </div>
+
+            {spotlightJob && spotlightProg ? (
+              <div className="mt-3 pt-3 border-t border-white/10">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-white truncate">
+                    {spotlightJob.script?.title_working ?? spotlightJob.source_title}
+                  </span>
+                  <span className="font-mono text-[11px] text-emerald-300 shrink-0 tabular-nums">
+                    {spotlightProg.completedPct}% completed · {spotlightProg.remainingPct}% remaining
+                  </span>
+                </div>
+                <div className="mt-2 h-2 w-full rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-emerald-400 via-sky-400 to-indigo-400 transition-all duration-500"
+                    style={{ width: `${spotlightProg.completedPct}%` }}
+                  />
+                </div>
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+                  <span>
+                    Stage: <strong className="text-white">{spotlightProg.activeStageLabel}</strong>
+                  </span>
+                  <span className="font-mono text-amber-200 truncate">
+                    Model: {spotlightProg.activeRenderModel}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <p className="mt-2.5 text-[11px] text-slate-300">
+                All scripting, diffusion, Pixar keyframe, and expressive TTS models ready. Run the pipeline or click Open Studio.
+              </p>
+            )}
           </div>
 
           {data.jobs.length === 0 ? (
@@ -324,52 +392,70 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <Film className="w-8 h-8 text-slate-300 mb-3" />
               <p className="text-sm font-medium text-slate-900">No Shorts produced yet</p>
               <p className="text-xs text-slate-500 mt-1 max-w-sm">
-                Scout the reference kids channels or enter a custom rhyme idea on the left to create your first original 9:16 storyboard and Google Flow prompt pack.
+                Scout reference YouTube Shorts or click Run Production Pipeline to open your AI Studio storyboard.
               </p>
             </div>
           ) : (
             <div className="divide-y divide-slate-100 mt-1">
-              {data.jobs.slice(0, 6).map((job) => (
-                <button
-                  key={job.job_id}
-                  type="button"
-                  onClick={() => onNavigate('studio', job.job_id)}
-                  className="w-full py-3.5 flex items-center justify-between gap-4 text-left hover:bg-slate-50 px-2 -mx-2 rounded-lg transition-colors"
-                >
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-900 truncate">
-                      {job.script?.title_working ?? job.source_title}
-                    </p>
-                    <p className="text-xs text-slate-500 mt-0.5 truncate">
-                      {job.script ? FORMAT_LABELS[job.script.content_format] : 'Draft'}
-                      {' · '}
-                      {job.script ? `${job.script.total_target_seconds}s` : '—'}
-                      {' · '}
-                      {job.qa_report
-                        ? `COPPA ${(job.qa_report.child_safe_score * 100).toFixed(0)}% / IP ${(job.qa_report.originality_score * 100).toFixed(0)}%`
-                        : 'Pending QA'}
-                    </p>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <span
-                      className={`text-xs font-medium ${
-                        job.status === 'qa_failed' || job.status === 'rejected'
-                          ? 'text-red-700'
-                          : job.status === 'scheduled' || job.status === 'published' || job.status === 'ready_to_publish'
-                            ? 'text-emerald-700'
-                            : 'text-amber-700'
-                      }`}
-                    >
-                      {STATUS_LABELS[job.status]}
-                    </span>
-                    <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
-                      {job.scheduled_publish_at
-                        ? formatUtcShort(job.scheduled_publish_at)
-                        : job.job_id}
+              {data.jobs.slice(0, 6).map((job) => {
+                const prog = computeStudioPipelineProgress(job, data.ai_models);
+                return (
+                  <button
+                    key={job.job_id}
+                    type="button"
+                    onClick={() => onNavigate('studio', job.job_id)}
+                    className="w-full py-3.5 flex items-center justify-between gap-4 text-left hover:bg-slate-50 px-2 -mx-2 rounded-lg transition-colors"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-medium text-slate-900 truncate">
+                        {job.script?.title_working ?? job.source_title}
+                      </p>
+                      <p className="text-xs text-slate-500 mt-0.5 truncate">
+                        {job.script ? FORMAT_LABELS[job.script.content_format] : 'Draft'}
+                        {' · '}
+                        {job.script ? `${job.script.total_target_seconds}s` : '—'}
+                        {' · '}
+                        {prog.activeRenderModel}
+                      </p>
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <div className="flex-1 h-1.5 rounded-full bg-slate-100 overflow-hidden max-w-[180px]">
+                          <div
+                            className={`h-full rounded-full ${
+                              job.status === 'qa_failed' || job.status === 'rejected'
+                                ? 'bg-red-500'
+                                : prog.completedPct === 100
+                                  ? 'bg-emerald-600'
+                                  : 'bg-indigo-600'
+                            }`}
+                            style={{ width: `${prog.completedPct}%` }}
+                          />
+                        </div>
+                        <span className="text-[10px] font-mono text-slate-500 tabular-nums">
+                          {prog.completedPct}% / {prog.remainingPct}% left
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                </button>
-              ))}
+                    <div className="text-right shrink-0">
+                      <span
+                        className={`text-xs font-medium ${
+                          job.status === 'qa_failed' || job.status === 'rejected'
+                            ? 'text-red-700'
+                            : job.status === 'scheduled' || job.status === 'published' || job.status === 'ready_to_publish'
+                              ? 'text-emerald-700'
+                              : 'text-amber-700'
+                        }`}
+                      >
+                        {STATUS_LABELS[job.status]}
+                      </span>
+                      <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
+                        {job.scheduled_publish_at
+                          ? formatUtcShort(job.scheduled_publish_at)
+                          : job.job_id}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>

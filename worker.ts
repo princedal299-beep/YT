@@ -3274,6 +3274,44 @@ export default {
           ffmpeg: Boolean(env.CRON_AUTH_TOKEN?.trim()),
           ytdlp: Boolean(env.CRON_AUTH_TOKEN?.trim()),
         },
+        ai_models: {
+          scripting_brief: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.8-flash'],
+          script_generation: [
+            env.GEMINI_TEXT_MODEL?.trim() || 'gemini-4-hydrogen',
+            'gemini-4-neon',
+            'gemini-4-carbon',
+          ],
+          keyframe_imaging: [
+            'gemini-3.1-flash-image-preview',
+            'gemini-3.1-flash-image',
+            'gemini-3-pro-image-preview',
+            'black-forest-labs/FLUX.1-schnell',
+          ],
+          video_rendering: [
+            'Wan-AI/Wan2.2-I2V-A14B',
+            'Lightricks/LTX-2.3',
+            'Wan-AI/Wan2.1-I2V-14B-720P',
+            'Wan-AI/Wan2.2-TI2V-5B',
+            'Wan-AI/Wan2.1-T2V-14B',
+            'zai-org/CogVideoX-5b',
+          ],
+          voice_audio: [
+            'gemini-2.5-pro-preview-tts',
+            'gemini-3.8-flash-tts',
+            'gemini-3.8-flash-lite-tts',
+            'gemini-2.5-flash-preview-tts',
+            'edge-tts (en-US-AnaNeural)',
+          ],
+          clip_remix: ['yt-dlp + FFmpeg (1080x1920 + TTS)'],
+          keys_configured: {
+            gemini: Boolean(env.GEMINI_API_KEY?.trim()),
+            huggingface: Boolean(env.HF_TOKEN?.trim()),
+            openrouter: Boolean(env.OPENROUTER_API_KEY?.trim()),
+            cron_renderer: Boolean(env.CRON_AUTH_TOKEN?.trim()),
+            youtube: Boolean(env.YOUTUBE_CLIENT_ID?.trim() && env.YOUTUBE_REFRESH_TOKEN?.trim()),
+            instagram: Boolean(env.INSTAGRAM_ACCESS_TOKEN?.trim()),
+          },
+        },
         daemon: await (async () => {
           const lock = await getAgentLock(env.DB);
           return {

@@ -384,6 +384,23 @@ export interface DaemonStatus {
   last_error: string | null;
 }
 
+export interface AiModelsInventory {
+  scripting_brief: string[];
+  script_generation: string[];
+  keyframe_imaging: string[];
+  video_rendering: string[];
+  voice_audio: string[];
+  clip_remix: string[];
+  keys_configured: {
+    gemini: boolean;
+    huggingface: boolean;
+    openrouter: boolean;
+    cron_renderer: boolean;
+    youtube: boolean;
+    instagram: boolean;
+  };
+}
+
 export interface PipelineSnapshot {
   channels: ChannelSource[];
   trending_seed_keywords: string[];
@@ -412,6 +429,7 @@ export interface PipelineSnapshot {
   };
   clip_plans?: SafeClipPlan[];
   clip_tools?: { ffmpeg: boolean; ytdlp: boolean };
+  ai_models?: AiModelsInventory;
   daemon?: DaemonStatus;
   instagram?: {
     enabled: boolean;
