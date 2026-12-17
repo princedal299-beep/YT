@@ -1248,7 +1248,7 @@ async function renderHfVideoToR2(env: Env, jobId: string, script: KidsScript): P
     .join(' ')
     .slice(0, 420);
   const prompt = `Photorealistic 3D Pixar-quality kids animated vertical Short 9:16, expressive smiling toddler and friendly characters, ${script.unique_world ?? 'storybook world'}, cinematic warm lighting, smooth motion. ${sceneText}`;
-  const models = ['Wan-AI/Wan2.2-TI2V-5B', 'Wan-AI/Wan2.1-T2V-14B'];
+  const models = ['Wan-AI/Wan2.1-T2V-1.3B', 'Lightricks/LTX-Video-0.9.5', 'Wan-AI/Wan2.2-TI2V-5B'];
   for (const model of models) {
     try {
       const resp = await fetch(`https://router.huggingface.co/hf-inference/models/${model}`, {
@@ -3282,18 +3282,22 @@ export default {
             'gemini-4-carbon',
           ],
           keyframe_imaging: [
-            'gemini-3.1-flash-image-preview',
-            'gemini-3.1-flash-image',
-            'gemini-3-pro-image-preview',
+            'Tongyi-MAI/Z-Image-Turbo',
+            'krea/Krea-2-Turbo',
+            'Qwen/Qwen-Image',
+            'ideogram-ai/ideogram-4-fp8',
             'black-forest-labs/FLUX.1-schnell',
+            'black-forest-labs/FLUX.1-dev',
+            'gemini-3.1-flash-image-preview',
           ],
           video_rendering: [
-            'Wan-AI/Wan2.2-I2V-A14B',
             'Lightricks/LTX-2.3',
-            'Wan-AI/Wan2.1-I2V-14B-720P',
+            'Lightricks/LTX-2',
+            'Wan-AI/Wan2.1-T2V-1.3B',
             'Wan-AI/Wan2.2-TI2V-5B',
-            'Wan-AI/Wan2.1-T2V-14B',
-            'zai-org/CogVideoX-5b',
+            'Wan-AI/Wan2.2-I2V-A14B',
+            'Lightricks/LTX-Video-0.9.5',
+            'Wan-AI/Wan2.1-I2V-14B-720P',
           ],
           voice_audio: [
             'gemini-2.5-pro-preview-tts',

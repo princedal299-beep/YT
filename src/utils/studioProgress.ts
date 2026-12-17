@@ -20,14 +20,14 @@ export interface StudioPipelineProgress {
 }
 
 export function resolveRenderEngineLabel(
-  job: Pick<ProductionJob, 'render_engine_used' | 'clip_plan' | 'source_video_id'>,
+  job: Pick<ProductionJob, 'render_engine_used' | 'clip_plan' | 'source_video_id' | 'script' | 'source_title'>,
   aiModels?: AiModelsInventory,
 ): string {
   if (job.render_engine_used === 'hf_wan22_i2v') {
-    return 'Hugging Face Wan2.2-I2V-A14B / LTX-2.3';
+    return 'Hugging Face Multi-Model (LTX-2.3 / Wan2.2)';
   }
   if (job.render_engine_used === 'gemini_pixar_motion') {
-    return 'Gemini 3.1 Image + FLUX.1-schnell Motion';
+    return 'Gemini 3.1 Image + Z-Image-Turbo / FLUX Motion';
   }
   if (job.render_engine_used === 'gemini_omni') {
     return 'Gemini Omni 1.2 Flash';
@@ -38,13 +38,20 @@ export function resolveRenderEngineLabel(
   if (job.render_engine_used === 'threejs_3d') {
     return 'KikiMooTv Three.js 3D Stage';
   }
-  if (job.render_engine_used === 'local_storybook' && job.source_video_id.startsWith('custom_')) {
+  if (job.render_engine_used === 'local_storybook' && (job.source_video_id || '').startsWith('custom_')) {
     return 'Custom Admin MP4 Upload';
   }
   if (aiModels?.keys_configured?.huggingface) {
-    return `${aiModels.video_rendering[0] || 'Wan-AI/Wan2.2-I2V-A14B'} + ${aiModels.keyframe_imaging[0] || 'Gemini Image'}`;
+    const hay = `${job.source_title || ''} ${job.script?.title_working || ''} ${job.script?.visual_mood || ''}`.toLowerCase();
+    if (/photoreal|toddler|baby|talking food|fruit|smoothie|comedy|prank|laugh/.test(hay)) {
+      return 'Krea-2-Turbo + Wan-AI/Wan2.2-I2V-A14B';
+    }
+    if (/story|adventure|moral|fairy|illustrated|lullaby|bedtime|pixar/.test(hay)) {
+      return 'Qwen-Image + Lightricks/LTX-2';
+    }
+    return `${aiModels.video_rendering[0] || 'Lightricks/LTX-2.3'} + ${aiModels.keyframe_imaging[0] || 'Tongyi-MAI/Z-Image-Turbo'}`;
   }
-  return 'KikiMooTv Cloud AI Pipeline (HF Wan2.2 / Three.js)';
+  return 'KikiMooTv Cloud AI Pipeline (LTX-2.3 / Wan2.2 / Three.js)';
 }
 
 export function computeStudioPipelineProgress(

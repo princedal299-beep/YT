@@ -161,29 +161,43 @@ export const Stage3DPreview: React.FC<Stage3DPreviewProps> = ({
       }
     };
 
-    const stage = new NurseryStageController(
-      mount,
-      (canvas) => {
-        if (recorder.isRecording()) {
-          recorder.drawFrame(canvas, overlayRef.current);
-        }
-      },
-      (lost) => setWebglLost(lost),
-      { onInteract: handleInteract }
-    );
-    stageRef.current = stage;
+    try {
+      const stage = new NurseryStageController(
+        mount,
+        (canvas) => {
+          if (recorder.isRecording()) {
+            recorder.drawFrame(canvas, overlayRef.current);
+          }
+        },
+        (lost) => setWebglLost(lost),
+        { onInteract: handleInteract },
+      );
+      stageRef.current = stage;
 
-    return () => {
-      if (speechTimeoutRef.current !== null) {
-        window.clearTimeout(speechTimeoutRef.current);
-      }
-      void recorder.stop();
-      audio.dispose();
-      stage.dispose();
-      stageRef.current = null;
-      audioRef.current = null;
-      recorderRef.current = null;
-    };
+      return () => {
+        if (speechTimeoutRef.current !== null) {
+          window.clearTimeout(speechTimeoutRef.current);
+        }
+        void recorder.stop();
+        audio.dispose();
+        stage.dispose();
+        stageRef.current = null;
+        audioRef.current = null;
+        recorderRef.current = null;
+      };
+    } catch {
+      setWebglLost(true);
+      return () => {
+        if (speechTimeoutRef.current !== null) {
+          window.clearTimeout(speechTimeoutRef.current);
+        }
+        void recorder.stop();
+        audio.dispose();
+        stageRef.current = null;
+        audioRef.current = null;
+        recorderRef.current = null;
+      };
+    }
   }, []);
 
   useEffect(() => {
@@ -198,7 +212,11 @@ export const Stage3DPreview: React.FC<Stage3DPreviewProps> = ({
     setStatusMsg(null);
     audioRef.current?.stop();
     audioRef.current?.clearVoice();
-    stageRef.current?.loadScene(project.worldTheme, project.timeOfDay, project.characters);
+    try {
+      stageRef.current?.loadScene(project.worldTheme, project.timeOfDay, project.characters);
+    } catch {
+      setWebglLost(true);
+    }
   }, [project]);
 
   useEffect(() => {

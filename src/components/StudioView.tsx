@@ -17,6 +17,7 @@ import {
 import { fetchFlowPack } from '../api';
 import { FORMAT_LABELS, STATUS_LABELS, type PipelineSnapshot, type ProductionJob } from '../types';
 import { computeStudioPipelineProgress } from '../utils/studioProgress';
+import { ErrorBoundary } from './ErrorBoundary';
 import { Stage3DPreview } from './Stage3DPreview';
 
 interface StudioViewProps {
@@ -61,7 +62,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const [uploadMode, setUploadMode] = useState<'schedule' | 'publish_now'>('schedule');
   const [customScheduleAt, setCustomScheduleAt] = useState('');
 
-  const filteredJobs = data.jobs.filter((job) => {
+  const jobsList = Array.isArray(data?.jobs) ? data.jobs : [];
+  const filteredJobs = jobsList.filter((job) => {
     if (statusFilter === 'active') {
       return !['published', 'rejected'].includes(job.status);
     }
@@ -72,7 +74,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
   });
 
   const activeJob: ProductionJob | null =
-    data.jobs.find((j) => j.job_id === selectedJobId) ?? filteredJobs[0] ?? data.jobs[0] ?? null;
+    jobsList.find((j) => j.job_id === selectedJobId) ?? filteredJobs[0] ?? jobsList[0] ?? null;
   const activeProgress = activeJob
     ? computeStudioPipelineProgress(activeJob, data.ai_models)
     : null;
@@ -212,7 +214,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                       className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                         job.render_engine_used === 'clip_cut_ci' || Boolean(job.clip_plan)
                           ? 'bg-amber-100 text-amber-800'
-                          : job.source_video_id.startsWith('custom_') &&
+                          : (job.source_video_id || '').startsWith('custom_') &&
                               job.render_engine_used === 'local_storybook'
                             ? 'bg-purple-100 text-purple-800'
                             : 'bg-sky-100 text-sky-800'
@@ -220,10 +222,10 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     >
                       {job.render_engine_used === 'clip_cut_ci' || Boolean(job.clip_plan)
                         ? 'Clip Cut'
-                        : job.source_video_id.startsWith('custom_') &&
+                        : (job.source_video_id || '').startsWith('custom_') &&
                             job.render_engine_used === 'local_storybook'
                           ? 'Custom'
-                          : 'AI 3D'}
+                          : 'AI Video'}
                     </span>
                   </div>
                   <div
@@ -419,7 +421,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                   <p className="text-xs text-slate-500 mt-1">
                     {activeJob.render_engine_used === 'clip_cut_ci' || Boolean(activeJob.clip_plan)
                       ? 'Creation Source: Cut from Scraper (yt-dlp + FFmpeg)'
-                      : activeJob.source_video_id.startsWith('custom_') &&
+                      : (activeJob.source_video_id || '').startsWith('custom_') &&
                           activeJob.render_engine_used === 'local_storybook'
                         ? 'Creation Source: Custom Admin Upload'
                         : 'Creation Source: AI Generated'}
@@ -582,11 +584,16 @@ export const StudioView: React.FC<StudioViewProps> = ({
             </div>
 
             {activeJob.script && (
-              <Stage3DPreview
-                job={activeJob}
-                onSynthesizeAudio={onSynthesizeAudio}
-                onSaveRecordedVideo={onSaveRecordedVideo}
-              />
+              <ErrorBoundary
+                fallbackTitle="Interactive 3D Stage Fallback (AI MP4 Rendering Continues Normally)"
+                resetKey={activeJob.job_id}
+              >
+                <Stage3DPreview
+                  job={activeJob}
+                  onSynthesizeAudio={onSynthesizeAudio}
+                  onSaveRecordedVideo={onSaveRecordedVideo}
+                />
+              </ErrorBoundary>
             )}
 
             {/* Rendered 9:16 3D Video Preview */}
@@ -637,7 +644,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                       KikiMooTv Studio 9:16 Storyboard
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      {activeJob.script.scenes.length} scenes · {activeJob.script.total_target_seconds}s total · {activeJob.script.bpm} BPM · Pack folder: <code className="text-slate-700">{activeJob.flow_pack_dir ?? 'data/flow_packs'}</code>
+                      {(activeJob.script.scenes || []).length} scenes · {activeJob.script.total_target_seconds}s total · {activeJob.script.bpm} BPM · Pack folder: <code className="text-slate-700">{activeJob.flow_pack_dir ?? 'data/flow_packs'}</code>
                     </p>
                     {(activeJob.script.unique_world || activeJob.script.visual_mood || activeJob.script.concept_fingerprint) && (
                       <p className="text-xs text-slate-600 mt-1">
@@ -731,7 +738,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
                 {/* Scene List */}
                 <div className="divide-y divide-slate-100 mt-2">
-                  {activeJob.script.scenes.map((scene) => {
+                  {(activeJob.script.scenes || []).map((scene) => {
                     const copyKey = `${activeJob.job_id}-s${scene.scene_index}`;
                     return (
                       <div key={scene.scene_index} className="py-4 space-y-2">
@@ -745,7 +752,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                             {' · '}
                             {scene.camera_motion}
                             {' · '}
-                            {scene.character_ids.join(', ')}
+                            {(scene.character_ids || []).join(', ')}
                             {scene.scene_seed ? ` · Seed ${scene.scene_seed}` : ''}
                           </div>
                           <button
@@ -863,9 +870,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
                         </span>
                       </p>
 
-                      {activeJob.qa_report.reasons.length > 0 && (
+                      {(activeJob.qa_report.reasons || []).length > 0 && (
                         <ul className="pt-2 space-y-1 text-xs text-red-700 list-disc pl-4">
-                          {activeJob.qa_report.reasons.map((r, i) => (
+                          {(activeJob.qa_report.reasons || []).map((r, i) => (
                             <li key={i}>{r}</li>
                           ))}
                         </ul>
@@ -911,7 +918,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     <div>
                       <p className="text-slate-500 font-medium">Trending Hashtags</p>
                       <p className="text-slate-800 font-mono mt-0.5">
-                        {activeJob.publish_metadata.hashtags.join('  ')}
+                        {(activeJob.publish_metadata.hashtags || []).join('  ')}
                       </p>
                     </div>
                     <p className="pt-2 border-t border-slate-100 text-slate-500">

@@ -1434,8 +1434,12 @@ test('studio ai_models inventory and progress telemetry track scripting, renderi
   assert.ok(st.ai_models);
   assert.ok(st.ai_models.scripting_brief.includes('gemini-3.5-flash-lite'));
   assert.ok(st.ai_models.script_generation.includes('gemini-4-hydrogen'));
+  assert.ok(st.ai_models.video_rendering.includes('Lightricks/LTX-2.3'));
+  assert.ok(st.ai_models.video_rendering.includes('Wan-AI/Wan2.1-T2V-1.3B'));
   assert.ok(st.ai_models.video_rendering.includes('Wan-AI/Wan2.2-I2V-A14B'));
-  assert.ok(st.ai_models.keyframe_imaging.includes('black-forest-labs/FLUX.1-schnell'));
+  assert.ok(st.ai_models.keyframe_imaging.includes('Tongyi-MAI/Z-Image-Turbo'));
+  assert.ok(st.ai_models.keyframe_imaging.includes('krea/Krea-2-Turbo'));
+  assert.ok(st.ai_models.keyframe_imaging.includes('Qwen/Qwen-Image'));
   assert.ok(st.ai_models.voice_audio.includes('gemini-2.5-pro-preview-tts'));
   assert.equal(st.ai_models.keys_configured.huggingface, true);
   assert.equal(st.ai_models.keys_configured.cron_renderer, true);
@@ -1500,12 +1504,26 @@ test('studio ai_models inventory and progress telemetry track scripting, renderi
     updated_at: new Date().toISOString(),
   };
 
-  // Stage 4 active (awaiting AI video render) -> 50% completed / 50% remaining
+  // Stage 4 active (awaiting AI video render) -> 50% completed / 50% remaining with purpose-routed models
   const pRender = computeStudioPipelineProgress(baseJob, st.ai_models);
   assert.equal(pRender.completedPct, 50);
   assert.equal(pRender.remainingPct, 50);
   assert.equal(pRender.stages.find((s) => s.id === 'render')?.state, 'active');
-  assert.ok(pRender.activeRenderModel.includes('Wan-AI/Wan2.2-I2V-A14B'));
+  assert.ok(pRender.activeRenderModel.includes('Lightricks/LTX-2.3'));
+
+  // Photoreal / Toddler Comedy purpose routes to Krea-2-Turbo + Wan2.2-I2V-A14B
+  const pPhoto = computeStudioPipelineProgress(
+    { ...baseJob, source_title: 'Photoreal toddler laughing with smoothie' },
+    st.ai_models,
+  );
+  assert.equal(pPhoto.activeRenderModel, 'Krea-2-Turbo + Wan-AI/Wan2.2-I2V-A14B');
+
+  // Story / Adventure purpose routes to Qwen-Image + Lightricks/LTX-2
+  const pStory = computeStudioPipelineProgress(
+    { ...baseJob, source_title: 'Bedtime Storybook Adventure' },
+    st.ai_models,
+  );
+  assert.equal(pStory.activeRenderModel, 'Qwen-Image + Lightricks/LTX-2');
 
   // Rendered MP4 ready -> 78% completed / 22% remaining
   const pReady = computeStudioPipelineProgress(
@@ -1514,7 +1532,7 @@ test('studio ai_models inventory and progress telemetry track scripting, renderi
   );
   assert.equal(pReady.completedPct, 78);
   assert.equal(pReady.remainingPct, 22);
-  assert.equal(pReady.activeRenderModel, 'Hugging Face Wan2.2-I2V-A14B / LTX-2.3');
+  assert.equal(pReady.activeRenderModel, 'Hugging Face Multi-Model (LTX-2.3 / Wan2.2)');
 
   // Published -> 100% completed / 0% remaining
   const pPub = computeStudioPipelineProgress(

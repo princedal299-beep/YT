@@ -34,17 +34,37 @@ const IMAGE_MODELS = [
   'gemini-nano-banana-2.1',
 ];
 
-const HF_I2V_MODELS = [
-  'Wan-AI/Wan2.2-I2V-A14B',
-  'Lightricks/LTX-2.3',
-  'Wan-AI/Wan2.1-I2V-14B-720P',
-];
+const HF_STYLE_PROFILES = {
+  photoreal_comedy: {
+    label: 'Photorealistic Talking / Comedy',
+    image: ['krea/Krea-2-Turbo', 'Tongyi-MAI/Z-Image-Turbo', 'black-forest-labs/FLUX.1-dev', 'black-forest-labs/FLUX.1-schnell'],
+    i2v: ['Lightricks/LTX-2.3', 'Wan-AI/Wan2.2-I2V-A14B', 'Wan-AI/Wan2.1-I2V-14B-720P'],
+    t2v: ['Wan-AI/Wan2.2-TI2V-5B', 'Wan-AI/Wan2.1-T2V-1.3B', 'Lightricks/LTX-Video-0.9.5'],
+  },
+  fast_rhyme_quiz: {
+    label: 'Fast Turbo Rhyme / Quiz',
+    image: ['Tongyi-MAI/Z-Image-Turbo', 'black-forest-labs/FLUX.1-schnell', 'stabilityai/stable-diffusion-xl-base-1.0'],
+    i2v: ['Lightricks/LTX-2.3', 'Lightricks/LTX-2', 'Wan-AI/Wan2.1-I2V-14B-480P'],
+    t2v: ['Wan-AI/Wan2.1-T2V-1.3B', 'Lightricks/LTX-Video-0.9.5', 'Wan-AI/Wan2.2-TI2V-5B'],
+  },
+  pixar_story: {
+    label: 'Pixar / Illustrated Storybook',
+    image: ['Qwen/Qwen-Image', 'ideogram-ai/ideogram-4-fp8', 'black-forest-labs/FLUX.1-schnell', 'Tongyi-MAI/Z-Image-Turbo'],
+    i2v: ['Lightricks/LTX-2', 'Wan-AI/Wan2.2-I2V-A14B-Diffusers', 'Wan-AI/Wan2.1-I2V-14B-720P'],
+    t2v: ['Wan-AI/Wan2.2-TI2V-5B', 'Lightricks/LTX-Video-0.9.5', 'Wan-AI/Wan2.1-T2V-14B'],
+  },
+};
 
-const HF_T2V_MODELS = [
-  'Wan-AI/Wan2.2-TI2V-5B',
-  'Wan-AI/Wan2.1-T2V-14B',
-  'zai-org/CogVideoX-5b',
-];
+function selectHfProfileForProject(project) {
+  const hay = `${project.title || ''} ${project.subtitle || ''} ${project.verses.map((v) => v.visualPrompt || v.lyric).join(' ')}`.toLowerCase();
+  if (/photoreal|toddler|baby|talking food|fruit|smoothie|drink|ice cream|comedy|prank|laugh/.test(hay)) {
+    return HF_STYLE_PROFILES.photoreal_comedy;
+  }
+  if (/story|adventure|moral|fairy|illustrated|lullaby|bedtime|pixar/.test(hay)) {
+    return HF_STYLE_PROFILES.pixar_story;
+  }
+  return HF_STYLE_PROFILES.fast_rhyme_quiz;
+}
 
 const TTS_MODELS = [
   'gemini-2.5-pro-preview-tts',
@@ -602,25 +622,32 @@ async function generateSceneKeyframe(verse, project, outPath, hfState) {
 
   if (HF_TOKEN && !hfState.exhausted) {
     const hf = await getHfClient();
+    const profile = selectHfProfileForProject(project);
     if (hf) {
-      try {
-        const imgBlob = await hf.textToImage(
-          {
-            model: 'black-forest-labs/FLUX.1-schnell',
-            provider: 'auto',
-            inputs: fullPrompt,
-            parameters: { width: 720, height: 1280 },
-          },
-          { signal: AbortSignal.timeout(90_000) },
-        );
-        const buf = Buffer.from(await imgBlob.arrayBuffer());
-        if (buf.byteLength > 8000) {
-          fs.writeFileSync(outPath, buf);
-          return true;
+      for (const imgModel of profile.image) {
+        try {
+          const imgBlob = await hf.textToImage(
+            {
+              model: imgModel,
+              provider: 'auto',
+              inputs: fullPrompt,
+              parameters: { width: 720, height: 1280 },
+            },
+            { signal: AbortSignal.timeout(75_000) },
+          );
+          const buf = Buffer.from(await imgBlob.arrayBuffer());
+          if (buf.byteLength > 8000) {
+            fs.writeFileSync(outPath, buf);
+            return true;
+          }
+        } catch (err) {
+          const msg = err?.message || String(err);
+          console.warn(`HF Image ${imgModel} skipped: ${msg.slice(0, 100)}`);
+          if (/402|403|credit|quota|payment/i.test(msg)) {
+            hfState.exhausted = true;
+            break;
+          }
         }
-      } catch (err) {
-        const msg = err?.message || String(err);
-        if (/402|403|credit|quota|payment/i.test(msg)) hfState.exhausted = true;
       }
     }
   }
@@ -632,15 +659,16 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
   const hf = await getHfClient();
   if (!hf) return false;
 
+  const profile = selectHfProfileForProject(project);
   const motionPrompt = [
     `Smooth lively animated video, ${verse.visualPrompt || verse.lyric}, natural facial expressions, smiling talking lips, cute animated gestures, gentle cinematic camera push-in, bright warm lighting`,
   ].join(' ');
 
   if (keyframePath && fs.existsSync(keyframePath)) {
     const imgBlob = new Blob([fs.readFileSync(keyframePath)], { type: 'image/png' });
-    for (const model of HF_I2V_MODELS) {
+    for (const model of profile.i2v) {
       try {
-        console.log(`Animating scene with HF I2V (${model})...`);
+        console.log(`Animating scene [${profile.label}] with HF I2V (${model})...`);
         const vidBlob = await hf.imageToVideo(
           {
             model,
@@ -648,7 +676,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
             inputs: imgBlob,
             parameters: { prompt: motionPrompt },
           },
-          { signal: AbortSignal.timeout(180_000) },
+          { signal: AbortSignal.timeout(120_000) },
         );
         const buf = Buffer.from(await vidBlob.arrayBuffer());
         if (buf.byteLength > 15_000) {
@@ -666,16 +694,16 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
     }
   }
 
-  for (const model of HF_T2V_MODELS) {
+  for (const model of profile.t2v) {
     try {
-      console.log(`Generating scene with HF T2V (${model})...`);
+      console.log(`Generating scene [${profile.label}] with HF T2V (${model})...`);
       const vidBlob = await hf.textToVideo(
         {
           model,
           provider: 'auto',
           inputs: buildPhotorealPixarPrompt(verse, project) + ' ' + motionPrompt,
         },
-        { signal: AbortSignal.timeout(180_000) },
+        { signal: AbortSignal.timeout(120_000) },
       );
       const buf = Buffer.from(await vidBlob.arrayBuffer());
       if (buf.byteLength > 15_000) {
@@ -696,64 +724,76 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
 
 async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState) {
   const { verseTimings, totalDur, voiceFullWav, bgmWav } = audioBundle;
-  const segList = [];
+  const segList = new Array(verseTimings.length);
   let hfCount = 0;
   let keyframeCount = 0;
+  let aborted = false;
 
-  for (let i = 0; i < verseTimings.length; i += 1) {
-    const v = verseTimings[i];
-    const pngPath = path.join(outDir, `${project.id}_kf_${i}.png`);
-    const rawVidPath = path.join(outDir, `${project.id}_hf_${i}.mp4`);
-    const segPath = path.join(outDir, `${project.id}_aiseg_${i}.mp4`);
+  const CONCURRENCY = Math.min(3, Math.max(1, verseTimings.length));
+  let cursor = 0;
+  async function workerTask() {
+    while (!aborted) {
+      const i = cursor++;
+      if (i >= verseTimings.length) return;
+      const v = verseTimings[i];
+      const pngPath = path.join(outDir, `${project.id}_kf_${i}.png`);
+      const rawVidPath = path.join(outDir, `${project.id}_hf_${i}.mp4`);
+      const segPath = path.join(outDir, `${project.id}_aiseg_${i}.mp4`);
 
-    const hasKeyframe = await generateSceneKeyframe(v, project, pngPath, hfState);
-    if (hasKeyframe) keyframeCount += 1;
+      const hasKeyframe = await generateSceneKeyframe(v, project, pngPath, hfState);
+      if (hasKeyframe) keyframeCount += 1;
 
-    const hfModel = await generateSceneHfVideo(v, project, hasKeyframe ? pngPath : null, rawVidPath, hfState);
-    if (hfModel) hfCount += 1;
+      const hfModel = await generateSceneHfVideo(v, project, hasKeyframe ? pngPath : null, rawVidPath, hfState);
+      if (hfModel) hfCount += 1;
 
-    if (!hfModel && !hasKeyframe) {
-      return null;
-    }
-
-    const subText = cleanSubtitle(v.lyric, 42).replace(/'/g, '');
-    const captionVf = `drawbox=x=54:y=1530:w=972:h=160:color=0x0f172a@0.72:t=fill,drawtext=text='${subText}':x=(w-text_w)/2:y=1590:fontsize=40:fontcolor=white`;
-
-    if (hfModel) {
-      const baseVf = `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=${FPS}`;
-      try {
-        await execFileAsync(
-          'ffmpeg',
-          ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', `${baseVf},${captionVf}`, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '22', segPath],
-          { timeout: 90_000 },
-        );
-      } catch {
-        await execFileAsync(
-          'ffmpeg',
-          ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', baseVf, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '23', segPath],
-          { timeout: 90_000 },
-        );
+      if (!hfModel && !hasKeyframe) {
+        aborted = true;
+        return;
       }
-    } else {
-      const frames = Math.round(v.actualDur * FPS);
-      const panExpr = i % 2 === 0 ? "iw/2-(iw/zoom/2)+on*0.35" : "iw/2-(iw/zoom/2)-on*0.35";
-      const baseVf = `scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='min(zoom+0.0012,1.14)':x='${panExpr}':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=${FPS}`;
-      try {
-        await execFileAsync(
-          'ffmpeg',
-          ['-y', '-i', pngPath, '-vf', `${baseVf},${captionVf}`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '22', '-t', v.actualDur.toFixed(3), segPath],
-          { timeout: 90_000 },
-        );
-      } catch {
-        await execFileAsync(
-          'ffmpeg',
-          ['-y', '-i', pngPath, '-vf', baseVf, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '23', '-t', v.actualDur.toFixed(3), segPath],
-          { timeout: 90_000 },
-        );
-      }
-    }
 
-    segList.push(`file '${segPath.replace(/'/g, "'\\''")}'`);
+      const subText = cleanSubtitle(v.lyric, 42).replace(/'/g, '');
+      const captionVf = `drawbox=x=54:y=1530:w=972:h=160:color=0x0f172a@0.72:t=fill,drawtext=text='${subText}':x=(w-text_w)/2:y=1590:fontsize=40:fontcolor=white`;
+
+      if (hfModel) {
+        const baseVf = `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=${FPS}`;
+        try {
+          await execFileAsync(
+            'ffmpeg',
+            ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', `${baseVf},${captionVf}`, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '22', segPath],
+            { timeout: 90_000 },
+          );
+        } catch {
+          await execFileAsync(
+            'ffmpeg',
+            ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', baseVf, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '23', segPath],
+            { timeout: 90_000 },
+          );
+        }
+      } else {
+        const frames = Math.round(v.actualDur * FPS);
+        const panExpr = i % 2 === 0 ? "iw/2-(iw/zoom/2)+on*0.35" : "iw/2-(iw/zoom/2)-on*0.35";
+        const baseVf = `scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='min(zoom+0.0012,1.14)':x='${panExpr}':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=${FPS}`;
+        try {
+          await execFileAsync(
+            'ffmpeg',
+            ['-y', '-i', pngPath, '-vf', `${baseVf},${captionVf}`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '22', '-t', v.actualDur.toFixed(3), segPath],
+            { timeout: 90_000 },
+          );
+        } catch {
+          await execFileAsync(
+            'ffmpeg',
+            ['-y', '-i', pngPath, '-vf', baseVf, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '23', '-t', v.actualDur.toFixed(3), segPath],
+            { timeout: 90_000 },
+          );
+        }
+      }
+
+      segList[i] = `file '${segPath.replace(/'/g, "'\\''")}'`;
+    }
+  }
+  await Promise.all(Array.from({ length: CONCURRENCY }, () => workerTask()));
+  if (aborted || segList.some((s) => !s)) {
+    return null;
   }
 
   const listTxt = path.join(outDir, `${project.id}_ailist.txt`);

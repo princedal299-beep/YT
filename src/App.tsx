@@ -48,6 +48,7 @@ import {
   uploadRecorded3DRender,
 } from './api';
 import { AdminLoginView } from './components/AdminLoginView';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { HistoryView } from './components/HistoryView';
 import { InstagramView } from './components/InstagramView';
 import { OverviewView } from './components/OverviewView';
@@ -654,6 +655,9 @@ export default function App() {
     if (jobId) setSelectedJobId(jobId);
     setActiveTab(tab);
     setMobileMenuOpen(false);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
   };
 
   const activeNavLabel = NAV_ITEMS.find((n) => n.key === activeTab)?.label ?? 'Pipeline Overview';
@@ -898,7 +902,7 @@ export default function App() {
               ))}
             </div>
           ) : (
-            <>
+            <ErrorBoundary fallbackTitle="Tab Render Recovery" resetKey={activeTab}>
               {activeTab === 'overview' && (
                 <OverviewView
                   data={data}
@@ -976,7 +980,7 @@ export default function App() {
                   onUnblockSecurityTarget={handleUnblockSecurityTarget}
                 />
               )}
-            </>
+            </ErrorBoundary>
           )}
         </main>
       </div>
