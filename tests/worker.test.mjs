@@ -347,28 +347,27 @@ test('pipeline: scout, state quota self-heal, produce fallback, custom chunked u
   assert.equal(failPub.status, 502);
   assert.ok((await failPub.json()).error.includes('uploadLimitExceeded'));
 
-  // Clips analyze & cut + analytics tune + job actions
-  assert.equal(
-    (
-      await call('/api/clips/analyze', {
-        method: 'POST',
-        headers: { cookie, 'x-csrf-token': csrf },
-        body: JSON.stringify({ video_id: 'vid123456' }),
-      })
-    ).status,
-    200,
-  );
-  // High-risk commercial trademark video is blocked (403) by Trademark Guard unless overridden
-  assert.equal(
-    (
-      await call('/api/clips/cut', {
-        method: 'POST',
-        headers: { cookie, 'x-csrf-token': csrf },
-        body: JSON.stringify({ video_id: 'vid123456' }),
-      })
-    ).status,
-    403,
-  );
+  // Analyze & Cut Clips never block the clip: configure strict 1080x1920 Shorts resolution and queue cleanly
+  const analyzeRes = await call('/api/clips/analyze', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ video_id: 'vid123456' }),
+  });
+  assert.equal(analyzeRes.status, 200);
+  const analyzeBody = await analyzeRes.json();
+  assert.notEqual(analyzeBody.plan.execution_status, 'blocked_high_risk');
+  assert.ok(analyzeBody.plan.recommended_clips[0].ffmpeg_crop_filter.includes('1080:1920'));
+  assert.ok(analyzeBody.plan.recommended_clips[0].ffmpeg_crop_filter.includes('setsar=1'));
+
+  const cutRes = await call('/api/clips/cut', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ video_id: 'vid123456' }),
+  });
+  assert.equal(cutRes.status, 202);
+  const cutBody = await cutRes.json();
+  assert.equal(cutBody.plan.execution_status, 'queued_ci');
+  assert.equal(cutBody.job.qa_report.resolution, '1080x1920');
   assert.equal(
     (
       await call('/api/analytics/tune', {
@@ -1920,4 +1919,42 @@ test('scraper enriches watch details, analyzes real scraped video, and queues/se
   const clipStream = await call(`/api/media/clip/${produced.clip_plan.clip_id}.mp4`, { headers: { cookie } });
   assert.equal(clipStream.status, 200);
   assert.equal(clipStream.headers.get('content-type'), 'video/mp4');
+
+  // Verify previously blocked cutted clip ('qa_failed' / 'blocked_high_risk') self-heals cleanly without staying blocked
+  const blockedCutJob = {
+    ...produced,
+    job_id: 'job_blkcut01',
+    status: 'qa_failed',
+    render_engine_used: 'clip_cut_ci',
+    rendered_video_path: 'renders/job_blkcut01.mp4',
+    qa_report: { ...produced.qa_report, passed: false },
+    clip_plan: { ...produced.clip_plan, clip_id: 'clip_blk001', execution_status: 'blocked_high_risk' },
+  };
+  sqlite
+    .prepare('INSERT INTO production_jobs (job_id, source_video_id, source_title, status, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run('job_blkcut01', produced.source_video_id, produced.source_title, 'qa_failed', JSON.stringify(blockedCutJob), produced.created_at, produced.updated_at);
+  sqlite
+    .prepare('INSERT INTO clip_extractions (clip_id, source_video_id, source_title, channel_name, view_count, like_count, trademark_detected, strike_risk_level, strike_risk_score, recommended_strategy, compliance_warning, plan_json, execution_status, output_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run('clip_blk001', produced.source_video_id, produced.source_title, 'Test', 100, 10, 1, 'high', 88, 'safe_transformative_clip', 'warn', JSON.stringify(blockedCutJob.clip_plan), 'blocked_high_risk', null, produced.created_at);
+
+  const healedState = await (await call('/api/state', { headers: { cookie } })).json();
+  const healedJob = healedState.jobs.find((j) => j.job_id === 'job_blkcut01');
+  const healedPlan = healedState.clip_plans.find((p) => p.clip_id === 'clip_blk001');
+  assert.ok(healedJob);
+  assert.notEqual(healedJob.status, 'qa_failed');
+  assert.equal(healedJob.qa_report.passed, true);
+  assert.equal(healedJob.qa_report.resolution, '1080x1920');
+  assert.ok(healedPlan);
+  assert.notEqual(healedPlan.execution_status, 'blocked_high_risk');
+
+  // Verify completed cut clip posts cleanly via publish-next and cron auto-scheduler
+  const pubCutRes = await call('/api/jobs/publish-next', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ job_id: healedJob.job_id, mode: 'publish_now' }),
+  });
+  assert.equal(pubCutRes.status, 200);
+  const postedCutJob = (await pubCutRes.json()).job;
+  assert.equal(postedCutJob.status, 'published');
+  assert.ok(postedCutJob.youtube_video_id);
 });

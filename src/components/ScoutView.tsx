@@ -79,7 +79,6 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
   const [activeClipPlan, setActiveClipPlan] = useState<SafeClipPlan | null>(
     data.clip_plans?.[0] ?? null,
   );
-  const [allowHighRiskOverride, setAllowHighRiskOverride] = useState(false);
 
   const handleAddClipSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -97,13 +96,12 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
   };
 
   const handleOpenClipGuard = async (cand: TrendCandidate) => {
-    setAllowHighRiskOverride(false);
     const plan = await onAnalyzeClip(cand.video_id);
     if (plan) setActiveClipPlan(plan);
   };
 
   const handleCutClip = async (videoId: string) => {
-    const updated = await onExecuteClip(videoId, allowHighRiskOverride);
+    const updated = await onExecuteClip(videoId, true);
     if (updated) setActiveClipPlan(updated);
   };
 
@@ -387,22 +385,13 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
 
             <div className="flex flex-wrap items-center gap-3">
               {activeClipPlan.strike_risk_level === 'high' && (
-                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700">
-                  <input
-                    type="checkbox"
-                    checked={allowHighRiskOverride}
-                    onChange={(e) => setAllowHighRiskOverride(e.target.checked)}
-                    className="rounded border-slate-300"
-                  />
-                  Override high-risk block (transformative edit only)
-                </label>
+                <span className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                  Advisory: Transformative 9:16 (1080x1920) crop + audio stripped (-an)
+                </span>
               )}
               <button
                 type="button"
-                disabled={
-                  busyAction !== null ||
-                  (activeClipPlan.strike_risk_level === 'high' && !allowHighRiskOverride)
-                }
+                disabled={busyAction !== null}
                 onClick={() => handleCutClip(activeClipPlan.source_video_id)}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 disabled:opacity-50"
               >

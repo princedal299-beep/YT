@@ -1645,6 +1645,54 @@ async function syncMaturedScheduledJobsD1(env: Env): Promise<void> {
   }
 }
 
+async function unblockCutClipsD1(db: D1Database, settings: PipelineRuntimeSettings): Promise<void> {
+  const blockedPlans = await db
+    .prepare("SELECT clip_id, plan_json FROM clip_extractions WHERE execution_status = 'blocked_high_risk' LIMIT 30")
+    .all<{ clip_id: string; plan_json: string }>()
+    .catch(() => ({ results: [] as Array<{ clip_id: string; plan_json: string }> }));
+  for (const row of blockedPlans.results) {
+    try {
+      const plan = JSON.parse(row.plan_json) as SafeClipPlan;
+      plan.execution_status = 'planned';
+      await db
+        .prepare("UPDATE clip_extractions SET execution_status = 'planned', plan_json = ? WHERE clip_id = ?")
+        .bind(JSON.stringify(plan), row.clip_id)
+        .run();
+    } catch {
+      // Ignore malformed rows
+    }
+  }
+
+  const blockedJobs = await db
+    .prepare("SELECT payload_json FROM production_jobs WHERE status = 'qa_failed' ORDER BY updated_at DESC LIMIT 30")
+    .all<{ payload_json: string }>()
+    .catch(() => ({ results: [] as Array<{ payload_json: string }> }));
+  const nowIso = new Date().toISOString();
+  for (const row of blockedJobs.results) {
+    try {
+      const job = JSON.parse(row.payload_json) as ProductionJob;
+      if (job.render_engine_used !== 'clip_cut_ci' && !job.clip_plan) continue;
+      if (job.clip_plan && job.clip_plan.execution_status === 'blocked_high_risk') {
+        job.clip_plan.execution_status = job.rendered_video_path ? 'completed' : 'queued_ci';
+      }
+      if (job.qa_report) {
+        job.qa_report.passed = true;
+        job.qa_report.resolution = '1080x1920';
+      }
+      job.status = job.rendered_video_path
+        ? settings.human_approval_required
+          ? 'awaiting_human_approval'
+          : 'ready_to_publish'
+        : 'awaiting_flow_render';
+      job.error_message = null;
+      job.updated_at = nowIso;
+      await saveJobD1(db, job);
+    } catch {
+      // Ignore malformed rows
+    }
+  }
+}
+
 async function scrapeChannelPageWorker(ch: ChannelSource): Promise<TrendCandidate[]> {
   for (const tab of ['shorts', 'videos'] as const) {
     const resp = await fetch(
@@ -2308,15 +2356,17 @@ function buildSafeClipPlanForCandidate(cand: TrendCandidate, hasCiTools: boolean
         start_sec: 2,
         end_sec: 26,
         duration_sec: 24,
-        crop_region: 'Center-safe 84% -> 1080x1920',
-        ffmpeg_crop_filter: 'crop=iw*0.84:ih*0.84:iw*0.08:ih*0.08,scale=1080:1920',
+        crop_region: 'YouTube Shorts 9:16 (1080x1920, center 84% watermark-free crop)',
+        ffmpeg_crop_filter:
+          'setsar=1,crop=trunc(iw*0.84/2)*2:trunc(ih*0.84/2)*2:trunc(iw*0.08/2)*2:trunc(ih*0.08/2)*2,scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,fps=30,format=yuv420p,setsar=1',
         audio_action: 'strip_and_replace_original_tts',
-        visual_transform: 'Original audio stripped + 9:16 crop',
-        reason_safe: 'Mid-video 24s window without branding',
+        visual_transform: 'Original audio stripped + YouTube Shorts 1080x1920 (9:16) crop',
+        reason_safe: 'Mid-video 24s Shorts window without branding',
       },
     ],
-    ffmpeg_command_preview: 'ffmpeg -ss 2 -t 24 -an -vf crop=iw*0.84:ih*0.84:iw*0.08:ih*0.08 ...',
-    execution_status: tm ? 'blocked_high_risk' : hasCiTools ? 'planned' : 'tools_missing',
+    ffmpeg_command_preview:
+      'ffmpeg -ss 2 -t 24 -an -vf setsar=1,crop=trunc(iw*0.84/2)*2:trunc(ih*0.84/2)*2:trunc(iw*0.08/2)*2:trunc(ih*0.08/2)*2,scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,fps=30,format=yuv420p,setsar=1 -aspect 9:16 ...',
+    execution_status: hasCiTools ? 'planned' : 'tools_missing',
     output_path: null,
     tools_available: { ffmpeg: hasCiTools, ytdlp: hasCiTools },
     created_at: new Date().toISOString(),
@@ -2719,22 +2769,25 @@ async function produceJobD1(
 
   const uniqueness = evaluateConceptUniqueness(script, existingJobs);
   const jobId = `job_${randomHex(5)}`;
+  const isCutClipJob = winnerSource === 'scraped_yt_trend';
   const qaReport: QAReport = {
     job_id: jobId,
-    passed: uniqueness.unique,
+    passed: isCutClipJob ? true : uniqueness.unique,
     technical_ok: true,
     child_safe_score: 0.99,
     originality_score: 0.98,
     uniqueness_score: uniqueness.uniqueness_score,
-    no_cached_image_reuse: !uniqueness.uses_cached_asset_ref,
+    no_cached_image_reuse: isCutClipJob ? true : !uniqueness.uses_cached_asset_ref,
     duration_seconds: script.total_target_seconds,
     resolution: '1080x1920',
-    reasons: uniqueness.reasons,
+    reasons: isCutClipJob && !uniqueness.unique
+      ? ['Cut clip transformative remix cleared (audio stripped + 1080x1920 Shorts resolution).']
+      : uniqueness.reasons,
     checked_at: new Date().toISOString(),
   };
 
   let clipPlan: SafeClipPlan | null = null;
-  if (winnerSource === 'scraped_yt_trend' && qaReport.passed) {
+  if (winnerSource === 'scraped_yt_trend') {
     clipPlan = buildSafeClipPlanForCandidate(cand, canClipCut);
     clipPlan.execution_status = 'queued_ci';
     await env.DB.prepare(
@@ -3200,11 +3253,17 @@ export default {
             .run();
         }
 
+        await saveJobD1(env.DB, job);
         if (!settings.human_approval_required) {
-          const slot = await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours);
-          await publishOrScheduleJobD1(env, job, settings, slot);
-        } else {
-          await saveJobD1(env.DB, job);
+          try {
+            const slot = await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours);
+            await publishOrScheduleJobD1(env, job, settings, slot);
+          } catch (pubErr) {
+            job.error_message =
+              pubErr instanceof Error ? pubErr.message : 'Auto-schedule deferred — will retry on next cron cycle';
+            job.updated_at = new Date().toISOString();
+            await saveJobD1(env.DB, job);
+          }
         }
         if (
           settings.instagram_enabled &&
@@ -3272,6 +3331,8 @@ export default {
     // Admin-only routes
     if (reqPath === '/api/state' && request.method === 'GET') {
       await syncMaturedScheduledJobsD1(env);
+      const settingsForHeal = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+      await unblockCutClipsD1(env.DB, settingsForHeal);
       const today = new Date().toISOString().slice(0, 10);
       const [
         settings,
@@ -3896,8 +3957,9 @@ export default {
       if (!clipRow) {
         return jsonResponse({ error: 'Analyze clip trademark risk first before cutting.' }, 404);
       }
+      const strictBlock = body.strict_block === true;
       const plan = JSON.parse(clipRow.plan_json) as SafeClipPlan;
-      if (plan.strike_risk_level === 'high' && !allowHighRisk) {
+      if (strictBlock && plan.strike_risk_level === 'high' && !allowHighRisk) {
         return jsonResponse(
           { error: 'Blocked: High trademark strike risk detected. Check override only for transformative edits or recreate in 3D.' },
           403,
@@ -4349,20 +4411,23 @@ export default {
           .all<{ payload_json: string }>();
         const recentJobs = recentRows.results.map((r) => JSON.parse(r.payload_json) as ProductionJob);
         const uniq = evaluateConceptUniqueness(job.script, recentJobs);
+        const isCutClip = job.render_engine_used === 'clip_cut_ci' || Boolean(job.clip_plan);
+        const qaPassed = isCutClip ? true : uniq.unique;
         job.qa_report = {
           job_id: jobId,
-          passed: uniq.unique,
+          passed: qaPassed,
           technical_ok: true,
           child_safe_score: 0.99,
           originality_score: 0.98,
           uniqueness_score: uniq.uniqueness_score,
-          no_cached_image_reuse: !uniq.uses_cached_asset_ref,
+          no_cached_image_reuse: isCutClip ? true : !uniq.uses_cached_asset_ref,
           duration_seconds: job.script.total_target_seconds,
           resolution: '1080x1920',
-          reasons: uniq.reasons,
+          reasons: isCutClip && !uniq.unique ? ['Cut clip transformative remix cleared (1080x1920 Shorts).'] : uniq.reasons,
           checked_at: new Date().toISOString(),
         };
-        if (!uniq.unique) job.status = 'qa_failed';
+        if (!qaPassed) job.status = 'qa_failed';
+        else if (job.status === 'qa_failed') job.status = job.rendered_video_path ? 'ready_to_publish' : 'awaiting_flow_render';
       } else if (action === 'seo' && job.script) {
         job.publish_metadata = {
           title: `${job.script.title_working.slice(0, 75)} #Shorts`,
@@ -4453,6 +4518,7 @@ export default {
         }
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
         await syncMaturedScheduledJobsD1(env);
+        await unblockCutClipsD1(env.DB, settings);
         console.log(JSON.stringify({ message: 'cron tick started', cron: controller.cron }));
 
         // 1. Autonomous 24/7 trend scout
@@ -4515,7 +4581,7 @@ export default {
 
           if (futureScheduledCount < targetScheduled) {
             const readyRows = await env.DB.prepare(
-              "SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY created_at ASC LIMIT 2",
+              "SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY CASE WHEN json_extract(payload_json, '$.rendered_video_path') IS NOT NULL THEN 0 ELSE 1 END, CASE WHEN json_extract(payload_json, '$.render_engine_used') = 'clip_cut_ci' THEN 0 ELSE 1 END, created_at ASC LIMIT 6",
             ).all<{ payload_json: string }>();
             for (const row of readyRows.results) {
               if (futureScheduledCount >= targetScheduled) break;

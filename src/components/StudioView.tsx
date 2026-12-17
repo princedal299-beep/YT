@@ -1107,7 +1107,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                             Waiting for Cloud Runner (yt-dlp + FFmpeg) to finish cutting MP4.
                           </p>
                         )}
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                           <a
                             href={`https://www.youtube.com/watch?v=${encodeURIComponent(plan.source_video_id)}`}
                             target="_blank"
@@ -1117,13 +1117,50 @@ export const StudioView: React.FC<StudioViewProps> = ({
                             Scraped YT Source
                           </a>
                           {linkedJob && (
-                            <button
-                              type="button"
-                              onClick={() => onSelectJob(linkedJob.job_id)}
-                              className="font-semibold text-indigo-700 hover:underline"
-                            >
-                              Inspect Cut Job ({linkedJob.job_id}) -&gt;
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {linkedJob.status === 'ready_to_publish' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    onClick={() => onPublishJob(linkedJob.job_id, { mode: 'schedule' })}
+                                    className="px-2 py-0.5 rounded bg-slate-900 text-white font-semibold hover:bg-slate-800 disabled:opacity-50"
+                                  >
+                                    Schedule
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    onClick={() => onPublishJob(linkedJob.job_id, { mode: 'publish_now' })}
+                                    className="px-2 py-0.5 rounded bg-emerald-700 text-white font-semibold hover:bg-emerald-800 disabled:opacity-50"
+                                  >
+                                    Post Now
+                                  </button>
+                                </>
+                              )}
+                              {linkedJob.rendered_video_url && onPublishInstagram && (
+                                <button
+                                  type="button"
+                                  disabled={busyAction !== null}
+                                  onClick={() => onPublishInstagram(linkedJob.job_id)}
+                                  className="px-2 py-0.5 rounded border border-pink-200 bg-pink-50 text-pink-800 font-semibold hover:bg-pink-100 disabled:opacity-50"
+                                >
+                                  {linkedJob.instagram_media_id ? 'IG Posted' : 'Post IG'}
+                                </button>
+                              )}
+                              {(linkedJob.status === 'scheduled' || linkedJob.status === 'published') && (
+                                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
+                                  {STATUS_LABELS[linkedJob.status]}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onSelectJob(linkedJob.job_id)}
+                                className="font-semibold text-indigo-700 hover:underline"
+                              >
+                                Inspect -&gt;
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>

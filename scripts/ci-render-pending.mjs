@@ -1189,7 +1189,7 @@ async function renderJobSafeClipCut(job, audioBundle, outDir) {
     throw new Error(`yt-dlp could not fetch ${job.source_video_id}: ${lastDlErr}`);
   }
 
-  // Strip original audio (-an), crop corner channel logos (center 84%), fit 9:16 1080x1920, mix original voice & marimba
+  // Strip original audio (-an), crop corner logos (center 84%), fit YouTube Shorts 9:16 1080x1920 (SAR 1:1, 30fps), mix voice & marimba
   await execFileAsync(
     'ffmpeg',
     [
@@ -1201,9 +1201,10 @@ async function renderJobSafeClipCut(job, audioBundle, outDir) {
       '-i', voiceFullWav,
       '-i', bgmWav,
       '-filter_complex',
-      `[0:v]crop=iw*0.84:ih*0.84:iw*0.08:ih*0.08,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[vout];[1:a]volume=1.35[v];[2:a]volume=0.25[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]`,
+      `[0:v]setsar=1,crop=trunc(iw*0.84/2)*2:trunc(ih*0.84/2)*2:trunc(iw*0.08/2)*2:trunc(ih*0.08/2)*2,scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920:(iw-1080)/2:(ih-1920)/2,fps=30,format=yuv420p,setsar=1[vout];[1:a]volume=1.35[v];[2:a]volume=0.25[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]`,
       '-map', '[vout]',
       '-map', '[aout]',
+      '-aspect', '9:16',
       '-c:v', 'libx264',
       '-pix_fmt', 'yuv420p',
       '-preset', 'medium',
@@ -1221,7 +1222,20 @@ async function renderJobSafeClipCut(job, audioBundle, outDir) {
     const compact = path.join(outDir, `${job.job_id}_clip_compact.mp4`);
     await execFileAsync(
       'ffmpeg',
-      ['-y', '-i', outMp4, '-c:v', 'libx264', '-preset', 'fast', '-crf', '28', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', compact],
+      [
+        '-y',
+        '-i', outMp4,
+        '-vf', 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1',
+        '-aspect', '9:16',
+        '-c:v', 'libx264',
+        '-pix_fmt', 'yuv420p',
+        '-preset', 'fast',
+        '-crf', '28',
+        '-c:a', 'aac',
+        '-b:a', '96k',
+        '-movflags', '+faststart',
+        compact,
+      ],
       { timeout: 60_000 },
     );
     fs.renameSync(compact, outMp4);
