@@ -1518,6 +1518,13 @@ test('studio ai_models inventory and progress telemetry track scripting, renderi
   );
   assert.equal(pPhoto.activeRenderModel, 'Krea-2-Turbo + Wan-AI/Wan2.2-I2V-A14B');
 
+  // 3D Nursery Musical (NuNu TV / CoComelon / LuLu LaLa style) routes to FLUX.1-dev + LTX-2.3
+  const pNursery = computeStudioPipelineProgress(
+    { ...baseJob, source_title: 'Humpty Dumpty Grocery Store Slide 123' },
+    st.ai_models,
+  );
+  assert.equal(pNursery.activeRenderModel, 'FLUX.1-dev + Lightricks/LTX-2.3 (3D Nursery Musical)');
+
   // Story / Adventure purpose routes to Qwen-Image + Lightricks/LTX-2
   const pStory = computeStudioPipelineProgress(
     { ...baseJob, source_title: 'Bedtime Storybook Adventure' },

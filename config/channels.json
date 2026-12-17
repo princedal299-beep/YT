@@ -30,6 +30,20 @@
       "enabled": true
     },
     {
+      "name": "NuNu Tv Nursery Rhymes",
+      "channel_id": "UCMEVZK5J38upc4XiRO3sqWQ",
+      "category": "nursery_rhymes",
+      "priority": 0.96,
+      "enabled": true
+    },
+    {
+      "name": "LuLu LaLa - Kids Series",
+      "channel_id": "UCAI9Qe94y_wo_SaqFusJWqg",
+      "category": "stories_and_rhymes",
+      "priority": 0.9,
+      "enabled": true
+    },
+    {
       "name": "Little Baby Bum - Nursery Rhymes & Kids Songs",
       "channel_id": "UCKAqou7V9FAWXpZd9xtOg3Q",
       "category": "bedtime_lullaby",
@@ -39,9 +53,10 @@
   ],
   "trending_seed_keywords": [
     "kids nursery rhymes shorts",
-    "toddler counting song",
-    "bedtime story for kids animation",
-    "baby animal sounds song",
-    "abc phonics kids shorts"
+    "toddler playground 123 slide counting rhyme",
+    "humpty dumpty grocery chase kids song",
+    "eeny meeny miny moe safari animals song",
+    "kids good habits clean up not littering song",
+    "bedtime story for kids animation"
   ]
 }

@@ -49,6 +49,12 @@ const HF_STYLE_PROFILES = {
     i2v: ['Lightricks/LTX-2.3', 'Lightricks/LTX-2', 'Wan-AI/Wan2.1-I2V-14B-480P'],
     t2v: ['Wan-AI/Wan2.1-T2V-1.3B', 'Lightricks/LTX-Video-0.9.5', 'Wan-AI/Wan2.2-TI2V-5B'],
   },
+  nursery_3d_musical: {
+    label: '3D NuNu-TV / CoComelon Nursery Musical',
+    image: ['Tongyi-MAI/Z-Image-Turbo', 'black-forest-labs/FLUX.1-dev', 'Qwen/Qwen-Image', 'black-forest-labs/FLUX.1-schnell'],
+    i2v: ['Lightricks/LTX-2.3', 'Wan-AI/Wan2.1-I2V-14B-720P', 'Wan-AI/Wan2.2-I2V-A14B'],
+    t2v: ['Wan-AI/Wan2.2-TI2V-5B', 'Wan-AI/Wan2.1-T2V-1.3B', 'Lightricks/LTX-Video-0.9.5'],
+  },
   pixar_story: {
     label: 'Pixar / Illustrated Storybook',
     image: ['Qwen/Qwen-Image', 'ideogram-ai/ideogram-4-fp8', 'black-forest-labs/FLUX.1-schnell', 'Tongyi-MAI/Z-Image-Turbo'],
@@ -59,8 +65,11 @@ const HF_STYLE_PROFILES = {
 
 function selectHfProfileForProject(project) {
   const hay = `${project.title || ''} ${project.subtitle || ''} ${project.verses.map((v) => v.visualPrompt || v.lyric).join(' ')}`.toLowerCase();
-  if (/photoreal|toddler|baby|talking food|fruit|smoothie|drink|ice cream|comedy|prank|laugh/.test(hay)) {
+  if (/photoreal|toddler laugh|talking food|fruit|smoothie|drink|ice cream|prank/.test(hay)) {
     return HF_STYLE_PROFILES.photoreal_comedy;
+  }
+  if (/123|one two three|slide|humpty|grocery|eeny meeny|safari|litter|clean|habits|playground|nursery|rhyme|song|wheels/.test(hay)) {
+    return HF_STYLE_PROFILES.nursery_3d_musical;
   }
   if (/story|adventure|moral|fairy|illustrated|lullaby|bedtime|pixar/.test(hay)) {
     return HF_STYLE_PROFILES.pixar_story;
@@ -131,6 +140,32 @@ const NURSERY_MELODIES = {
     { midi: 64, beats: 1 },
     { midi: 65, beats: 0.5 },
     { midi: 67, beats: 3, bass: 48 },
+  ],
+  playground_123: [
+    { midi: 60, beats: 0.75, bass: 48 },
+    { midi: 64, beats: 0.75 },
+    { midi: 67, beats: 0.75, bass: 55 },
+    { midi: 72, beats: 1.25, bass: 48 },
+    { midi: 71, beats: 0.75, bass: 55 },
+    { midi: 69, beats: 0.75 },
+    { midi: 67, beats: 1.5, bass: 53 },
+    { midi: 65, beats: 0.75, bass: 53 },
+    { midi: 64, beats: 0.75 },
+    { midi: 62, beats: 0.75, bass: 55 },
+    { midi: 60, beats: 1.5, bass: 48 },
+  ],
+  good_habits: [
+    { midi: 67, beats: 1, bass: 48 },
+    { midi: 69, beats: 0.5 },
+    { midi: 67, beats: 0.5, bass: 55 },
+    { midi: 64, beats: 1 },
+    { midi: 60, beats: 1, bass: 48 },
+    { midi: 62, beats: 0.5, bass: 50 },
+    { midi: 64, beats: 0.5 },
+    { midi: 65, beats: 1, bass: 53 },
+    { midi: 67, beats: 1.5, bass: 55 },
+    { midi: 64, beats: 0.5 },
+    { midi: 60, beats: 1.5, bass: 48 },
   ],
 };
 
@@ -238,6 +273,45 @@ function writeSilentWav(wavPath, durationSec = 4.0) {
   const totalSamples = Math.max(2400, Math.floor(sampleRate * durationSec));
   const buf = wrapPcmL16ToWav(Buffer.alloc(totalSamples * 2), sampleRate);
   fs.writeFileSync(wavPath, buf);
+}
+
+async function synthesizeLyriaOrInstrumental(bgmWavPath, durationSec, project) {
+  if (!GEMINI_KEY) return false;
+  const musicPrompt = `Playful joyful preschool nursery rhyme instrumental backing track, ${project.tempoBpm || 116} BPM, cheerful wooden marimba, xylophone bells, light ukulele strum, warm bouncy kids melody matching "${project.title}", no vocals, instrumental only.`;
+  for (const model of ['lyria-3.5', 'lyria-3-clip-preview']) {
+    try {
+      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
+        body: JSON.stringify({
+          model,
+          input: [{ type: 'text', text: musicPrompt }],
+          response_format: { type: 'audio' },
+          store: false,
+        }),
+        signal: AbortSignal.timeout(35_000),
+      });
+      if (!r.ok) continue;
+      const d = await r.json().catch(() => ({}));
+      const b64 = d.output_audio?.data;
+      if (!b64) continue;
+      const tmpRaw = bgmWavPath.replace(/\.wav$/i, '.lyria.bin');
+      fs.writeFileSync(tmpRaw, Buffer.from(b64, 'base64'));
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-stream_loop', '-1', '-i', tmpRaw, '-t', durationSec.toFixed(3), '-ar', '24000', '-ac', '1', bgmWavPath],
+        { timeout: 30_000 },
+      );
+      if (fs.existsSync(tmpRaw)) fs.unlinkSync(tmpRaw);
+      if (fs.existsSync(bgmWavPath) && fs.statSync(bgmWavPath).size > 2000) {
+        console.log(`[${project.id}] Synthesized AI music bed with ${model}`);
+        return true;
+      }
+    } catch {
+      // fall through cleanly to marimba synth
+    }
+  }
+  return false;
 }
 
 function hashJobSeed(input) {
@@ -392,9 +466,16 @@ function mapJobToStageProject(job) {
       durationSec: Math.max(4.5, Number(sc.duration_seconds) || 5.0),
       choreography,
       cameraPreset,
+      characterIds: Array.isArray(sc.character_ids) ? sc.character_ids.map(String) : [],
       visualPrompt: sc.visual_prompt || sc.fresh_visual_focus || '',
     };
   });
+
+  if (/slide|123|one two three|playground/.test(`${script.title_working} ${script.full_narration_text}`.toLowerCase())) {
+    melodyPreset = 'playground_123';
+  } else if (/litter|clean|brush|share|habit|officer|helper|trash/.test(`${script.title_working} ${script.full_narration_text}`.toLowerCase())) {
+    melodyPreset = 'good_habits';
+  }
 
   // Guarantee total video length stays within 20 to 30 seconds
   const rawTotalSec = verses.reduce((sum, v) => sum + v.durationSec, 0);
@@ -420,9 +501,35 @@ function mapJobToStageProject(job) {
   };
 }
 
-async function generateSceneVoice(text, voiceName, outWavPath) {
+async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []) {
   const spoken = String(text || '').trim();
   if (!spoken) return false;
+
+  const roleText = (characterIds || []).join(' ').toLowerCase();
+  let preferredGeminiVoice = voiceName || 'Kore';
+  let voiceStylePrompt = 'Warm, cheerful, melodic children’s storybook narrator reciting a playful nursery rhyme with gentle pacing';
+  let edgeProfile = { voice: 'en-US-AnaNeural', rate: '+3%', pitch: '+4Hz' };
+  if (/helper|officer|parent|teacher|mom|dad|milo/.test(roleText)) {
+    preferredGeminiVoice = 'Kore';
+    voiceStylePrompt = 'Friendly, calm, encouraging adult teacher or helper speaking warmly to a young child';
+    edgeProfile = { voice: 'en-US-AriaNeural', rate: '+0%', pitch: '+1Hz' };
+  } else if (/singer|star|sunny|quiz|chorus/.test(roleText)) {
+    preferredGeminiVoice = 'Zephyr';
+    voiceStylePrompt = 'Upbeat musical kids rhyme singer reciting with bouncy rhythm and happy energy';
+    edgeProfile = { voice: 'en-US-JennyNeural', rate: '+4%', pitch: '+4Hz' };
+  } else if (/toddler|kid|baby|pip|boy|girl|nunu/.test(roleText)) {
+    preferredGeminiVoice = 'Puck';
+    voiceStylePrompt = 'Playful, expressive, bright child voice full of wonder and joyful giggles';
+    edgeProfile = { voice: 'en-GB-MaisieNeural', rate: '+3%', pitch: '+5Hz' };
+  } else {
+    const edgePool = [
+      { voice: 'en-US-AnaNeural', rate: '+2%', pitch: '+4Hz' },
+      { voice: 'en-US-AriaNeural', rate: '+0%', pitch: '+2Hz' },
+      { voice: 'en-GB-MaisieNeural', rate: '+2%', pitch: '+4Hz' },
+      { voice: 'en-US-JennyNeural', rate: '+3%', pitch: '+3Hz' },
+    ];
+    edgeProfile = edgePool[spoken.length % edgePool.length];
+  }
 
   if (GEMINI_KEY) {
     for (const model of TTS_MODELS) {
@@ -436,16 +543,11 @@ async function generateSceneVoice(text, voiceName, outWavPath) {
               {
                 type: 'text',
                 text: spoken,
-                annotations: [
-                  {
-                    type: 'speech_metadata',
-                    style: 'Warm, cheerful, melodic children’s storybook narrator reciting a playful nursery rhyme with gentle pacing',
-                  },
-                ],
+                annotations: [{ type: 'speech_metadata', style: voiceStylePrompt }],
               },
             ],
             response_format: { type: 'audio' },
-            generation_config: { speech_config: [{ language: 'en-US', voice: voiceName || 'Kore' }] },
+            generation_config: { speech_config: [{ language: 'en-US', voice: preferredGeminiVoice }] },
             store: false,
           }),
         });
@@ -470,10 +572,10 @@ async function generateSceneVoice(text, voiceName, outWavPath) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
             body: JSON.stringify({
-              contents: [{ role: 'user', parts: [{ text: `Read warmly like a joyful preschool storybook narrator: ${spoken}` }] }],
+              contents: [{ role: 'user', parts: [{ text: `${voiceStylePrompt}: ${spoken}` }] }],
               generationConfig: {
                 responseModalities: ['AUDIO'],
-                speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceName || 'Kore' } } },
+                speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: preferredGeminiVoice } } },
               },
             }),
           },
@@ -494,18 +596,12 @@ async function generateSceneVoice(text, voiceName, outWavPath) {
     }
   }
 
-  // Neural kids voice fallback via Microsoft Edge TTS (expressive cheerful preschool voices)
-  const edgeVoices = [
-    { voice: 'en-US-AnaNeural', rate: '+2%', pitch: '+4Hz' },
-    { voice: 'en-US-AriaNeural', rate: '+0%', pitch: '+2Hz' },
-    { voice: 'en-GB-MaisieNeural', rate: '+2%', pitch: '+3Hz' },
-  ];
-  const pickEdge = edgeVoices[spoken.length % edgeVoices.length];
+  // Neural kids & helper voices fallback via Microsoft Edge TTS
   const mp3Tmp = outWavPath.replace(/\.wav$/i, '.mp3');
   try {
     await execFileAsync(
       'edge-tts',
-      ['--voice', pickEdge.voice, `--rate=${pickEdge.rate}`, `--pitch=${pickEdge.pitch}`, '--text', spoken, '--write-media', mp3Tmp],
+      ['--voice', edgeProfile.voice, `--rate=${edgeProfile.rate}`, `--pitch=${edgeProfile.pitch}`, '--text', spoken, '--write-media', mp3Tmp],
       { timeout: 30_000 },
     );
     if (fs.existsSync(mp3Tmp)) {
@@ -544,8 +640,14 @@ function cleanSubtitle(str, maxLen = 58) {
 }
 
 function buildPhotorealPixarPrompt(verse, project) {
+  const isNursery3D = /123|one two three|slide|humpty|grocery|eeny meeny|safari|litter|clean|habits|playground|nursery|rhyme|song|wheels/.test(
+    `${project.title || ''} ${verse.visualPrompt || ''} ${verse.lyric || ''}`.toLowerCase(),
+  );
+  const styleAnchor = isNursery3D
+    ? 'Vibrant CoComelon and Pixar 3D CGI animated kids nursery rhyme style, cute rounded toddler characters with large sparkling eyes and colorful outfits, bright sunlit playground / grocery store / safari / neighborhood setting, smooth subsurface animation look, soft global illumination, 9:16 vertical framing, NO text, NO captions, NO watermarks.'
+    : 'Ultra-detailed cinematic 9:16 vertical frame, photorealistic cute expressive toddler kids or Disney Pixar 3D CGI animated talking character/food with huge glossy eyes, natural hair/skin/plush textures, warm golden daylight, shallow bokeh background, vibrant kid-safe colors, NO text, NO captions, NO watermarks.';
   return [
-    'Ultra-detailed cinematic 9:16 vertical frame, photorealistic cute expressive toddler kids or Disney Pixar 3D CGI animated talking character/food with huge glossy eyes, natural hair/skin/plush textures, warm golden daylight, shallow bokeh background, vibrant kid-safe colors, NO text, NO captions, NO watermarks.',
+    styleAnchor,
     `Story: ${project.title}.`,
     `Scene action: ${verse.visualPrompt || verse.lyric}.`,
   ].join(' ');
@@ -870,7 +972,8 @@ async function prepareSyncedAudio(project, outDir) {
     const rawWav = path.join(outDir, `${project.id}_vraw_${i}.wav`);
     const padWav = path.join(outDir, `${project.id}_vpad_${i}.wav`);
 
-    const hasVoice = await generateSceneVoice(v.spokenText, project.voice, rawWav);
+    const roleVoice = ['Puck', 'Kore', 'Zephyr'][i % 3];
+    const hasVoice = await generateSceneVoice(v.spokenText, roleVoice, rawWav, v.characterIds);
     if (i < project.verses.length - 1) {
       await new Promise((r) => setTimeout(r, 350));
     }
@@ -906,7 +1009,10 @@ async function prepareSyncedAudio(project, outDir) {
     { timeout: 30_000 },
   );
 
-  synthesizeMarimbaMelodyWav(bgmWav, totalDur + 0.4, project.melodyPreset, project.tempoBpm);
+  const lyriaOk = await synthesizeLyriaOrInstrumental(bgmWav, totalDur + 0.4, project);
+  if (!lyriaOk) {
+    synthesizeMarimbaMelodyWav(bgmWav, totalDur + 0.4, project.melodyPreset, project.tempoBpm);
+  }
   return { verseTimings, totalDur, voiceFullWav, bgmWav };
 }
 

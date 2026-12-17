@@ -2269,7 +2269,7 @@ async function produceJobD1(
       `Analyze the scraped YouTube trend brief "${cand.title}" (views=${cand.view_count}, velocity=${cand.velocity_score}).`,
       liveTrendSummary ? `Current live scraped YouTube trends right now: ${liveTrendSummary}.` : '',
       recentTitles.length > 0 ? `Avoid repeating recent produced videos: ${recentTitles.join(' | ')}.` : '',
-      `Score how strongly this scraped YT video matches today's viral Shorts wave (scraped_relevance_score 0-100), AND invent 2 completely original, un-templated KikiMooTv AI video ideas in our_ideas (do NOT force generic counting/animals if current trends favor talking food, photorealistic baby comedy, Pixar adventures, or catchy rhythms). Give each idea its own trend_relevance_score (0-100), matched_trend_keywords, world_setting, visual_style, characters, learning_angle, and hook_line.`,
+      `Score how strongly this scraped YT video matches today's viral Shorts wave (scraped_relevance_score 0-100), AND invent 2 completely original, un-templated KikiMooTv AI video ideas in our_ideas. Match whichever style beats current YouTube kids trends right now — including playful 3D CGI NuNu-TV/CoComelon/LuLu-LaLa style nursery rhyme twists (playground 1-2-3 slides, Humpty Dumpty toy chases in grocery aisles, Eeny Meeny Miny Moe safari animal rhymes, joyful good-habits lessons like clean-up/not littering/sharing with a friendly helper) OR viral photoreal toddler/talking-food comedy. Vary rhymes, melodies, everyday kid settings, and multi-character voices across videos! Give each idea its own trend_relevance_score (0-100), matched_trend_keywords, world_setting, visual_style, characters, learning_angle, and hook_line.`,
     ]
       .filter(Boolean)
       .join(' '),
@@ -2443,8 +2443,8 @@ async function produceJobD1(
 
   const chosenPrompt =
     winnerSource === 'scraped_yt_trend'
-      ? `Create a fresh 5-scene 24s transformative commentary & voiceover script (${fmt}, strictly between 20 and 30 seconds total) matching winning scraped YouTube video "${cand.title}". Characters/focus: playful reaction & energetic toddler/kid narrator matching the viral clip momentum. Theme: ${brief.core_educational_theme}.`
-      : `Write a 5-scene 24s viral KikiMooTv Short script (${fmt}, strictly between 20 and 30 seconds total) implementing our winning trend-matched AI idea: "${bestIdea.title}". Setting/World: ${bestIdea.world_setting}. Visual Style: ${bestIdea.visual_style}. Cast/Characters: ${bestIdea.characters}. Hook: ${bestIdea.hook_line}. Learning/Story Angle: ${bestIdea.learning_angle}. Matched trend signals: ${trendComparison.matched_trend_keywords.join(', ')}. Avoid recent titles: ${recentTitles.slice(0, 6).join('; ')}. Make every narration_or_lyric super lively, expressive, rhythmic, and natural for voiceover, and make every visual_prompt richly detailed (cinematic lighting, shallow depth of field, vivid facial emotion, camera_motion, zero text in image).`;
+      ? `Create a fresh 5-scene 24s transformative commentary & rhyming voiceover script (${fmt}, strictly between 20 and 30 seconds total) matching winning scraped YouTube video "${cand.title}". Include varied expressive voice roles across character_ids (e.g. ["toddler_kid"], ["friendly_helper"], ["playful_singer"]) so different voices bring the rhyme and dialogue to life. Theme: ${brief.core_educational_theme}.`
+      : `Write a 5-scene 24s viral KikiMooTv Short script (${fmt}, strictly between 20 and 30 seconds total) implementing our winning trend-matched AI idea: "${bestIdea.title}". Setting/World: ${bestIdea.world_setting}. Visual Style: ${bestIdea.visual_style}. Cast/Characters: ${bestIdea.characters}. Hook: ${bestIdea.hook_line}. Learning/Story Angle: ${bestIdea.learning_angle}. Matched trend signals: ${trendComparison.matched_trend_keywords.join(', ')}. Avoid recent titles: ${recentTitles.slice(0, 6).join('; ')}. Include catchy rhyming lines/choruses, expressive reactions ("Whoa!", "Yay!", "Wheee!"), varied character_ids voice roles across scenes (mix ["toddler_kid"], ["friendly_helper"], ["playful_singer"] so multiple voices speak/sing), upbeat music_prompt for Lyria/marimba accompaniment, and richly detailed 3D CGI CoComelon/Pixar/photoreal visual_prompt per scene (big sparkling eyes, rounded joyful toddlers, everyday playground/store/safari/town detail, zero text in image).`;
 
   const scriptData = await callGeminiJson<Record<string, unknown>>(
     env.DB,
@@ -3308,7 +3308,8 @@ export default {
             'gemini-3.8-flash-tts',
             'gemini-3.8-flash-lite-tts',
             'gemini-2.5-flash-preview-tts',
-            'edge-tts (en-US-AnaNeural)',
+            'lyria-3.5 (Music Bed)',
+            'edge-tts (Multi-Voice Kid + Helper)',
           ],
           clip_remix: ['yt-dlp + FFmpeg (1080x1920 + TTS)'],
           keys_configured: {

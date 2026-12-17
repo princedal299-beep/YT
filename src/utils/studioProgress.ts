@@ -43,8 +43,11 @@ export function resolveRenderEngineLabel(
   }
   if (aiModels?.keys_configured?.huggingface) {
     const hay = `${job.source_title || ''} ${job.script?.title_working || ''} ${job.script?.visual_mood || ''}`.toLowerCase();
-    if (/photoreal|toddler|baby|talking food|fruit|smoothie|comedy|prank|laugh/.test(hay)) {
+    if (/photoreal|toddler laugh|talking food|fruit|smoothie|prank/.test(hay)) {
       return 'Krea-2-Turbo + Wan-AI/Wan2.2-I2V-A14B';
+    }
+    if (/123|slide|humpty|grocery|eeny meeny|safari|litter|clean|habits|playground|nursery|rhyme/.test(hay)) {
+      return 'FLUX.1-dev + Lightricks/LTX-2.3 (3D Nursery Musical)';
     }
     if (/story|adventure|moral|fairy|illustrated|lullaby|bedtime|pixar/.test(hay)) {
       return 'Qwen-Image + Lightricks/LTX-2';
