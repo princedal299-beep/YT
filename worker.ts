@@ -918,6 +918,69 @@ async function discoverGeminiGenerateModels(db: D1Database, apiKey: string): Pro
   return found;
 }
 
+function parseLlmJsonSafe<T>(rawText: string | undefined | null): T {
+  let raw = (rawText ?? '{}').trim();
+  if (raw.startsWith('```')) {
+    raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+  }
+  const firstBrace = raw.indexOf('{');
+  if (firstBrace > 0) raw = raw.slice(firstBrace);
+  try {
+    return JSON.parse(raw || '{}') as T;
+  } catch {
+    let inStr = false;
+    let esc = false;
+    const stack: string[] = [];
+    let out = '';
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (inStr) {
+        if (esc) {
+          out += ch;
+          esc = false;
+        } else if (ch === '\\') {
+          out += ch;
+          esc = true;
+        } else if (ch === '"') {
+          inStr = false;
+          out += ch;
+        } else if (ch === '\n') {
+          out += '\\n';
+        } else if (ch === '\r') {
+          out += '\\r';
+        } else if (ch === '\t') {
+          out += '\\t';
+        } else if (ch.charCodeAt(0) < 0x20) {
+          out += ' ';
+        } else {
+          out += ch;
+        }
+      } else if (ch === '"') {
+        inStr = true;
+        out += ch;
+      } else if (ch === '{') {
+        stack.push('}');
+        out += ch;
+      } else if (ch === '[') {
+        stack.push(']');
+        out += ch;
+      } else if (ch === '}' || ch === ']') {
+        if (stack[stack.length - 1] === ch) stack.pop();
+        out += ch;
+      } else {
+        out += ch;
+      }
+    }
+    if (esc) out = out.slice(0, -1);
+    if (inStr) out += '"';
+    out = out.replace(/,\s*$/, '').replace(/,?\s*"(?:[^"\\]|\\.)*"\s*:\s*$/, '');
+    while (stack.length > 0) {
+      out += stack.pop();
+    }
+    return JSON.parse(out || '{}') as T;
+  }
+}
+
 async function callOpenRouterJson<T>(
   openRouterKey: string,
   preferredModel: string | undefined,
@@ -943,6 +1006,7 @@ async function callOpenRouterJson<T>(
       },
       body: JSON.stringify({
         model,
+        max_tokens: 8192,
         response_format: { type: 'json_object' },
         messages: [
           {
@@ -957,14 +1021,15 @@ async function callOpenRouterJson<T>(
       lastErr = `OpenRouter ${model} HTTP ${resp.status}`;
       continue;
     }
-    const payload = (await resp.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    let raw = (payload.choices?.[0]?.message?.content ?? '{}').trim();
-    if (raw.startsWith('```')) {
-      raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+    try {
+      const payload = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      return parseLlmJsonSafe<T>(payload.choices?.[0]?.message?.content);
+    } catch (parseErr) {
+      lastErr = `OpenRouter ${model} invalid JSON: ${parseErr instanceof Error ? parseErr.message : 'parse error'}`;
+      continue;
     }
-    return JSON.parse(raw || '{}') as T;
   }
   throw new ApiHttpError(502, lastErr);
 }
@@ -1012,6 +1077,7 @@ async function callGeminiJson<T>(
           generationConfig: {
             responseMimeType: 'application/json',
             responseSchema: schema,
+            maxOutputTokens: 8192,
           },
         }),
       },
@@ -1030,14 +1096,14 @@ async function callGeminiJson<T>(
       const errTxt = (await resp.text().catch(() => '')).slice(0, 260);
       throw new ApiHttpError(502, `Gemini API HTTP ${resp.status}: ${errTxt || 'upstream error'}`);
     } else {
-      const data = (await resp.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      let raw = (data.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}').trim();
-      if (raw.startsWith('```')) {
-        raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+      try {
+        const data = (await resp.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        return parseLlmJsonSafe<T>(data.candidates?.[0]?.content?.parts?.[0]?.text);
+      } catch (parseErr) {
+        lastErrMsg = `${activeModel} invalid JSON: ${parseErr instanceof Error ? parseErr.message : 'parse error'}`;
       }
-      return JSON.parse(raw || '{}') as T;
     }
 
     if (queue.length === 0 && !discoveredMerged) {
@@ -2428,11 +2494,53 @@ async function resolveNextTrendCandidateD1(
   };
 }
 
+const AI_FORMAT_ROTATION: ContentFormat[] = [
+  'nursery_rhyme',
+  'moral_story',
+  'interactive_quiz',
+  'bedtime_lullaby',
+];
+
+function planSixVideoMix(
+  candidates: TrendCandidate[],
+  canClipCut: boolean,
+): Array<{
+  cand: TrendCandidate;
+  forceMode: 'clip_cut' | 'ai_generated';
+  targetFormat?: ContentFormat;
+}> {
+  if (candidates.length === 0) return [];
+  // Out of every 6 videos: 2 cutted clips + 4 AI generated videos (nursery_rhyme, moral_story, interactive_quiz, bedtime_lullaby)
+  const clipTarget = canClipCut ? (candidates.length >= 6 ? 2 : candidates.length >= 3 ? 1 : 0) : 0;
+  const realRanked = candidates
+    .map((c, idx) => ({
+      idx,
+      tm: isTrademarkedTrend(c.channel_name, c.title),
+      syn: c.video_id.startsWith('auto_') || c.video_id.startsWith('custom_'),
+    }))
+    .filter((x) => !x.syn);
+  const clipSet = new Set(
+    [...realRanked.filter((x) => !x.tm), ...realRanked.filter((x) => x.tm)]
+      .slice(0, clipTarget)
+      .map((x) => x.idx),
+  );
+
+  let aiCursor = 0;
+  return candidates.map((cand, idx) => {
+    if (clipSet.has(idx)) {
+      return { cand, forceMode: 'clip_cut' as const };
+    }
+    const targetFormat = AI_FORMAT_ROTATION[aiCursor % AI_FORMAT_ROTATION.length];
+    aiCursor += 1;
+    return { cand, forceMode: 'ai_generated' as const, targetFormat };
+  });
+}
+
 async function produceJobD1(
   env: Env,
   cand: TrendCandidate,
   requestedFormat?: ContentFormat,
-  opts?: { skipRebalance?: boolean },
+  opts?: { skipRebalance?: boolean; forceMode?: 'clip_cut' | 'ai_generated' },
 ): Promise<ProductionJob> {
   const apiKey = env.GEMINI_API_KEY?.trim() || '';
   const orKey = env.OPENROUTER_API_KEY?.trim() || '';
@@ -2642,13 +2750,17 @@ async function produceJobD1(
     .some((j) => j.status !== 'rejected' && j.render_engine_used === 'clip_cut_ci');
   const clipQuotaBonus = !hasRecentClipCut && canClipCut && !tmRisk && !isSyntheticCand ? 12 : 0;
   const winnerSource: TrendComparisonResult['winner_source'] =
-    !requestedFormat &&
-    !tmRisk &&
-    canClipCut &&
-    !isSyntheticCand &&
-    scrapedScore + clipQuotaBonus >= bestIdea.finalIdeaScore
+    opts?.forceMode === 'clip_cut' && !isSyntheticCand && canClipCut
       ? 'scraped_yt_trend'
-      : 'our_ai_idea';
+      : opts?.forceMode === 'ai_generated'
+        ? 'our_ai_idea'
+        : !requestedFormat &&
+            !tmRisk &&
+            canClipCut &&
+            !isSyntheticCand &&
+            scrapedScore + clipQuotaBonus >= bestIdea.finalIdeaScore
+          ? 'scraped_yt_trend'
+          : 'our_ai_idea';
   const trendComparison: TrendComparisonResult = {
     winner_source: winnerSource,
     winner_score: winnerSource === 'scraped_yt_trend' ? scrapedScore : bestIdea.finalIdeaScore,
@@ -2946,12 +3058,22 @@ async function runAutonomousCycleD1(
     const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
     let batchProduced = 0;
     if (settings.auto_produce_enabled && (env.GEMINI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim())) {
+      const targetBatchSize = Math.max(1, Math.min(6, settings.videos_per_day || 6));
       const queued = await env.DB.prepare(
-        'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT 4',
-      ).all<TrendCandidate>();
+        'SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT ?',
+      )
+        .bind(targetBatchSize)
+        .all<TrendCandidate>();
       if (queued.results.length > 0) {
+        const canCut = Boolean(env.CRON_AUTH_TOKEN?.trim());
+        const planned = planSixVideoMix(queued.results, canCut);
         const settled = await Promise.allSettled(
-          queued.results.map((c) => produceJobD1(env, c, undefined, { skipRebalance: true })),
+          planned.map((item) =>
+            produceJobD1(env, item.cand, item.targetFormat, {
+              skipRebalance: true,
+              forceMode: item.forceMode,
+            }),
+          ),
         );
         batchProduced = settled.filter((r) => r.status === 'fulfilled').length;
         if (batchProduced > 0) {
@@ -3718,13 +3840,19 @@ export default {
       const count = Math.max(1, Math.min(6, Number(body.count) || 6));
       const rows = await env.DB.prepare('SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT ?').bind(count).all<TrendCandidate>();
       const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+      const planned = planSixVideoMix(rows.results, Boolean(env.CRON_AUTH_TOKEN?.trim()));
       const settled = await Promise.allSettled(
-        rows.results.map((c) => produceJobD1(env, c, undefined, { skipRebalance: true })),
+        planned.map((item) =>
+          produceJobD1(env, item.cand, item.targetFormat, {
+            skipRebalance: true,
+            forceMode: item.forceMode,
+          }),
+        ),
       );
       const produced: ProductionJob[] = [];
       const failed: Array<{ video_id: string; title: string; error: string }> = [];
       settled.forEach((r, idx) => {
-        const c = rows.results[idx];
+        const c = planned[idx].cand;
         if (r.status === 'fulfilled') produced.push(r.value);
         else failed.push({ video_id: c.video_id, title: c.title, error: r.reason instanceof Error ? r.reason.message : 'failed' });
       });

@@ -69,7 +69,62 @@ function parseGeminiJson<T = Record<string, unknown>>(rawText?: string): T {
   if (clean.startsWith('```')) {
     clean = clean.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
   }
-  return JSON.parse(clean || '{}') as T;
+  const firstBrace = clean.indexOf('{');
+  if (firstBrace > 0) clean = clean.slice(firstBrace);
+  try {
+    return JSON.parse(clean || '{}') as T;
+  } catch {
+    let inStr = false;
+    let esc = false;
+    const stack: string[] = [];
+    let out = '';
+    for (let i = 0; i < clean.length; i += 1) {
+      const ch = clean[i];
+      if (inStr) {
+        if (esc) {
+          out += ch;
+          esc = false;
+        } else if (ch === '\\') {
+          out += ch;
+          esc = true;
+        } else if (ch === '"') {
+          inStr = false;
+          out += ch;
+        } else if (ch === '\n') {
+          out += '\\n';
+        } else if (ch === '\r') {
+          out += '\\r';
+        } else if (ch === '\t') {
+          out += '\\t';
+        } else if (ch.charCodeAt(0) < 0x20) {
+          out += ' ';
+        } else {
+          out += ch;
+        }
+      } else if (ch === '"') {
+        inStr = true;
+        out += ch;
+      } else if (ch === '{') {
+        stack.push('}');
+        out += ch;
+      } else if (ch === '[') {
+        stack.push(']');
+        out += ch;
+      } else if (ch === '}' || ch === ']') {
+        if (stack[stack.length - 1] === ch) stack.pop();
+        out += ch;
+      } else {
+        out += ch;
+      }
+    }
+    if (esc) out = out.slice(0, -1);
+    if (inStr) out += '"';
+    out = out.replace(/,\s*$/, '').replace(/,?\s*"(?:[^"\\]|\\.)*"\s*:\s*$/, '');
+    while (stack.length > 0) {
+      out += stack.pop();
+    }
+    return JSON.parse(out || '{}') as T;
+  }
 }
 
 export function scanDeterministicSafety(script: KidsScript): string[] {

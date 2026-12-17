@@ -1958,3 +1958,155 @@ test('scraper enriches watch details, analyzes real scraped video, and queues/se
   assert.equal(postedCutJob.status, 'published');
   assert.ok(postedCutJob.youtube_video_id);
 });
+
+test('repairs unterminated truncated LLM JSON and produces exact 6-video mix (2 cut clips + 4 AI formats)', async () => {
+  const { call, sqlite } = createMockEnv({
+    VIDEO_ENGINE: 'flow_hybrid',
+    CRON_AUTH_TOKEN: 'cron_secret_mix_6',
+  });
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const { csrf_token: csrf } = await login.json();
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const nowIso = new Date().toISOString();
+  const ins = sqlite.prepare(
+    'INSERT INTO trending_items (video_id, channel_id, channel_name, title, description, published_at, url, duration_seconds, view_count, like_count, velocity_score, engagement_score, category, is_short, processed, discovered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)',
+  );
+  for (let i = 1; i <= 6; i += 1) {
+    ins.run(
+      `mixVid00${i}`,
+      `UC_mix_${i}`,
+      `NuNu Creator ${i}`,
+      `Trending Kids Short #${i}`,
+      `Scraped description for video #${i}`,
+      nowIso,
+      `https://www.youtube.com/shorts/mixVid00${i}`,
+      25,
+      100000 * i,
+      5000 * i,
+      900 * i,
+      5000 + i,
+      'nursery_rhymes',
+      nowIso,
+    );
+  }
+
+  let scriptCallNum = 0;
+  globalThis.fetch = async (url, init) => {
+    const s = String(url);
+    if (s.includes('generativelanguage.googleapis.com')) {
+      const body = JSON.parse(String(init?.body || '{}'));
+      const prompt = String(body?.contents?.[0]?.parts?.[0]?.text || '');
+      if (prompt.includes('our_ideas')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        hook_pattern_0_3s: 'Bright bounce',
+                        core_educational_theme: `Theme ${Date.now()}`,
+                        emotional_tone: 'cheerful',
+                        bpm_suggestion: 120,
+                        trending_keywords: ['kids', 'fun'],
+                        originality_notes: 'Fresh',
+                        scraped_relevance_score: 85,
+                        our_ideas: [
+                          {
+                            title: `Original Idea ${Math.random().toString(36).slice(2, 7)}`,
+                            world_setting: 'Rainbow Cloud Valley',
+                            visual_style: '3D CGI kids animation',
+                            characters: 'Pip & Sunny',
+                            learning_angle: 'Joyful learning',
+                            hook_line: 'Come play!',
+                            trend_relevance_score: 82,
+                            matched_trend_keywords: ['kids'],
+                            reason: 'Strong match',
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+
+      scriptCallNum += 1;
+      // On first script call, simulate real "Unterminated string in JSON" truncated response from Gemini!
+      if (scriptCallNum === 1) {
+        const truncatedRaw =
+          '{"title_working":"Cut Clip Counting Fun","hook_line":"Count with us!\nLet us go!","moral_or_learning_goal":"Counting objects","music_prompt":"upbeat marimba","bpm":120,"scenes":[{"scene_index":1,"duration_seconds":24,"narration_or_lyric":"One two three stars shining","caption_text":"Count stars","character_ids":["toddler_kid"],"camera_motion":"pan","fresh_visual_focus":"Stars glowing","visual_prompt":"Bright 3D meadow under glowing moons and trailing truncated text';
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: truncatedRaw }] } }] }),
+          { status: 200 },
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      title_working: `Unique Episode ${scriptCallNum} ${Math.random().toString(36).slice(2, 6)}`,
+                      hook_line: `Hook ${scriptCallNum}`,
+                      moral_or_learning_goal: `Goal ${scriptCallNum}`,
+                      music_prompt: 'joyful acoustic marimba',
+                      bpm: 118,
+                      scenes: [
+                        {
+                          scene_index: 1,
+                          duration_seconds: 24,
+                          narration_or_lyric: `Unique verse ${scriptCallNum} with joyful dolphins and friendly clouds`,
+                          caption_text: `Verse ${scriptCallNum}`,
+                          character_ids: ['toddler_kid', 'friendly_helper'],
+                          camera_motion: 'zoom',
+                          fresh_visual_focus: `Scene focus ${scriptCallNum}`,
+                          visual_prompt: `Pixar 3D scene ${scriptCallNum}, zero text`,
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const batchRes = await call('/api/jobs/produce-batch', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ count: 6 }),
+  });
+  assert.equal(batchRes.status, 200);
+  const { produced, failed } = await batchRes.json();
+  assert.equal(failed.length, 0);
+  assert.equal(produced.length, 6);
+
+  const cutJobs = produced.filter((j) => j.render_engine_used === 'clip_cut_ci');
+  const aiJobs = produced.filter((j) => j.render_engine_used !== 'clip_cut_ci');
+  assert.equal(cutJobs.length, 2);
+  assert.equal(aiJobs.length, 4);
+
+  const aiFormats = new Set(aiJobs.map((j) => j.script.content_format));
+  assert.ok(aiFormats.has('nursery_rhyme'));
+  assert.ok(aiFormats.has('moral_story'));
+  assert.ok(aiFormats.has('interactive_quiz'));
+  assert.ok(aiFormats.has('bedtime_lullaby'));
+});
