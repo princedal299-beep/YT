@@ -511,7 +511,7 @@ const DEAD_MODELS = new Set();
 
 function markModelDeadIfPermanent(model, statusOrMsg) {
   const txt = String(statusOrMsg || '');
-  if (/404|402|403|500|502|503|504|timeout|aborted|limit\s*[:=]\s*0|billing|not found|not supported|deprecated/i.test(txt)) {
+  if (/404|402|403|500|502|503|504|timeout|aborted|limit\s*[:=]\s*0|billing|not found|not supported|inference provider|pre-paid|credit|deprecated/i.test(txt)) {
     DEAD_MODELS.add(model);
   }
 }
@@ -690,7 +690,7 @@ async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx 
         } else {
           const errTxt = await r.text().catch(() => '');
           console.warn(`Gemini Image ${model} skipped: ${r.status} ${errTxt.slice(0, 120)}`);
-          if (r.status === 429 && /limit\s*[:=]\s*0|billing/i.test(errTxt)) {
+          if (r.status === 429 || /limit\s*[:=]\s*0|billing|quota/i.test(errTxt)) {
             DEAD_MODELS.add('gemini_img_all');
             break;
           }
@@ -702,11 +702,11 @@ async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx 
     }
   }
 
-  if (HF_TOKEN && !hfState.exhausted) {
+  if (HF_TOKEN && !hfState.exhausted && !DEAD_MODELS.has('hf_img_all')) {
     const hf = await getHfClient();
     const profile = selectHfProfileForProject(project);
     if (hf) {
-      const hfImgs = rotateModels(profile.image, seedHint).filter((m) => !DEAD_MODELS.has(m)).slice(0, 2);
+      const hfImgs = rotateModels(profile.image, seedHint).filter((m) => !DEAD_MODELS.has(m)).slice(0, 1);
       for (const imgModel of hfImgs) {
         try {
           const imgBlob = await hf.textToImage(
@@ -727,7 +727,8 @@ async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx 
           const msg = err?.message || String(err);
           console.warn(`HF Image ${imgModel} skipped: ${msg.slice(0, 120)}`);
           markModelDeadIfPermanent(imgModel, msg);
-          if (/pre-paid|402|403|credit|quota|payment/i.test(msg)) {
+          if (/pre-paid|402|403|credit|quota|payment|inference provider/i.test(msg)) {
+            DEAD_MODELS.add('hf_img_all');
             hfState.exhausted = true;
             break;
           }
@@ -739,7 +740,7 @@ async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx 
 }
 
 async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hfState, sceneIdx = 0) {
-  if (!HF_TOKEN || hfState.exhausted || Date.now() > hfState.deadlineMs) return false;
+  if (!HF_TOKEN || hfState.exhausted || DEAD_MODELS.has('hf_vid_all') || Date.now() > hfState.deadlineMs) return false;
   const hf = await getHfClient();
   if (!hf) return false;
 
@@ -774,8 +775,8 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
         const msg = err?.message || String(err);
         console.warn(`HF I2V ${model} skipped: ${msg.slice(0, 140)}`);
         markModelDeadIfPermanent(model, msg);
-        if (/pre-paid|402|403|credit|quota|payment/i.test(msg)) {
-          hfState.exhausted = true;
+        if (/not supported for provider|pre-paid|402|403|credit|quota|payment/i.test(msg)) {
+          DEAD_MODELS.add('hf_vid_all');
           return false;
         }
       }
@@ -804,8 +805,8 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
       const msg = err?.message || String(err);
       console.warn(`HF T2V ${model} skipped: ${msg.slice(0, 140)}`);
       markModelDeadIfPermanent(model, msg);
-      if (/pre-paid|402|403|credit|quota|payment/i.test(msg)) {
-        hfState.exhausted = true;
+      if (/not supported for provider|pre-paid|402|403|credit|quota|payment/i.test(msg)) {
+        DEAD_MODELS.add('hf_vid_all');
         return false;
       }
     }
@@ -1020,7 +1021,7 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     '-i', 'pipe:0',
     '-i', voiceFullWav,
     '-i', bgmWav,
-    '-filter_complex', `[0:v]fps=${FPS},format=yuv420p[vout];[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]`,
+    '-filter_complex', `[0:v]scale=1080:1920:flags=bilinear,fps=${FPS},format=yuv420p,setsar=1[vout];[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]`,
     '-map', '[vout]',
     '-map', '[aout]',
     '-c:v', 'libx264',
@@ -1268,7 +1269,7 @@ async function openPlaywrightStage() {
     headless: true,
     args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-webgl', '--ignore-gpu-blocklist', '--no-sandbox'],
   });
-  const page = await browser.newPage({ viewport: { width: 1080, height: 1920 } });
+  const page = await browser.newPage({ viewport: { width: 720, height: 1280 } });
   await page.goto(`http://127.0.0.1:${srv.port}/?render3d=1`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => Boolean(window.__KIKIMOOTV_STAGE__?.ready), { timeout: 20_000 });
 
