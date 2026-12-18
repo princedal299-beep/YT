@@ -30,36 +30,36 @@ if (!WORKER_URL || !CRON_TOKEN) {
 }
 
 const IMAGE_MODELS = [
-  'gemini-3.1-flash-lite-image',
   'gemini-2.5-flash-image',
+  'gemini-3.1-flash-image-preview',
+  'gemini-3.1-flash-lite-image',
   'gemini-3.1-flash-image',
-  'gemini-nano-banana-2.1',
 ];
 
 const HF_STYLE_PROFILES = {
   photoreal_comedy: {
     label: 'Photorealistic Talking / Comedy',
-    image: ['krea/Krea-2-Turbo', 'Tongyi-MAI/Z-Image-Turbo', 'black-forest-labs/FLUX.1-dev', 'black-forest-labs/FLUX.1-schnell'],
-    i2v: ['Lightricks/LTX-2.3', 'Wan-AI/Wan2.2-I2V-A14B', 'Wan-AI/Wan2.1-I2V-14B-720P'],
-    t2v: ['Wan-AI/Wan2.2-TI2V-5B', 'Wan-AI/Wan2.1-T2V-1.3B', 'Lightricks/LTX-Video-0.9.5'],
+    image: ['black-forest-labs/FLUX.1-schnell', 'stabilityai/stable-diffusion-xl-base-1.0', 'black-forest-labs/FLUX.1-dev'],
+    i2v: ['Wan-AI/Wan2.2-I2V-A14B', 'Lightricks/LTX-2.3', 'Wan-AI/Wan2.1-I2V-14B-720P'],
+    t2v: ['Wan-AI/Wan2.1-T2V-1.3B', 'Lightricks/LTX-Video-0.9.5', 'Wan-AI/Wan2.2-TI2V-5B'],
   },
   fast_rhyme_quiz: {
     label: 'Fast Turbo Rhyme / Quiz',
-    image: ['Tongyi-MAI/Z-Image-Turbo', 'black-forest-labs/FLUX.1-schnell', 'stabilityai/stable-diffusion-xl-base-1.0'],
-    i2v: ['Lightricks/LTX-2.3', 'Lightricks/LTX-2', 'Wan-AI/Wan2.1-I2V-14B-480P'],
+    image: ['black-forest-labs/FLUX.1-schnell', 'stabilityai/stable-diffusion-xl-base-1.0'],
+    i2v: ['Lightricks/LTX-2.3', 'Wan-AI/Wan2.1-I2V-14B-480P'],
     t2v: ['Wan-AI/Wan2.1-T2V-1.3B', 'Lightricks/LTX-Video-0.9.5', 'Wan-AI/Wan2.2-TI2V-5B'],
   },
   nursery_3d_musical: {
     label: '3D NuNu-TV / CoComelon Nursery Musical',
-    image: ['Tongyi-MAI/Z-Image-Turbo', 'black-forest-labs/FLUX.1-dev', 'Qwen/Qwen-Image', 'black-forest-labs/FLUX.1-schnell'],
+    image: ['black-forest-labs/FLUX.1-schnell', 'black-forest-labs/FLUX.1-dev', 'stabilityai/stable-diffusion-xl-base-1.0'],
     i2v: ['Lightricks/LTX-2.3', 'Wan-AI/Wan2.1-I2V-14B-720P', 'Wan-AI/Wan2.2-I2V-A14B'],
-    t2v: ['Wan-AI/Wan2.2-TI2V-5B', 'Wan-AI/Wan2.1-T2V-1.3B', 'Lightricks/LTX-Video-0.9.5'],
+    t2v: ['Wan-AI/Wan2.1-T2V-1.3B', 'Wan-AI/Wan2.2-TI2V-5B', 'Lightricks/LTX-Video-0.9.5'],
   },
   pixar_story: {
     label: 'Pixar / Illustrated Storybook',
-    image: ['Qwen/Qwen-Image', 'ideogram-ai/ideogram-4-fp8', 'black-forest-labs/FLUX.1-schnell', 'Tongyi-MAI/Z-Image-Turbo'],
-    i2v: ['Lightricks/LTX-2', 'Wan-AI/Wan2.2-I2V-A14B-Diffusers', 'Wan-AI/Wan2.1-I2V-14B-720P'],
-    t2v: ['Wan-AI/Wan2.2-TI2V-5B', 'Lightricks/LTX-Video-0.9.5', 'Wan-AI/Wan2.1-T2V-14B'],
+    image: ['black-forest-labs/FLUX.1-schnell', 'stabilityai/stable-diffusion-xl-base-1.0', 'black-forest-labs/FLUX.1-dev'],
+    i2v: ['Lightricks/LTX-2', 'Wan-AI/Wan2.1-I2V-14B-720P'],
+    t2v: ['Wan-AI/Wan2.1-T2V-1.3B', 'Wan-AI/Wan2.2-TI2V-5B', 'Lightricks/LTX-Video-0.9.5'],
   },
 };
 
@@ -689,14 +689,15 @@ async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx 
           }
         } else {
           const errTxt = await r.text().catch(() => '');
+          console.warn(`Gemini Image ${model} skipped: ${r.status} ${errTxt.slice(0, 120)}`);
           if (r.status === 429 && /limit\s*[:=]\s*0|billing/i.test(errTxt)) {
             DEAD_MODELS.add('gemini_img_all');
             break;
           }
           markModelDeadIfPermanent(model, `${r.status} ${errTxt}`);
         }
-      } catch {
-        // next model
+      } catch (err) {
+        console.warn(`Gemini Image ${model} error: ${(err?.message || String(err)).slice(0, 100)}`);
       }
     }
   }
@@ -711,11 +712,11 @@ async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx 
           const imgBlob = await hf.textToImage(
             {
               model: imgModel,
-              provider: 'auto',
+              provider: 'hf-inference',
               inputs: fullPrompt,
               parameters: { width: 720, height: 1280 },
             },
-            { signal: AbortSignal.timeout(45_000) },
+            { signal: AbortSignal.timeout(35_000) },
           );
           const buf = Buffer.from(await imgBlob.arrayBuffer());
           if (buf.byteLength > 8000) {
@@ -724,9 +725,9 @@ async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx 
           }
         } catch (err) {
           const msg = err?.message || String(err);
-          console.warn(`HF Image ${imgModel} skipped: ${msg.slice(0, 100)}`);
+          console.warn(`HF Image ${imgModel} skipped: ${msg.slice(0, 120)}`);
           markModelDeadIfPermanent(imgModel, msg);
-          if (/402|403|credit|quota|payment/i.test(msg)) {
+          if (/pre-paid|402|403|credit|quota|payment/i.test(msg)) {
             hfState.exhausted = true;
             break;
           }
@@ -758,7 +759,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
         const vidBlob = await hf.imageToVideo(
           {
             model,
-            provider: 'auto',
+            provider: 'hf-inference',
             inputs: imgBlob,
             parameters: { prompt: motionPrompt },
           },
@@ -773,7 +774,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
         const msg = err?.message || String(err);
         console.warn(`HF I2V ${model} skipped: ${msg.slice(0, 140)}`);
         markModelDeadIfPermanent(model, msg);
-        if (/402|403|credit|quota|payment/i.test(msg)) {
+        if (/pre-paid|402|403|credit|quota|payment/i.test(msg)) {
           hfState.exhausted = true;
           return false;
         }
@@ -789,7 +790,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
       const vidBlob = await hf.textToVideo(
         {
           model,
-          provider: 'auto',
+          provider: 'hf-inference',
           inputs: buildPhotorealPixarPrompt(verse, project) + ' ' + motionPrompt,
         },
         { signal: AbortSignal.timeout(90_000) },
@@ -803,7 +804,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
       const msg = err?.message || String(err);
       console.warn(`HF T2V ${model} skipped: ${msg.slice(0, 140)}`);
       markModelDeadIfPermanent(model, msg);
-      if (/402|403|credit|quota|payment/i.test(msg)) {
+      if (/pre-paid|402|403|credit|quota|payment/i.test(msg)) {
         hfState.exhausted = true;
         return false;
       }
@@ -1005,7 +1006,7 @@ async function prepareSyncedAudio(project, outDir) {
 async function renderJobReal3D(page, project, audioBundle, outDir) {
   const { verseTimings, totalDur, voiceFullWav, bgmWav } = audioBundle;
   const finalMp4 = path.join(outDir, `${project.id}_3d.mp4`);
-  const CAPTURE_FPS = 15;
+  const CAPTURE_FPS = 12;
   const totalFrames = Math.ceil(totalDur * CAPTURE_FPS);
 
   const loadInfo = await page.evaluate((proj) => window.__KIKIMOOTV_STAGE__.loadProject(proj), project);
@@ -1024,8 +1025,8 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     '-map', '[aout]',
     '-c:v', 'libx264',
     '-pix_fmt', 'yuv420p',
-    '-preset', 'veryfast',
-    '-crf', '22',
+    '-preset', 'ultrafast',
+    '-crf', '23',
     '-c:a', 'aac',
     '-b:a', '128k',
     '-t', totalDur.toFixed(3),
@@ -1045,13 +1046,18 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     });
     ff.on('error', reject);
   });
+  ffDone.catch(() => {});
 
-  const render3dDeadlineMs = Date.now() + 6 * 60_000;
+  const render3dDeadlineMs = Date.now() + 12 * 60_000;
   const dt = 1 / CAPTURE_FPS;
   for (let f = 0; f < totalFrames; f += 1) {
     if (Date.now() > render3dDeadlineMs) {
+      if (f >= Math.floor(totalFrames * 0.7)) {
+        console.warn(`[${project.id}] Reached 12m at ${f}/${totalFrames} frames — finalizing captured 3D clip cleanly.`);
+        break;
+      }
       ff.kill('SIGKILL');
-      throw new Error(`Three.js 3D frame loop exceeded 6m at frame ${f}/${totalFrames}`);
+      throw new Error(`Three.js 3D frame loop exceeded 12m at frame ${f}/${totalFrames}`);
     }
     const elapsedSec = f * dt;
     const activeVerse =
@@ -1416,7 +1422,7 @@ async function main() {
   console.log(`Found ${jobs.length} pending job(s). Dispatching across parallel Worker threads...`);
   if (jobs.length === 0) return;
 
-  const maxThreads = Math.min(jobs.length, HF_TOKEN ? 3 : 2);
+  const maxThreads = Math.min(jobs.length, 2);
   console.log(
     `Runner Env -> gemini=${Boolean(GEMINI_KEY)}, hf=${Boolean(HF_TOKEN)}, threads=${maxThreads}`,
   );
