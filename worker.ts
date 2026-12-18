@@ -120,6 +120,8 @@ export interface Env {
   HF_READ_TOKEN?: string;
   INSTAGRAM_ACCESS_TOKEN?: string;
   INSTAGRAM_IG_USER_ID?: string;
+  GH_WORKFLOW_TOKEN?: string;
+  GITHUB_REPO?: string;
 }
 
 const CHANNEL_ID_RE = /^UC[A-Za-z0-9_-]{20,26}$/;
@@ -1311,6 +1313,33 @@ async function renderOmniVideoToR2(
     }
   }
   return null;
+}
+
+async function triggerCiRenderDispatch(env: Env): Promise<boolean> {
+  const ghToken = env.GH_WORKFLOW_TOKEN?.trim();
+  if (!ghToken || envBool(env.DRY_RUN, false)) return false;
+  const lastMs = await kvGet<number>(env.DB, 'last_ci_dispatch_ms', 0).catch(() => 0);
+  if (Date.now() - lastMs < 180_000) return false;
+  await kvSet(env.DB, 'last_ci_dispatch_ms', Date.now()).catch(() => undefined);
+  const repo = env.GITHUB_REPO?.trim() || 'princedal299-beep/YT';
+  try {
+    const resp = await fetch(
+      `https://api.github.com/repos/${repo}/actions/workflows/auto-render-publish.yml/dispatches`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ghToken}`,
+          Accept: 'application/vnd.github+json',
+          'Content-Type': 'application/json',
+          'User-Agent': 'KikiMooTv-Worker/1.0',
+        },
+        body: JSON.stringify({ ref: 'main' }),
+      },
+    );
+    return resp.ok;
+  } catch {
+    return false;
+  }
 }
 
 async function renderHfVideoToR2(env: Env, jobId: string, script: KidsScript): Promise<string | null> {
@@ -3869,6 +3898,9 @@ export default {
       }
 
       const result = await runAutonomousCycleD1(env, 'manual', true);
+      if ((result.batch_produced_count ?? 0) > 0 && ctx?.waitUntil) {
+        ctx.waitUntil(triggerCiRenderDispatch(env));
+      }
       return jsonResponse({
         total_seen: result.videos_scanned ?? 0,
         newly_added: result.new_trends_saved ?? 0,
@@ -3885,6 +3917,9 @@ export default {
         : undefined;
       const cand = await resolveNextTrendCandidateD1(env, vid || undefined, customTheme || undefined, requestedFmt);
       const job = await produceJobD1(env, cand, requestedFmt);
+      if (job.status === 'awaiting_flow_render' && ctx?.waitUntil) {
+        ctx.waitUntil(triggerCiRenderDispatch(env));
+      }
       return jsonResponse({ job });
     }
 
@@ -3911,6 +3946,9 @@ export default {
       });
       if (produced.length > 0) {
         await rebalanceBatchesD1(env.DB, Math.max(1, settings.videos_per_day || 6));
+        if (produced.some((p) => p.status === 'awaiting_flow_render') && ctx?.waitUntil) {
+          ctx.waitUntil(triggerCiRenderDispatch(env));
+        }
       }
       return jsonResponse({ produced, failed });
     }
@@ -4248,6 +4286,7 @@ export default {
           .bind(jobId, videoId)
           .run();
       }
+      if (ctx?.waitUntil) ctx.waitUntil(triggerCiRenderDispatch(env));
       return jsonResponse({ plan, job }, 202);
     }
 
@@ -4761,6 +4800,13 @@ export default {
               }
             }
           }
+        }
+
+        const stillPendingRow = await env.DB.prepare(
+          "SELECT COUNT(*) AS n FROM production_jobs WHERE status = 'awaiting_flow_render'",
+        ).first<{ n: number }>();
+        if (Number(stillPendingRow?.n ?? 0) > 0) {
+          await triggerCiRenderDispatch(env);
         }
 
         // 4. Fully automated 4-hour broadcast scheduler: keeps upcoming queue pre-scheduled in YouTube & Instagram
