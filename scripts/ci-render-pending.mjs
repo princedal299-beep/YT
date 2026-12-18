@@ -715,7 +715,7 @@ async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx 
               inputs: fullPrompt,
               parameters: { width: 720, height: 1280 },
             },
-            { signal: AbortSignal.timeout(28_000) },
+            { signal: AbortSignal.timeout(45_000) },
           );
           const buf = Buffer.from(await imgBlob.arrayBuffer());
           if (buf.byteLength > 8000) {
@@ -762,7 +762,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
             inputs: imgBlob,
             parameters: { prompt: motionPrompt },
           },
-          { signal: AbortSignal.timeout(45_000) },
+          { signal: AbortSignal.timeout(90_000) },
         );
         const buf = Buffer.from(await vidBlob.arrayBuffer());
         if (buf.byteLength > 15_000) {
@@ -792,7 +792,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
           provider: 'auto',
           inputs: buildPhotorealPixarPrompt(verse, project) + ' ' + motionPrompt,
         },
-        { signal: AbortSignal.timeout(45_000) },
+        { signal: AbortSignal.timeout(90_000) },
       );
       const buf = Buffer.from(await vidBlob.arrayBuffer());
       if (buf.byteLength > 15_000) {
@@ -1005,7 +1005,7 @@ async function prepareSyncedAudio(project, outDir) {
 async function renderJobReal3D(page, project, audioBundle, outDir) {
   const { verseTimings, totalDur, voiceFullWav, bgmWav } = audioBundle;
   const finalMp4 = path.join(outDir, `${project.id}_3d.mp4`);
-  const CAPTURE_FPS = 20;
+  const CAPTURE_FPS = 15;
   const totalFrames = Math.ceil(totalDur * CAPTURE_FPS);
 
   const loadInfo = await page.evaluate((proj) => window.__KIKIMOOTV_STAGE__.loadProject(proj), project);
@@ -1024,7 +1024,7 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     '-map', '[aout]',
     '-c:v', 'libx264',
     '-pix_fmt', 'yuv420p',
-    '-preset', 'fast',
+    '-preset', 'veryfast',
     '-crf', '22',
     '-c:a', 'aac',
     '-b:a', '128k',
@@ -1270,8 +1270,9 @@ async function openPlaywrightStage() {
 async function processSingleJobInWorker(job, commonHeaders) {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), `kikimootv-${job.job_id}-`));
   let stageCtx = null;
-  // Cap total HF diffusion budget per job at 3 minutes so Three.js 3D fallback & upload ALWAYS complete quickly
-  const hfState = { exhausted: false, deadlineMs: Date.now() + 180_000 };
+  // Give slow Hugging Face video/image models up to 16m budget, leaving clean headroom before the 35m thread cap
+  const hfState = { exhausted: false, deadlineMs: Date.now() + 16 * 60_000 };
+  const softJobDeadlineMs = Date.now() + 26 * 60_000;
   try {
     const project = mapJobToStageProject(job);
     const audioBundle = await prepareSyncedAudio(project, outDir);
@@ -1303,15 +1304,23 @@ async function processSingleJobInWorker(job, commonHeaders) {
     }
 
     if (!mp4Path) {
-      stageCtx = await openPlaywrightStage().catch((err) => {
-        console.warn(`[${job.job_id}] Could not start headless WebGL 3D stage:`, err?.message || err);
-        return null;
-      });
-      if (stageCtx?.page) {
-        mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir);
-        engineKey = 'threejs_3d';
-        usedEngine = 'Three.js 3D';
-      } else {
+      if (Date.now() < softJobDeadlineMs) {
+        stageCtx = await openPlaywrightStage().catch((err) => {
+          console.warn(`[${job.job_id}] Could not start headless WebGL 3D stage:`, err?.message || err);
+          return null;
+        });
+        if (stageCtx?.page) {
+          mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir).catch((err) => {
+            console.warn(`[${job.job_id}] Three.js 3D render fallback:`, err?.message || err);
+            return null;
+          });
+          if (mp4Path) {
+            engineKey = 'threejs_3d';
+            usedEngine = 'Three.js 3D';
+          }
+        }
+      }
+      if (!mp4Path) {
         mp4Path = await renderJobImageFallback(project, audioBundle, outDir);
         engineKey = 'threejs_3d';
         usedEngine = 'Pastel Fallback';
@@ -1351,10 +1360,10 @@ function runJobOnDedicatedThread(job, commonHeaders) {
       workerData: { job, commonHeaders },
     });
     const timer = setTimeout(() => {
-      console.error(`[${job.job_id}] Thread exceeded 15m safety timeout — terminating so other videos continue.`);
+      console.error(`[${job.job_id}] Thread exceeded 35m safety timeout — terminating so other videos continue.`);
       void w.terminate();
-      resolve({ ok: false, job_id: job.job_id, error: 'Thread timeout (15m)' });
-    }, 15 * 60_000);
+      resolve({ ok: false, job_id: job.job_id, error: 'Thread timeout (35m)' });
+    }, 35 * 60_000);
 
     let settled = false;
     w.on('message', (msg) => {
@@ -1399,7 +1408,7 @@ async function main() {
   console.log(`Found ${jobs.length} pending job(s). Dispatching across parallel Worker threads...`);
   if (jobs.length === 0) return;
 
-  const maxThreads = Math.min(jobs.length, 6);
+  const maxThreads = Math.min(jobs.length, 4);
   let nextIdx = 0;
   const results = [];
 
