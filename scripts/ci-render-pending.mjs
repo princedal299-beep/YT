@@ -1046,34 +1046,42 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     ff.on('error', reject);
   });
 
+  const render3dDeadlineMs = Date.now() + 6 * 60_000;
   const dt = 1 / CAPTURE_FPS;
   for (let f = 0; f < totalFrames; f += 1) {
+    if (Date.now() > render3dDeadlineMs) {
+      ff.kill('SIGKILL');
+      throw new Error(`Three.js 3D frame loop exceeded 6m at frame ${f}/${totalFrames}`);
+    }
     const elapsedSec = f * dt;
     const activeVerse =
       verseTimings.find((v) => elapsedSec >= v.startSec && elapsedSec < v.endSec) ||
       verseTimings[verseTimings.length - 1];
     const verseProgress = Math.min(1, Math.max(0, (elapsedSec - activeVerse.startSec) / activeVerse.actualDur));
 
-    const dataUrl = await page.evaluate(
-      ({ dtVal, state, overlay }) => window.__KIKIMOOTV_STAGE__.renderFrame(dtVal, state, overlay),
-      {
-        dtVal: dt,
-        state: {
-          isPlaying: true,
-          choreography: activeVerse.choreography,
-          cameraPreset: 'auto',
-          verseCameraPreset: activeVerse.cameraPreset,
-          tempoBpm: project.tempoBpm,
+    const dataUrl = await Promise.race([
+      page.evaluate(
+        ({ dtVal, state, overlay }) => window.__KIKIMOOTV_STAGE__.renderFrame(dtVal, state, overlay),
+        {
+          dtVal: dt,
+          state: {
+            isPlaying: true,
+            choreography: activeVerse.choreography,
+            cameraPreset: 'auto',
+            verseCameraPreset: activeVerse.cameraPreset,
+            tempoBpm: project.tempoBpm,
+          },
+          overlay: {
+            title: project.title,
+            lyric: activeVerse.lyric,
+            showSubtitles: true,
+            elapsedSec,
+            verseProgress,
+          },
         },
-        overlay: {
-          title: project.title,
-          lyric: activeVerse.lyric,
-          showSubtitles: true,
-          elapsedSec,
-          verseProgress,
-        },
-      },
-    );
+      ),
+      new Promise((_, rej) => setTimeout(() => rej(new Error(`Frame ${f} evaluate timed out (15s)`)), 15_000)),
+    ]);
 
     const base64 = dataUrl.split(',')[1];
     const frameBuf = Buffer.from(base64, 'base64');
@@ -1408,7 +1416,13 @@ async function main() {
   console.log(`Found ${jobs.length} pending job(s). Dispatching across parallel Worker threads...`);
   if (jobs.length === 0) return;
 
-  const maxThreads = Math.min(jobs.length, 4);
+  const maxThreads = Math.min(jobs.length, HF_TOKEN ? 3 : 2);
+  console.log(
+    `Runner Env -> gemini=${Boolean(GEMINI_KEY)}, hf=${Boolean(HF_TOKEN)}, threads=${maxThreads}`,
+  );
+  if (!HF_TOKEN) {
+    console.warn('Notice: HF_TOKEN secret is not set in GitHub Actions Secrets — using Gemini/Three.js 3D renderer directly.');
+  }
   let nextIdx = 0;
   const results = [];
 

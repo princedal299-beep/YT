@@ -26,10 +26,12 @@ export default function HeadlessRenderApp() {
     compositor.height = 1920;
     const ctx = compositor.getContext('2d')!;
 
+    // Render WebGL stage at 540x960 (exact 9:16 portrait) for 4x faster software WebGL in CI,
+    // then composite to full 1080x1920 with razor-sharp HD overlays and subtitles.
     const stage = new NurseryStageController(glContainer, undefined, undefined, {
       manualStep: true,
-      width: 1080,
-      height: 1920,
+      width: 540,
+      height: 960,
     });
 
     window.__KIKIMOOTV_STAGE__ = {
@@ -44,7 +46,7 @@ export default function HeadlessRenderApp() {
       renderFrame(dt: number, state: StageSyncState, overlay: VideoOverlayState) {
         const glCanvas = stage.stepFrame(dt, state);
         drawComposited3DFrame(ctx, 1080, 1920, glCanvas, overlay);
-        return compositor.toDataURL('image/jpeg', 0.92);
+        return compositor.toDataURL('image/jpeg', 0.88);
       },
     };
 
@@ -58,7 +60,7 @@ export default function HeadlessRenderApp() {
     <div style={{ width: 1080, height: 1920, position: 'relative', overflow: 'hidden', background: '#0f172a' }}>
       <div
         ref={glContainerRef}
-        style={{ width: 1080, height: 1920, position: 'absolute', left: -9999, top: 0 }}
+        style={{ width: 540, height: 960, position: 'absolute', left: -9999, top: 0 }}
       />
       <canvas
         id="render-canvas"

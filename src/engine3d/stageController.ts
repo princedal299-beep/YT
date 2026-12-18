@@ -146,7 +146,7 @@ export class NurseryStageController {
     this.camera.position.set(0, isPortrait ? 3.8 : 4.2, isPortrait ? 12.2 : 10.6);
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: this.manualStep ? true : !this.isSoftwareGl,
+      antialias: !this.isSoftwareGl,
       preserveDrawingBuffer: this.manualStep,
       powerPreference: 'high-performance',
     });
@@ -157,7 +157,7 @@ export class NurseryStageController {
       this.manualStep || this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
     );
     this.renderer.setSize(width, height, false);
-    this.renderer.shadowMap.enabled = this.manualStep || !this.isSoftwareGl;
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     this.renderer.domElement.style.display = 'block';
@@ -165,9 +165,11 @@ export class NurseryStageController {
     this.renderer.domElement.style.height = '100%';
     container.appendChild(this.renderer.domElement);
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    if (!this.isSoftwareGl) {
+      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      pmrem.dispose();
+    }
 
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createProceduralTextures(maxAniso);
@@ -181,7 +183,7 @@ export class NurseryStageController {
 
     this.keyLight = new THREE.DirectionalLight(0xfff5dc, 2.2);
     this.keyLight.position.set(9, 14, 9);
-    this.keyLight.castShadow = this.manualStep || !this.isSoftwareGl;
+    this.keyLight.castShadow = !this.isSoftwareGl;
     this.keyLight.shadow.mapSize.width = 1024;
     this.keyLight.shadow.mapSize.height = 1024;
     this.keyLight.shadow.camera.near = 1;
