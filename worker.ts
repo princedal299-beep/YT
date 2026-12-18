@@ -1323,7 +1323,9 @@ async function renderHfVideoToR2(env: Env, jobId: string, script: KidsScript): P
     .slice(0, 420);
   const prompt = `Photorealistic 3D Pixar-quality kids animated vertical Short 9:16, expressive smiling toddler and friendly characters, ${script.unique_world ?? 'storybook world'}, cinematic warm lighting, smooth motion. ${sceneText}`;
   const models = ['Wan-AI/Wan2.1-T2V-1.3B', 'Lightricks/LTX-Video-0.9.5', 'Wan-AI/Wan2.2-TI2V-5B'];
-  for (const model of models) {
+  const startIdx = Math.abs(jobId.charCodeAt(jobId.length - 1) || 0) % models.length;
+  const rotatedModels = [...models.slice(startIdx), ...models.slice(0, startIdx)];
+  for (const model of rotatedModels) {
     try {
       const resp = await fetch(`https://router.huggingface.co/hf-inference/models/${model}`, {
         method: 'POST',
@@ -1332,7 +1334,7 @@ async function renderHfVideoToR2(env: Env, jobId: string, script: KidsScript): P
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ inputs: prompt }),
-        signal: AbortSignal.timeout(25_000),
+        signal: AbortSignal.timeout(14_000),
       });
       if (!resp.ok) continue;
       const ctype = (resp.headers.get('content-type') || '').toLowerCase();
@@ -4730,35 +4732,38 @@ export default {
           }
         }
 
-        // 3. Auto-retry rendering 1 pending job when video cooldown is clear
-        if (settings.video_engine === 'gemini_omni' && env.GEMINI_API_KEY?.trim()) {
-          const videoCd = await getActiveCooldown(env.DB, 'video_cooldown');
-          if (!videoCd) {
-            const pending = await env.DB.prepare(
-              "SELECT payload_json FROM production_jobs WHERE status = 'awaiting_flow_render' ORDER BY created_at ASC LIMIT 1",
-            ).first<{ payload_json: string }>();
-            if (pending) {
-              const pJob = JSON.parse(pending.payload_json) as ProductionJob;
-              if (pJob.script) {
-                try {
-                  const key = await renderOmniVideoToR2(env, pJob.job_id, pJob.script);
-                  if (key) {
-                    pJob.rendered_video_path = key;
-                    pJob.render_engine_used = 'gemini_omni';
-                    pJob.error_message = null;
-                    pJob.status = settings.human_approval_required ? 'awaiting_human_approval' : 'ready_to_publish';
-                    pJob.updated_at = new Date().toISOString();
-                    await saveJobD1(env.DB, pJob);
-                  }
-                } catch (err) {
-                  console.log(JSON.stringify({ message: 'cron render deferred', job_id: pJob.job_id, reason: err instanceof Error ? err.message : 'busy' }));
+        // 3. Auto-render 1 pending non-clip job inside Cron via HF Serverless (both flow_hybrid & gemini_omni) or Gemini Omni
+        const videoCd = await getActiveCooldown(env.DB, 'video_cooldown');
+        if (!videoCd && (env.HF_TOKEN?.trim() || (settings.video_engine === 'gemini_omni' && env.GEMINI_API_KEY?.trim()))) {
+          const pending = await env.DB.prepare(
+            "SELECT payload_json FROM production_jobs WHERE status = 'awaiting_flow_render' AND COALESCE(json_extract(payload_json, '$.render_engine_used'), '') != 'clip_cut_ci' ORDER BY created_at ASC LIMIT 1",
+          ).first<{ payload_json: string }>();
+          if (pending) {
+            const pJob = JSON.parse(pending.payload_json) as ProductionJob;
+            if (pJob.script) {
+              try {
+                let key = env.HF_TOKEN?.trim() ? await renderHfVideoToR2(env, pJob.job_id, pJob.script) : null;
+                let usedEngine: ProductionJob['render_engine_used'] = 'hf_wan22_i2v';
+                if (!key && settings.video_engine === 'gemini_omni' && env.GEMINI_API_KEY?.trim()) {
+                  key = await renderOmniVideoToR2(env, pJob.job_id, pJob.script);
+                  usedEngine = 'gemini_omni';
                 }
+                if (key) {
+                  pJob.rendered_video_path = key;
+                  pJob.render_engine_used = usedEngine;
+                  pJob.error_message = null;
+                  pJob.status = settings.human_approval_required ? 'awaiting_human_approval' : 'ready_to_publish';
+                  pJob.updated_at = new Date().toISOString();
+                  await saveJobD1(env.DB, pJob);
+                }
+              } catch (err) {
+                console.log(JSON.stringify({ message: 'cron render deferred', job_id: pJob.job_id, reason: err instanceof Error ? err.message : 'busy' }));
               }
             }
           }
         }
 
-        // 4. Fully automated 4-hour broadcast scheduler: keeps upcoming queue pre-scheduled in YouTube
+        // 4. Fully automated 4-hour broadcast scheduler: keeps upcoming queue pre-scheduled in YouTube & Instagram
         if (!settings.human_approval_required) {
           const nowIso = new Date().toISOString();
           const upcomingRow = await env.DB.prepare(
@@ -4766,7 +4771,7 @@ export default {
           )
             .bind(nowIso)
             .first<{ n: number }>();
-          const targetScheduled = Math.min(Math.max(2, settings.videos_per_day || 6), 4);
+          const targetScheduled = Math.max(2, Math.min(6, settings.videos_per_day || 6));
           let futureScheduledCount = Number(upcomingRow?.n ?? 0);
 
           if (futureScheduledCount < targetScheduled) {

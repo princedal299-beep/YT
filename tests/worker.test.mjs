@@ -2209,3 +2209,108 @@ test('metadataSanitizer strips third-party handles, brands, Remix, and clip-cutt
   assert.ok(cleaned.publish_metadata.description.includes('#Shorts'));
   assert.ok(cleaned.publish_metadata.description.includes('#KikiMooTv'));
 });
+
+test('cron auto-renders awaiting_flow_render under flow_hybrid via HF and schedules queue hands-free', async () => {
+  const { env, sqlite, call } = createMockEnv({
+    VIDEO_ENGINE: 'flow_hybrid',
+    HF_TOKEN: 'hf_cron_test_token',
+    AUTONOMOUS_SCRAPER_ENABLED: 'false',
+    AUTO_PRODUCE_ENABLED: 'false',
+    DRY_RUN: 'true',
+  });
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const nowIso = new Date().toISOString();
+  const pendingJob = {
+    job_id: 'job_cronhf01',
+    source_video_id: 'ytCron1',
+    source_title: 'Happy Dinosaur Dance #Shorts',
+    status: 'awaiting_flow_render',
+    brief: null,
+    script: {
+      script_id: 'scr_cron1',
+      brief_id: 'br_cron1',
+      title_working: 'Dinosaur Stomp & Count',
+      content_format: 'nursery_rhyme',
+      age_group: '2-5',
+      language: 'en',
+      hook_line: 'Stomp with baby dino!',
+      moral_or_learning_goal: 'Counting steps playfully',
+      music_prompt: 'marimba beat',
+      bpm: 118,
+      total_target_seconds: 24,
+      scenes: [
+        {
+          scene_index: 1,
+          duration_seconds: 24,
+          narration_or_lyric: 'Stomp one two three!',
+          caption_text: 'Stomp one two three!',
+          character_ids: ['toddler_kid'],
+          camera_motion: 'wide',
+          fresh_visual_focus: 'Dino dancing in sunny park',
+          visual_prompt: 'Cute 3D dinosaur dancing in sunny meadow, zero text',
+        },
+      ],
+      full_narration_text: 'Stomp one two three!',
+      unique_world: 'Sunny Dino Meadow',
+      concept_fingerprint: 'dinocron01',
+      created_at: nowIso,
+    },
+    flow_pack_dir: null,
+    flow_renders_received: 0,
+    qa_report: {
+      job_id: 'job_cronhf01',
+      passed: true,
+      technical_ok: true,
+      child_safe_score: 0.99,
+      originality_score: 0.98,
+      uniqueness_score: 0.96,
+      no_cached_image_reuse: true,
+      duration_seconds: 24,
+      resolution: '1080x1920',
+      reasons: [],
+      checked_at: nowIso,
+    },
+    publish_metadata: null,
+    youtube_video_id: null,
+    scheduled_publish_at: null,
+    published_at: null,
+    error_message: null,
+    rendered_video_path: null,
+    render_engine_used: 'flow_hybrid',
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+  sqlite
+    .prepare(
+      'INSERT INTO production_jobs (job_id, source_video_id, source_title, status, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    )
+    .run('job_cronhf01', 'ytCron1', pendingJob.source_title, 'awaiting_flow_render', JSON.stringify(pendingJob), nowIso, nowIso);
+
+  const mp4 = Buffer.alloc(6000, 0);
+  mp4.write('ftypmp42', 4);
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('router.huggingface.co/hf-inference/models/')) {
+      return new Response(mp4, { status: 200, headers: { 'Content-Type': 'video/mp4' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const pendingWaits = [];
+  await worker.scheduled({ cron: '*/30 * * * *', scheduledTime: Date.now() }, env, {
+    waitUntil: (p) => pendingWaits.push(p),
+  });
+  await Promise.all(pendingWaits);
+
+  const st = await (await call('/api/state', { headers: { cookie } })).json();
+  const updated = st.jobs.find((j) => j.job_id === 'job_cronhf01');
+  assert.ok(updated);
+  assert.equal(updated.status, 'scheduled');
+  assert.ok(updated.scheduled_publish_at);
+  assert.equal(updated.render_engine_used, 'hf_wan22_i2v');
+  assert.equal(updated.rendered_video_url, '/api/media/render/job_cronhf01.mp4');
+});

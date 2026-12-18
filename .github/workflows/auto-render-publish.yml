@@ -2,7 +2,7 @@ name: KikiMooTv Automated 24x7 Render & Schedule
 
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 jobs:

@@ -501,7 +501,22 @@ function mapJobToStageProject(job) {
   };
 }
 
-async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []) {
+function rotateModels(list, seed) {
+  if (!Array.isArray(list) || list.length <= 1) return list || [];
+  const off = Math.abs(Number(seed) || 0) % list.length;
+  return [...list.slice(off), ...list.slice(0, off)];
+}
+
+const DEAD_MODELS = new Set();
+
+function markModelDeadIfPermanent(model, statusOrMsg) {
+  const txt = String(statusOrMsg || '');
+  if (/404|402|403|500|502|503|504|timeout|aborted|limit\s*[:=]\s*0|billing|not found|not supported|deprecated/i.test(txt)) {
+    DEAD_MODELS.add(model);
+  }
+}
+
+async function generateSceneVoice(text, voiceName, outWavPath, characterIds = [], seedHint = 0) {
   const spoken = String(text || '').trim();
   if (!spoken) return false;
 
@@ -531,40 +546,9 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
     edgeProfile = edgePool[spoken.length % edgePool.length];
   }
 
-  if (GEMINI_KEY) {
-    for (const model of TTS_MODELS) {
-      try {
-        const r = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
-          body: JSON.stringify({
-            model,
-            input: [
-              {
-                type: 'text',
-                text: spoken,
-                annotations: [{ type: 'speech_metadata', style: voiceStylePrompt }],
-              },
-            ],
-            response_format: { type: 'audio' },
-            generation_config: { speech_config: [{ language: 'en-US', voice: preferredGeminiVoice }] },
-            store: false,
-          }),
-        });
-        if (r.ok) {
-          const d = await r.json();
-          const b64 = d.output_audio?.data;
-          if (b64) {
-            const raw = Buffer.from(b64, 'base64');
-            const wavBuf = raw.subarray(0, 4).toString('ascii') === 'RIFF' ? raw : wrapPcmL16ToWav(raw, 24000);
-            fs.writeFileSync(outWavPath, wavBuf);
-            return true;
-          }
-        }
-      } catch {
-        // fallback
-      }
-
+  if (GEMINI_KEY && !DEAD_MODELS.has('gemini_tts_all')) {
+    const ttsCandidates = rotateModels(TTS_MODELS, seedHint).filter((m) => !DEAD_MODELS.has(m)).slice(0, 2);
+    for (const model of ttsCandidates) {
       try {
         const r = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
@@ -578,6 +562,7 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
                 speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: preferredGeminiVoice } } },
               },
             }),
+            signal: AbortSignal.timeout(12_000),
           },
         );
         if (r.ok) {
@@ -589,9 +574,16 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
             fs.writeFileSync(outWavPath, wavBuf);
             return true;
           }
+        } else {
+          const errTxt = await r.text().catch(() => '');
+          if (r.status === 429 && /limit\s*[:=]\s*0|billing/i.test(errTxt)) {
+            DEAD_MODELS.add('gemini_tts_all');
+            break;
+          }
+          markModelDeadIfPermanent(model, `${r.status} ${errTxt}`);
         }
       } catch {
-        // try next
+        // try next or fast edge-tts fallback
       }
     }
   }
@@ -667,36 +659,13 @@ async function getHfClient() {
   return cachedHfClient || null;
 }
 
-async function generateSceneKeyframe(verse, project, outPath, hfState) {
+async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx = 0) {
   const fullPrompt = buildPhotorealPixarPrompt(verse, project);
+  const seedHint = hashJobSeed(`${project.id}:${sceneIdx}`);
 
-  if (GEMINI_KEY) {
-    for (const model of IMAGE_MODELS) {
-      try {
-        const r = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
-          body: JSON.stringify({
-            model,
-            input: fullPrompt,
-            response_modalities: ['image'],
-            response_format: { type: 'image', aspect_ratio: '9:16', mime_type: 'image/png' },
-          }),
-        });
-        if (r.ok) {
-          const d = await r.json();
-          const b64 =
-            d.output_image?.data ||
-            (d.steps || []).flatMap((s) => s.content || []).find((c) => c.type === 'image' && c.data)?.data;
-          if (b64) {
-            fs.writeFileSync(outPath, Buffer.from(b64, 'base64'));
-            return true;
-          }
-        }
-      } catch {
-        // fall through
-      }
-
+  if (GEMINI_KEY && !DEAD_MODELS.has('gemini_img_all')) {
+    const imgModels = rotateModels(IMAGE_MODELS, seedHint).filter((m) => !DEAD_MODELS.has(m)).slice(0, 2);
+    for (const model of imgModels) {
       try {
         const r = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
@@ -707,6 +676,7 @@ async function generateSceneKeyframe(verse, project, outPath, hfState) {
               contents: [{ role: 'user', parts: [{ text: fullPrompt }] }],
               generationConfig: { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '9:16' } },
             }),
+            signal: AbortSignal.timeout(16_000),
           },
         );
         if (r.ok) {
@@ -717,6 +687,13 @@ async function generateSceneKeyframe(verse, project, outPath, hfState) {
             fs.writeFileSync(outPath, Buffer.from(imgPart.inlineData.data, 'base64'));
             return true;
           }
+        } else {
+          const errTxt = await r.text().catch(() => '');
+          if (r.status === 429 && /limit\s*[:=]\s*0|billing/i.test(errTxt)) {
+            DEAD_MODELS.add('gemini_img_all');
+            break;
+          }
+          markModelDeadIfPermanent(model, `${r.status} ${errTxt}`);
         }
       } catch {
         // next model
@@ -728,7 +705,8 @@ async function generateSceneKeyframe(verse, project, outPath, hfState) {
     const hf = await getHfClient();
     const profile = selectHfProfileForProject(project);
     if (hf) {
-      for (const imgModel of profile.image) {
+      const hfImgs = rotateModels(profile.image, seedHint).filter((m) => !DEAD_MODELS.has(m)).slice(0, 2);
+      for (const imgModel of hfImgs) {
         try {
           const imgBlob = await hf.textToImage(
             {
@@ -737,7 +715,7 @@ async function generateSceneKeyframe(verse, project, outPath, hfState) {
               inputs: fullPrompt,
               parameters: { width: 720, height: 1280 },
             },
-            { signal: AbortSignal.timeout(75_000) },
+            { signal: AbortSignal.timeout(28_000) },
           );
           const buf = Buffer.from(await imgBlob.arrayBuffer());
           if (buf.byteLength > 8000) {
@@ -747,6 +725,7 @@ async function generateSceneKeyframe(verse, project, outPath, hfState) {
         } catch (err) {
           const msg = err?.message || String(err);
           console.warn(`HF Image ${imgModel} skipped: ${msg.slice(0, 100)}`);
+          markModelDeadIfPermanent(imgModel, msg);
           if (/402|403|credit|quota|payment/i.test(msg)) {
             hfState.exhausted = true;
             break;
@@ -758,19 +737,22 @@ async function generateSceneKeyframe(verse, project, outPath, hfState) {
   return false;
 }
 
-async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hfState) {
-  if (!HF_TOKEN || hfState.exhausted) return false;
+async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hfState, sceneIdx = 0) {
+  if (!HF_TOKEN || hfState.exhausted || Date.now() > hfState.deadlineMs) return false;
   const hf = await getHfClient();
   if (!hf) return false;
 
   const profile = selectHfProfileForProject(project);
+  const seedHint = hashJobSeed(`${project.id}:vid:${sceneIdx}`);
   const motionPrompt = [
     `Smooth lively animated video, ${verse.visualPrompt || verse.lyric}, natural facial expressions, smiling talking lips, cute animated gestures, gentle cinematic camera push-in, bright warm lighting`,
   ].join(' ');
 
   if (keyframePath && fs.existsSync(keyframePath)) {
     const imgBlob = new Blob([fs.readFileSync(keyframePath)], { type: 'image/png' });
-    for (const model of profile.i2v) {
+    const i2vPick = rotateModels(profile.i2v, seedHint).filter((m) => !DEAD_MODELS.has(m)).slice(0, 1);
+    for (const model of i2vPick) {
+      if (Date.now() > hfState.deadlineMs) return false;
       try {
         console.log(`Animating scene [${profile.label}] with HF I2V (${model})...`);
         const vidBlob = await hf.imageToVideo(
@@ -780,7 +762,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
             inputs: imgBlob,
             parameters: { prompt: motionPrompt },
           },
-          { signal: AbortSignal.timeout(120_000) },
+          { signal: AbortSignal.timeout(45_000) },
         );
         const buf = Buffer.from(await vidBlob.arrayBuffer());
         if (buf.byteLength > 15_000) {
@@ -790,6 +772,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
       } catch (err) {
         const msg = err?.message || String(err);
         console.warn(`HF I2V ${model} skipped: ${msg.slice(0, 140)}`);
+        markModelDeadIfPermanent(model, msg);
         if (/402|403|credit|quota|payment/i.test(msg)) {
           hfState.exhausted = true;
           return false;
@@ -798,7 +781,9 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
     }
   }
 
-  for (const model of profile.t2v) {
+  const t2vPick = rotateModels(profile.t2v, seedHint).filter((m) => !DEAD_MODELS.has(m)).slice(0, 1);
+  for (const model of t2vPick) {
+    if (Date.now() > hfState.deadlineMs) return false;
     try {
       console.log(`Generating scene [${profile.label}] with HF T2V (${model})...`);
       const vidBlob = await hf.textToVideo(
@@ -807,7 +792,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
           provider: 'auto',
           inputs: buildPhotorealPixarPrompt(verse, project) + ' ' + motionPrompt,
         },
-        { signal: AbortSignal.timeout(120_000) },
+        { signal: AbortSignal.timeout(45_000) },
       );
       const buf = Buffer.from(await vidBlob.arrayBuffer());
       if (buf.byteLength > 15_000) {
@@ -817,6 +802,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
     } catch (err) {
       const msg = err?.message || String(err);
       console.warn(`HF T2V ${model} skipped: ${msg.slice(0, 140)}`);
+      markModelDeadIfPermanent(model, msg);
       if (/402|403|credit|quota|payment/i.test(msg)) {
         hfState.exhausted = true;
         return false;
@@ -844,10 +830,10 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
       const rawVidPath = path.join(outDir, `${project.id}_hf_${i}.mp4`);
       const segPath = path.join(outDir, `${project.id}_aiseg_${i}.mp4`);
 
-      const hasKeyframe = await generateSceneKeyframe(v, project, pngPath, hfState);
+      const hasKeyframe = await generateSceneKeyframe(v, project, pngPath, hfState, i);
       if (hasKeyframe) keyframeCount += 1;
 
-      const hfModel = await generateSceneHfVideo(v, project, hasKeyframe ? pngPath : null, rawVidPath, hfState);
+      const hfModel = await generateSceneHfVideo(v, project, hasKeyframe ? pngPath : null, rawVidPath, hfState, i);
       if (hfModel) hfCount += 1;
 
       if (!hfModel && !hasKeyframe) {
@@ -973,7 +959,7 @@ async function prepareSyncedAudio(project, outDir) {
     const padWav = path.join(outDir, `${project.id}_vpad_${i}.wav`);
 
     const roleVoice = ['Puck', 'Kore', 'Zephyr'][i % 3];
-    const hasVoice = await generateSceneVoice(v.spokenText, roleVoice, rawWav, v.characterIds);
+    const hasVoice = await generateSceneVoice(v.spokenText, roleVoice, rawWav, v.characterIds, i + project.verses.length);
     if (i < project.verses.length - 1) {
       await new Promise((r) => setTimeout(r, 350));
     }
@@ -1019,7 +1005,8 @@ async function prepareSyncedAudio(project, outDir) {
 async function renderJobReal3D(page, project, audioBundle, outDir) {
   const { verseTimings, totalDur, voiceFullWav, bgmWav } = audioBundle;
   const finalMp4 = path.join(outDir, `${project.id}_3d.mp4`);
-  const totalFrames = Math.ceil(totalDur * FPS);
+  const CAPTURE_FPS = 20;
+  const totalFrames = Math.ceil(totalDur * CAPTURE_FPS);
 
   const loadInfo = await page.evaluate((proj) => window.__KIKIMOOTV_STAGE__.loadProject(proj), project);
   console.log(`Loaded Three.js 3D Stage [${project.worldTheme}/${project.timeOfDay}] Cast: ${loadInfo.characters.join(', ')}`);
@@ -1028,16 +1015,16 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     '-y',
     '-f', 'image2pipe',
     '-vcodec', 'mjpeg',
-    '-r', String(FPS),
+    '-r', String(CAPTURE_FPS),
     '-i', 'pipe:0',
     '-i', voiceFullWav,
     '-i', bgmWav,
-    '-filter_complex', '[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
-    '-map', '0:v',
+    '-filter_complex', `[0:v]fps=${FPS},format=yuv420p[vout];[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]`,
+    '-map', '[vout]',
     '-map', '[aout]',
     '-c:v', 'libx264',
     '-pix_fmt', 'yuv420p',
-    '-preset', 'medium',
+    '-preset', 'fast',
     '-crf', '22',
     '-c:a', 'aac',
     '-b:a', '128k',
@@ -1059,7 +1046,7 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     ff.on('error', reject);
   });
 
-  const dt = 1 / FPS;
+  const dt = 1 / CAPTURE_FPS;
   for (let f = 0; f < totalFrames; f += 1) {
     const elapsedSec = f * dt;
     const activeVerse =
@@ -1283,7 +1270,8 @@ async function openPlaywrightStage() {
 async function processSingleJobInWorker(job, commonHeaders) {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), `kikimootv-${job.job_id}-`));
   let stageCtx = null;
-  const hfState = { exhausted: false };
+  // Cap total HF diffusion budget per job at 3 minutes so Three.js 3D fallback & upload ALWAYS complete quickly
+  const hfState = { exhausted: false, deadlineMs: Date.now() + 180_000 };
   try {
     const project = mapJobToStageProject(job);
     const audioBundle = await prepareSyncedAudio(project, outDir);
@@ -1411,7 +1399,7 @@ async function main() {
   console.log(`Found ${jobs.length} pending job(s). Dispatching across parallel Worker threads...`);
   if (jobs.length === 0) return;
 
-  const maxThreads = Math.min(jobs.length, 4);
+  const maxThreads = Math.min(jobs.length, 6);
   let nextIdx = 0;
   const results = [];
 
@@ -1429,6 +1417,9 @@ async function main() {
   await Promise.all(Array.from({ length: maxThreads }, () => threadDispatcher()));
   const succeeded = results.filter((r) => r?.ok).length;
   console.log(`Parallel Worker Threads finished: ${succeeded}/${jobs.length} rendered & uploaded.`);
+  if (jobs.length > 0 && succeeded === 0) {
+    throw new Error(`0/${jobs.length} jobs succeeded rendering. Errors: ${results.map((r) => `${r?.job_id}:${r?.error}`).join('; ')}`);
+  }
 }
 
 if (isMainThread) {
