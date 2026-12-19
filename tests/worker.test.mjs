@@ -2358,9 +2358,15 @@ test('3D diversity & CI safeguards: varied worlds/cast across 16 characters, no 
   assert.ok(seenKinds.size >= 12, `expected >=12 distinct 3D character kinds, got ${seenKinds.size}: ${[...seenKinds].join(',')}`);
   assert.ok(seenKinds.has('boy') && seenKinds.has('girl'), 'expected both human heroes boy and girl in rotation');
 
-  // Verify scripts/ci-render-pending.mjs keeps direct cut clips isolated and gates paid HF calls
+  // Verify scripts/ci-render-pending.mjs keeps direct cut clips isolated, gates paid HF calls, and wires ZeroGPU audio Spaces
   const ciCode = fs.readFileSync('scripts/ci-render-pending.mjs', 'utf8');
   assert.ok(ciCode.includes("process.env.ENABLE_HF_INFERENCE === 'true'"));
   assert.ok(ciCode.includes("'-map', '0:a:0?'"));
   assert.ok(ciCode.includes('if (job.render_engine_used === \'clip_cut_ci\' && job.clip_plan)'));
+  assert.ok(ciCode.includes('ACE-Music/ACE-Music-V1-Flash'));
+  assert.ok(ciCode.includes('ASLP-lab/DiffRhythm2'));
+  assert.ok(ciCode.includes('Qwen/Qwen3-TTS'));
+  assert.ok(ciCode.includes('ResembleAI/chatterbox'));
+  assert.ok(ciCode.includes('synthesizeViaGradioSongSpace'));
+  assert.ok(ciCode.includes('synthesizeViaGradioTtsSpace'));
 });

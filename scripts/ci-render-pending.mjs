@@ -22,6 +22,11 @@ const WORKER_URL = (process.env.CLOUDFLARE_WORKER_URL || '').replace(/\/+$/, '')
 const CRON_TOKEN = (process.env.CRON_AUTH_TOKEN || '').trim();
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const HF_TOKEN = (process.env.HF_TOKEN || process.env.HF_READ_TOKEN || '').trim();
+const ENABLE_HF_SPACES = process.env.ENABLE_HF_SPACES !== 'false';
+const ACE_MUSIC_SPACE = (process.env.ACE_MUSIC_SPACE || 'ACE-Music/ACE-Music-V1-Flash').trim();
+const DIFFRHYTHM_SPACE = (process.env.DIFFRHYTHM_SPACE || 'ASLP-lab/DiffRhythm2').trim();
+const QWEN_TTS_SPACE = (process.env.QWEN_TTS_SPACE || 'Qwen/Qwen3-TTS').trim();
+const CHATTERBOX_SPACE = (process.env.CHATTERBOX_SPACE || 'ResembleAI/chatterbox').trim();
 const FPS = 30;
 
 if (!WORKER_URL || !CRON_TOKEN) {
@@ -307,6 +312,220 @@ function writeSilentWav(wavPath, durationSec = 4.0) {
   const totalSamples = Math.max(2400, Math.floor(sampleRate * durationSec));
   const buf = wrapPcmL16ToWav(Buffer.alloc(totalSamples * 2), sampleRate);
   fs.writeFileSync(wavPath, buf);
+}
+
+let gradioClientMod = null;
+async function loadGradioClient() {
+  if (gradioClientMod !== null) return gradioClientMod;
+  try {
+    const mod = await import('@gradio/client');
+    gradioClientMod = mod.Client || mod.default?.Client || false;
+  } catch {
+    console.warn('Notice: @gradio/client is not installed — skipping HF ZeroGPU Space audio calls.');
+    gradioClientMod = false;
+  }
+  return gradioClientMod;
+}
+
+const gradioConnCache = new Map();
+async function connectGradioSpace(spaceId, timeoutMs = 20_000) {
+  const key = `space:${spaceId}`;
+  if (DEAD_MODELS.has(key)) return null;
+  if (gradioConnCache.has(spaceId)) return gradioConnCache.get(spaceId);
+  const Client = await loadGradioClient();
+  if (!Client) return null;
+  try {
+    const opts = HF_TOKEN ? { hf_token: HF_TOKEN } : {};
+    const client = await Promise.race([
+      Client.connect(spaceId, opts),
+      new Promise((_, rej) => setTimeout(() => rej(new Error(`connect timeout (${timeoutMs}ms)`)), timeoutMs)),
+    ]);
+    gradioConnCache.set(spaceId, client);
+    return client;
+  } catch (err) {
+    const msg = err?.message || String(err);
+    console.warn(`HF Space ${spaceId} unavailable: ${msg.slice(0, 140)}`);
+    DEAD_MODELS.add(key);
+    return null;
+  }
+}
+
+async function extractAudioToWav(rawResult, outWavPath, maxSec = 35) {
+  const flat = Array.isArray(rawResult?.data) ? rawResult.data : [rawResult];
+  let audioItem = null;
+  for (const item of flat) {
+    if (!item) continue;
+    if (item instanceof Uint8Array || Buffer.isBuffer(item)) {
+      audioItem = { bytes: Buffer.from(item) };
+      break;
+    }
+    if (typeof item === 'string' && /^https?:\/\//i.test(item)) {
+      audioItem = { url: item };
+      break;
+    }
+    if (typeof item === 'object' && (item.url || item.path)) {
+      audioItem = item;
+      break;
+    }
+  }
+  if (!audioItem) return false;
+
+  const tmpRaw = outWavPath.replace(/\.wav$/i, '.gradio.bin');
+  try {
+    if (audioItem.bytes) {
+      fs.writeFileSync(tmpRaw, audioItem.bytes);
+    } else if (audioItem.url && /^https?:\/\//i.test(audioItem.url)) {
+      const headers = HF_TOKEN && audioItem.url.includes('.hf.space') ? { Authorization: `Bearer ${HF_TOKEN}` } : {};
+      const r = await fetch(audioItem.url, { headers, signal: AbortSignal.timeout(30_000) });
+      if (!r.ok) return false;
+      fs.writeFileSync(tmpRaw, Buffer.from(await r.arrayBuffer()));
+    } else if (audioItem.path && fs.existsSync(audioItem.path)) {
+      fs.copyFileSync(audioItem.path, tmpRaw);
+    } else {
+      return false;
+    }
+    if (!fs.existsSync(tmpRaw) || fs.statSync(tmpRaw).size < 1000) return false;
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', '-i', tmpRaw, '-t', maxSec.toFixed(3), '-ar', '24000', '-ac', '1', outWavPath],
+      { timeout: 30_000 },
+    );
+    return fs.existsSync(outWavPath) && fs.statSync(outWavPath).size > 2000;
+  } finally {
+    if (fs.existsSync(tmpRaw)) fs.unlinkSync(tmpRaw);
+  }
+}
+
+async function resolveGradioEndpoint(client, preferRegex) {
+  try {
+    const api = await client.view_api();
+    const entries = Object.entries(api?.named_endpoints || {});
+    if (entries.length === 0) return null;
+    const hit = entries.find(([name]) => preferRegex.test(name)) || entries[0];
+    return { name: hit[0], params: hit[1]?.parameters || [] };
+  } catch {
+    return null;
+  }
+}
+
+function buildGradioArgsFromSchema(params, valueMap) {
+  if (!Array.isArray(params) || params.length === 0) return valueMap.fallback || {};
+  const payload = {};
+  for (const p of params) {
+    const label = `${p.parameter_name || ''} ${p.label || ''}`.toLowerCase();
+    const defVal = p.parameter_has_default ? p.parameter_default : undefined;
+    if (/lyric/.test(label)) {
+      payload[p.parameter_name] = valueMap.lyrics ?? defVal ?? '';
+    } else if (/instruct|style|tag|genre|description|mood/.test(label)) {
+      payload[p.parameter_name] = valueMap.style ?? defVal ?? '';
+    } else if (/text|prompt|script|sentence|input/.test(label)) {
+      payload[p.parameter_name] = valueMap.text ?? defVal ?? '';
+    } else if (/duration|length|second|time/.test(label) && /number|int|float|slider/i.test(String(p.type || p.component || ''))) {
+      payload[p.parameter_name] = Math.round(valueMap.durationSec ?? 24);
+    } else if (/lang/.test(label)) {
+      payload[p.parameter_name] = valueMap.language ?? defVal ?? 'English';
+    } else if (/exaggerat|emotion/.test(label) && typeof defVal === 'number') {
+      payload[p.parameter_name] = valueMap.exaggeration ?? 0.65;
+    } else if (/speaker|voice/.test(label) && defVal !== undefined) {
+      payload[p.parameter_name] = defVal;
+    } else if (defVal !== undefined) {
+      payload[p.parameter_name] = defVal;
+    }
+  }
+  return payload;
+}
+
+async function synthesizeViaGradioSongSpace(bgmWavPath, durationSec, project) {
+  if (!ENABLE_HF_SPACES) return { ok: false, engine: 'disabled' };
+  const isLullaby = project.contentFormat === 'bedtime_lullaby';
+  const stylePrompt = isLullaby
+    ? `soft gentle kids bedtime lullaby, warm sung female vocals, music box, acoustic guitar, calm ${project.tempoBpm || 88} bpm, nursery rhyme`
+    : `cheerful kids nursery rhyme song, bright joyful sung vocals, ukulele, xylophone, hand claps, bouncy ${project.tempoBpm || 118} bpm, cocomelon style, major key`;
+  const formattedLyrics = project.verses
+    .map((v) => String(v.spokenText || v.lyric || '').trim())
+    .filter(Boolean)
+    .join('\n');
+
+  const spaces = [
+    { id: ACE_MUSIC_SPACE, label: 'ace_music_v1_flash' },
+    { id: DIFFRHYTHM_SPACE, label: 'diffrhythm2' },
+  ].filter((s) => s.id && !DEAD_MODELS.has(`space:${s.id}`));
+
+  for (const sp of spaces) {
+    const client = await connectGradioSpace(sp.id, 20_000);
+    if (!client) continue;
+    try {
+      const ep = await resolveGradioEndpoint(client, /gen|song|music|rhythm|predict|infer|create|run/i);
+      if (!ep) {
+        console.warn(`[${project.id}] HF Space ${sp.id} exposed no readable named endpoint.`);
+        DEAD_MODELS.add(`space:${sp.id}`);
+        continue;
+      }
+      const payload = buildGradioArgsFromSchema(ep.params, {
+        text: stylePrompt,
+        style: stylePrompt,
+        lyrics: formattedLyrics,
+        durationSec: Math.min(30, Math.max(20, durationSec)),
+        fallback: { prompt: stylePrompt, lyrics: formattedLyrics },
+      });
+      console.log(`[${project.id}] Generating sung nursery track via HF ZeroGPU Space ${sp.id} (${ep.name})...`);
+      const res = await Promise.race([
+        client.predict(ep.name, payload),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('Space song timeout (120s)')), 120_000)),
+      ]);
+      const ok = await extractAudioToWav(res, bgmWavPath, Math.min(32, Math.max(20, durationSec)));
+      if (ok) {
+        console.log(`[${project.id}] Synthesized SUNG track via ${sp.id}`);
+        return { ok: true, engine: sp.label };
+      }
+      console.warn(`[${project.id}] HF Space ${sp.id} returned no usable audio payload.`);
+    } catch (err) {
+      const msg = err?.message || String(err);
+      console.warn(`[${project.id}] HF Space ${sp.id} skipped: ${msg.slice(0, 150)}`);
+      DEAD_MODELS.add(`space:${sp.id}`);
+    }
+  }
+  return { ok: false, engine: 'none' };
+}
+
+async function synthesizeViaGradioTtsSpace(spoken, outWavPath, styleHint, seedHint = 0) {
+  if (!ENABLE_HF_SPACES) return { ok: false, engine: 'disabled' };
+  const spaces = [
+    { id: QWEN_TTS_SPACE, label: 'qwen3_tts' },
+    { id: CHATTERBOX_SPACE, label: 'chatterbox' },
+  ].filter((s) => s.id && !DEAD_MODELS.has(`space:${s.id}`));
+
+  for (const sp of spaces) {
+    const client = await connectGradioSpace(sp.id, 18_000);
+    if (!client) continue;
+    try {
+      const ep = await resolveGradioEndpoint(client, /gen|tts|synth|design|custom|predict|speak|voice/i);
+      if (!ep) {
+        DEAD_MODELS.add(`space:${sp.id}`);
+        continue;
+      }
+      const payload = buildGradioArgsFromSchema(ep.params, {
+        text: spoken,
+        style: styleHint,
+        language: 'English',
+        exaggeration: seedHint % 2 === 0 ? 0.68 : 0.58,
+        fallback: { text: spoken },
+      });
+      const res = await Promise.race([
+        client.predict(ep.name, payload),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('Space TTS timeout (45s)')), 45_000)),
+      ]);
+      const ok = await extractAudioToWav(res, outWavPath, 16);
+      if (ok) {
+        return { ok: true, engine: `hf_space:${sp.label}` };
+      }
+    } catch (err) {
+      const msg = err?.message || String(err);
+      console.warn(`HF TTS Space ${sp.id} skipped: ${msg.slice(0, 140)}`);
+      DEAD_MODELS.add(`space:${sp.id}`);
+    }
+  }
+  return { ok: false, engine: 'none' };
 }
 
 async function synthesizeLyriaOrInstrumental(bgmWavPath, durationSec, project, includeVocals = false) {
@@ -637,6 +856,12 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
         console.warn(`Gemini TTS ${model} error: ${(err?.message || String(err)).slice(0, 90)}`);
       }
     }
+  }
+
+  // Expressive ZeroGPU TTS Spaces (Qwen3-TTS -> Chatterbox) before Edge TTS
+  const spaceTts = await synthesizeViaGradioTtsSpace(spoken, outWavPath, voiceStylePrompt, seedHint);
+  if (spaceTts.ok) {
+    return spaceTts;
   }
 
   // Neural multi-voice fallback via Microsoft Edge TTS
@@ -1003,6 +1228,38 @@ function startStaticDistServer(distDir) {
 }
 
 async function prepareSyncedAudio(project, outDir) {
+  const voiceFullWav = path.join(outDir, `${project.id}_voice_full.wav`);
+  const bgmWav = path.join(outDir, `${project.id}_bgm.wav`);
+  const wantsSong = project.contentFormat === 'nursery_rhyme' || project.contentFormat === 'bedtime_lullaby';
+
+  // For rhymes & lullabies, try REAL sung melody generation FIRST (Gemini Lyria -> ACE-Music-V1-Flash -> DiffRhythm2)
+  // so we skip robotic speech TTS completely when a real sung track succeeds!
+  if (wantsSong) {
+    const rawTotal = project.verses.reduce((sum, v) => sum + (Number(v.durationSec) || 5), 0);
+    const estTotal = Math.min(30, Math.max(20.5, rawTotal));
+    const lyriaOk = await synthesizeLyriaOrInstrumental(bgmWav, estTotal + 0.4, project, true);
+    const songRes = lyriaOk
+      ? { ok: true, engine: 'lyria' }
+      : await synthesizeViaGradioSongSpace(bgmWav, estTotal + 0.4, project);
+    if (songRes.ok) {
+      const sungDur = Math.min(30.5, Math.max(20.0, await probeDurationSec(bgmWav, estTotal)));
+      const weightSum = Math.max(1, project.verses.reduce((s, v) => s + Math.max(1, v.durationSec), 0));
+      let cursor = 0;
+      const verseTimings = project.verses.map((v, idx) => {
+        const share =
+          idx === project.verses.length - 1
+            ? Math.max(2.5, sungDur - cursor)
+            : (Math.max(1, v.durationSec) / weightSum) * sungDur;
+        const startSec = cursor;
+        cursor += share;
+        return { ...v, startSec, endSec: startSec + share, actualDur: share };
+      });
+      writeSilentWav(voiceFullWav, sungDur);
+      console.log(`[${project.id}] Using REAL sung song track (${songRes.engine}, ${sungDur.toFixed(2)}s)`);
+      return { verseTimings, totalDur: sungDur, voiceFullWav, bgmWav, usedSungLyria: true };
+    }
+  }
+
   const paddedList = [];
   const verseTimings = [];
   let totalDur = 0;
@@ -1047,9 +1304,6 @@ async function prepareSyncedAudio(project, outDir) {
   }
 
   const concatTxt = path.join(outDir, `${project.id}_voice_list.txt`);
-  const voiceFullWav = path.join(outDir, `${project.id}_voice_full.wav`);
-  const bgmWav = path.join(outDir, `${project.id}_bgm.wav`);
-
   fs.writeFileSync(concatTxt, paddedList.join('\n'));
   await execFileAsync(
     'ffmpeg',
@@ -1057,13 +1311,13 @@ async function prepareSyncedAudio(project, outDir) {
     { timeout: 30_000 },
   );
 
-  const wantsSong = project.contentFormat === 'nursery_rhyme' || project.contentFormat === 'bedtime_lullaby';
-  const lyriaOk = await synthesizeLyriaOrInstrumental(bgmWav, totalDur + 0.4, project, wantsSong);
-  if (!lyriaOk) {
+  // Instrumental backing bed for spoken formats (or when sung models were unavailable)
+  const bgmOk = !wantsSong && (await synthesizeLyriaOrInstrumental(bgmWav, totalDur + 0.4, project, false));
+  if (!bgmOk) {
     console.log(`[${project.id}] Using multi-instrument transposed backing track (preset=${project.melodyPreset}, seed=${project.seedHash % 8})`);
     synthesizeMarimbaMelodyWav(bgmWav, totalDur + 0.4, project.melodyPreset, project.tempoBpm, project.seedHash);
   }
-  return { verseTimings, totalDur, voiceFullWav, bgmWav, usedSungLyria: lyriaOk && wantsSong };
+  return { verseTimings, totalDur, voiceFullWav, bgmWav, usedSungLyria: false };
 }
 
 async function renderJobReal3D(page, project, audioBundle, outDir) {
