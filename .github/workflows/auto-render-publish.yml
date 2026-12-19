@@ -14,7 +14,7 @@ concurrency:
 jobs:
   render-and-schedule:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,11 +29,11 @@ jobs:
           npm install --no-audit --no-fund
           npm run build
 
-      - name: Install FFmpeg, neural kids TTS, Hugging Face SDK, yt-dlp, and headless Chromium
+      - name: Install FFmpeg, neural kids TTS, latest yt-dlp, Hugging Face SDK, and headless Chromium
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pip
-          pip3 install --break-system-packages -q edge-tts yt-dlp || true
+          pip3 install --break-system-packages -U -q edge-tts yt-dlp || true
           npm install --no-save --no-audit --no-fund @huggingface/inference playwright
           npx playwright install chromium
           npx playwright install-deps chromium || true

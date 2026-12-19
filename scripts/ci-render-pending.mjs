@@ -177,53 +177,87 @@ function midiToFreq(midi) {
  * Polyphonic wooden marimba + bell overtone + warm triangle bass WAV synthesizer
  * matching storybox-3d/src/engine/audioEngine.ts
  */
-function synthesizeMarimbaMelodyWav(wavPath, durationSec, preset = 'twinkle', bpm = 110) {
+function synthesizeMarimbaMelodyWav(wavPath, durationSec, preset = 'twinkle', bpm = 110, seedHint = 0) {
   const sampleRate = 24000;
   const totalSamples = Math.max(sampleRate * 2, Math.floor(sampleRate * durationSec));
   const samples = new Float32Array(totalSamples);
-  const melody = NURSERY_MELODIES[preset] || NURSERY_MELODIES.twinkle;
-  const secPerBeat = 60 / Math.max(84, Math.min(130, bpm));
+  const melodyKeys = Object.keys(NURSERY_MELODIES);
+  const melody = NURSERY_MELODIES[preset] || NURSERY_MELODIES[melodyKeys[Math.abs(seedHint) % melodyKeys.length]];
+  // Transpose key per video so videos NEVER sound like the same tune!
+  const transposeOptions = [0, 2, 4, 5, 7, -3, -2, -5];
+  const semiShift = transposeOptions[Math.abs(seedHint) % transposeOptions.length];
+  const secPerBeat = 60 / Math.max(84, Math.min(134, bpm));
+  const isGentle = /lullaby|sleep|twinkle|starlight/.test(preset);
 
   let t = 0.04;
   let noteIdx = 0;
+  let beatIdx = 0;
   while (t < durationSec) {
     const note = melody[noteIdx % melody.length];
     const dur = note.beats * secPerBeat;
 
+    // 1. Melody: warm wooden marimba + bright glockenspiel chime harmonic
     if (note.midi > 0) {
-      const freq = midiToFreq(note.midi);
-      const maxDur = Math.min(dur * 1.15, 0.85);
+      const shifted = note.midi + semiShift;
+      const freq = midiToFreq(shifted);
+      const maxDur = Math.min(dur * 1.25, isGentle ? 1.2 : 0.78);
       const startSample = Math.floor(t * sampleRate);
       const endSample = Math.min(totalSamples, startSample + Math.floor(maxDur * sampleRate));
       for (let s = startSample; s < endSample; s += 1) {
         const dt = (s - startSample) / sampleRate;
-        const attack = Math.min(1, dt / 0.015);
-        const decay1 = Math.exp((-dt * 5.2) / maxDur);
-        const decay2 = Math.exp(-dt * 18);
-        const fund = Math.sin(2 * Math.PI * freq * dt) * 0.30 * attack * decay1;
-        const triPhase = (dt * freq * 2) % 1;
-        const tri = (4 * Math.abs(triPhase - 0.5) - 1) * 0.09 * attack * decay2;
-        samples[s] += fund + tri;
+        const attack = Math.min(1, dt / 0.012);
+        const body = Math.sin(2 * Math.PI * freq * dt) * 0.24 * Math.exp((-dt * (isGentle ? 3.2 : 5.0)) / maxDur);
+        const bell = Math.sin(2 * Math.PI * freq * 2 * dt) * (isGentle ? 0.09 : 0.07) * Math.exp(-dt * 9.5);
+        const sparkle = Math.sin(2 * Math.PI * freq * 3 * dt) * 0.03 * Math.exp(-dt * 18);
+        samples[s] += attack * (body + bell + sparkle);
       }
     }
 
+    // 2. Chord accompaniment: gentle ukulele / piano triad strum + warm triangle bass
     if (note.bass) {
-      const bFreq = midiToFreq(note.bass);
-      const bMax = Math.min(dur * 1.35, 1.1);
+      const rootMidi = note.bass + semiShift;
+      const triad = [rootMidi + 12, rootMidi + 16, rootMidi + 19];
+      for (let ti = 0; ti < triad.length; ti += 1) {
+        const cFreq = midiToFreq(triad[ti]);
+        const cStart = Math.floor((t + ti * (isGentle ? 0.05 : 0.022)) * sampleRate);
+        const cMax = Math.min(dur * 1.4, isGentle ? 1.3 : 0.65);
+        const cEnd = Math.min(totalSamples, cStart + Math.floor(cMax * sampleRate));
+        for (let s = cStart; s < cEnd; s += 1) {
+          const dt = (s - cStart) / sampleRate;
+          const atk = Math.min(1, dt / 0.018);
+          const env = atk * Math.exp((-dt * (isGentle ? 2.8 : 6.0)) / cMax);
+          samples[s] += Math.sin(2 * Math.PI * cFreq * dt) * (isGentle ? 0.065 : 0.075) * env;
+        }
+      }
+
+      const bFreq = midiToFreq(rootMidi);
+      const bMax = Math.min(dur * 1.45, 1.05);
       const startSample = Math.floor(t * sampleRate);
       const endSample = Math.min(totalSamples, startSample + Math.floor(bMax * sampleRate));
       for (let s = startSample; s < endSample; s += 1) {
         const dt = (s - startSample) / sampleRate;
-        const attack = Math.min(1, dt / 0.03);
-        const decay = Math.exp((-dt * 3.8) / bMax);
+        const attack = Math.min(1, dt / 0.028);
+        const decay = Math.exp((-dt * 3.5) / bMax);
         const triPhase = (dt * bFreq) % 1;
-        const tri = (4 * Math.abs(triPhase - 0.5) - 1) * 0.22 * attack * decay;
-        samples[s] += tri;
+        samples[s] += (4 * Math.abs(triPhase - 0.5) - 1) * 0.2 * attack * decay;
+      }
+    }
+
+    // 3. Soft shaker / clap groove for upbeat rhymes & quizzes
+    if (!isGentle && (beatIdx % 2 === 1)) {
+      const shStart = Math.floor(t * sampleRate);
+      const shLen = Math.floor(0.045 * sampleRate);
+      const shEnd = Math.min(totalSamples, shStart + shLen);
+      for (let s = shStart; s < shEnd; s += 1) {
+        const dt = (s - shStart) / sampleRate;
+        const noise = ((Math.sin(s * 12.9898) * 43758.5453) % 1) * 2 - 1;
+        samples[s] += noise * 0.032 * Math.exp(-dt * 55);
       }
     }
 
     t += dur;
     noteIdx += 1;
+    beatIdx += 1;
   }
 
   const pcmBytes = totalSamples * 2;
@@ -275,10 +309,14 @@ function writeSilentWav(wavPath, durationSec = 4.0) {
   fs.writeFileSync(wavPath, buf);
 }
 
-async function synthesizeLyriaOrInstrumental(bgmWavPath, durationSec, project) {
-  if (!GEMINI_KEY) return false;
-  const musicPrompt = `Playful joyful preschool nursery rhyme instrumental backing track, ${project.tempoBpm || 116} BPM, cheerful wooden marimba, xylophone bells, light ukulele strum, warm bouncy kids melody matching "${project.title}", no vocals, instrumental only.`;
+async function synthesizeLyriaOrInstrumental(bgmWavPath, durationSec, project, includeVocals = false) {
+  if (!GEMINI_KEY || DEAD_MODELS.has('lyria_all')) return false;
+  const lyricsSnippet = project.verses.map((v) => v.spokenText).join(' ').slice(0, 320);
+  const musicPrompt = includeVocals
+    ? `Joyful melodic kids nursery rhyme song WITH cheerful sung vocals, ${project.tempoBpm || 118} BPM, acoustic ukulele, xylophone, playful claps, bright major key matching "${project.title}". Sing these fun lines clearly: ${lyricsSnippet}`
+    : `Joyful colorful preschool nursery rhyme music bed, ${project.tempoBpm || 116} BPM, wooden marimba, glockenspiel, bright ukulele strum, soft shaker groove, warm upright bass matching "${project.title}", no vocals, instrumental only.`;
   for (const model of ['lyria-3.5', 'lyria-3-clip-preview']) {
+    if (DEAD_MODELS.has(model)) continue;
     try {
       const r = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
         method: 'POST',
@@ -291,7 +329,16 @@ async function synthesizeLyriaOrInstrumental(bgmWavPath, durationSec, project) {
         }),
         signal: AbortSignal.timeout(35_000),
       });
-      if (!r.ok) continue;
+      if (!r.ok) {
+        const errTxt = (await r.text().catch(() => '')).slice(0, 120);
+        console.warn(`[${project.id}] Lyria ${model} skipped: HTTP ${r.status} ${errTxt}`);
+        if (r.status === 429 && /limit\s*[:=]\s*0|billing|quota/i.test(errTxt)) {
+          DEAD_MODELS.add('lyria_all');
+          break;
+        }
+        markModelDeadIfPermanent(model, `${r.status} ${errTxt}`);
+        continue;
+      }
       const d = await r.json().catch(() => ({}));
       const b64 = d.output_audio?.data;
       if (!b64) continue;
@@ -304,11 +351,11 @@ async function synthesizeLyriaOrInstrumental(bgmWavPath, durationSec, project) {
       );
       if (fs.existsSync(tmpRaw)) fs.unlinkSync(tmpRaw);
       if (fs.existsSync(bgmWavPath) && fs.statSync(bgmWavPath).size > 2000) {
-        console.log(`[${project.id}] Synthesized AI music bed with ${model}`);
+        console.log(`[${project.id}] Synthesized ${includeVocals ? 'SUNG song' : 'music bed'} with ${model}`);
         return true;
       }
-    } catch {
-      // fall through cleanly to marimba synth
+    } catch (err) {
+      console.warn(`[${project.id}] Lyria ${model} error: ${(err?.message || String(err)).slice(0, 100)}`);
     }
   }
   return false;
@@ -330,86 +377,74 @@ const HUMAN_POOL = [
 ];
 const UNIQUE_CHAR_POOL = [
   { kind: 'dino', name: 'Rex Baby Dino', accentColor: '#22c55e' },
-  { kind: 'elephant', name: 'Milo Elephant', accentColor: '#7dd3fc' },
-  { kind: 'robot', name: 'Bleep Buddy', accentColor: '#38bdf8' },
-  { kind: 'panda', name: 'Pip Panda', accentColor: '#facc15' },
-  { kind: 'fox', name: 'Rusty Fox', accentColor: '#ea580c' },
-  { kind: 'star', name: 'Sunny Star', accentColor: '#fde047' },
   { kind: 'bunny', name: 'Clover Bunny', accentColor: '#f5ebe0' },
+  { kind: 'fox', name: 'Rusty Fox', accentColor: '#ea580c' },
   { kind: 'duck', name: 'Sunny Duck', accentColor: '#facc15' },
+  { kind: 'bear', name: 'Honey Bear', accentColor: '#b45309' },
   { kind: 'sheep', name: 'Woolly Lamb', accentColor: '#f8fafc' },
+  { kind: 'elephant', name: 'Milo Elephant', accentColor: '#7dd3fc' },
+  { kind: 'panda', name: 'Pip Panda', accentColor: '#facc15' },
+  { kind: 'robot', name: 'Bleep Buddy', accentColor: '#38bdf8' },
+  { kind: 'rocket', name: 'Zoom Rocket', accentColor: '#ef4444' },
+  { kind: 'bus', name: 'Happy Town Bus', accentColor: '#f59e0b' },
+  { kind: 'boat', name: 'Rainbow Explorer', accentColor: '#f97316' },
+  { kind: 'submarine', name: 'Coral Sub', accentColor: '#38bdf8' },
+  { kind: 'star', name: 'Sunny Star', accentColor: '#fde047' },
 ];
 
 function mapJobToStageProject(job) {
   const script = job.script || {};
   const seedHash = hashJobSeed(`${job.job_id}:${script.concept_fingerprint || job.source_video_id}`);
-  const sceneCharIds = (script.scenes || []).flatMap((s) => s.character_ids || []).join(' ');
-  const textBlob = [
-    job.source_title,
+  // Match world & characters strictly on the video's title/world metadata (not generic scene prompts like "rainbow" or "sweet")
+  const titleWorldBlob = [
     script.title_working || '',
     script.unique_world || '',
-    script.visual_mood || '',
-    script.full_narration_text || '',
-    sceneCharIds,
-    ...(script.scenes || []).map((s) => `${s.narration_or_lyric} ${s.visual_prompt}`),
+    job.source_title || '',
   ]
     .join(' ')
     .toLowerCase();
 
-  let worldTheme = WORLDS_POOL[Math.abs(seedHash) % WORLDS_POOL.length] || 'meadow';
+  let worldTheme = WORLDS_POOL[seedHash % WORLDS_POOL.length] || 'meadow';
   let melodyPreset = ['twinkle', 'bus', 'farm', 'boat'][(seedHash >>> 2) % 4] || 'twinkle';
   let timeOfDay = ['day', 'sunset', 'night'][(seedHash >>> 4) % 3] || 'day';
 
-  if (/dino|jungle|safari|volcano|trex|dinosaur|palm/.test(textBlob)) {
+  if (/\b(dino|jungle|safari|volcano|trex|dinosaur|palm)\b/.test(titleWorldBlob)) {
     worldTheme = 'dino_jungle';
     melodyPreset = 'farm';
     timeOfDay = 'day';
-  } else if (/space|rocket|planet|galaxy|astro|mars|cosmos|astronaut/.test(textBlob)) {
+  } else if (/\b(space|rocket|planet|galaxy|astro|mars|cosmos|astronaut)\b/.test(titleWorldBlob)) {
     worldTheme = 'space_cosmos';
     melodyPreset = 'twinkle';
     timeOfDay = 'night';
-  } else if (/candy|lollipop|rainbow|sweet|alphabet|blocks|party|balloon/.test(textBlob)) {
+  } else if (/\b(candy|lollipop|cupcake|chocolate|sugar)\b/.test(titleWorldBlob)) {
     worldTheme = 'candy_land';
     melodyPreset = 'bus';
     timeOfDay = 'day';
-  } else if (/coral|submarine|reef|bubble|underwater|ocean|whale|seashell|tidepool/.test(textBlob)) {
+  } else if (/\b(coral|submarine|reef|underwater|ocean|whale|seashell|shell|tidepool|mermaid|shark|fish)\b/.test(titleWorldBlob)) {
     worldTheme = 'coral';
     melodyPreset = 'boat';
-  } else if (/apple|orchard|fruit|tree bridge|picnic|farmers market|sunflower/.test(textBlob)) {
+  } else if (/\b(apple|orchard|fruit|berry|farmers market|farm|harvest|sunflower|barn|cow|pig|sheep|hen)\b/.test(titleWorldBlob)) {
     worldTheme = 'orchard';
     melodyPreset = 'farm';
-  } else if (/river|water|swim|pool|boat|pond|stream|origami/.test(textBlob)) {
+  } else if (/\b(river|lake|swim|pool|boat|pond|stream|origami|duck|splash)\b/.test(titleWorldBlob)) {
     worldTheme = 'river';
     melodyPreset = 'boat';
-  } else if (/star|moon|night|sleep|bedtime|lullaby|dream|twilight|twinkle|observatory|lantern/.test(textBlob)) {
+  } else if (/\b(star|moon|night|sleep|bedtime|lullaby|dream|snow globe|observatory|lantern)\b/.test(titleWorldBlob)) {
     worldTheme = 'starlight';
     melodyPreset = 'twinkle';
     timeOfDay = 'night';
-  } else if (/bus|car|train|town|street|wheel|school|drive|traffic|workshop/.test(textBlob)) {
+  } else if (/\b(bus|car|train|town|street|wheel|school|courtyard|traffic|truck|city|playground|slide)\b/.test(titleWorldBlob)) {
     worldTheme = 'town';
     melodyPreset = 'bus';
-  } else if (/sunset|golden|warm|evening/.test(textBlob)) {
+  } else if (/\b(meadow|park|garden|picnic|flower|bunny|fox)\b/.test(titleWorldBlob)) {
     worldTheme = 'meadow';
     melodyPreset = 'farm';
-    timeOfDay = 'sunset';
   }
-
-  const worldBlob = [
-    job.source_title,
-    script.title_working || '',
-    script.unique_world || '',
-    script.visual_mood || '',
-  ]
-    .join(' ')
-    .toLowerCase();
 
   if (worldTheme === 'space_cosmos') timeOfDay = 'night';
-  else if (/twilight|moon|night|bedtime|starlight|lullaby/.test(worldBlob)) timeOfDay = 'night';
-  else if (/sunset|golden|lantern glow/.test(worldBlob) && worldTheme !== 'coral') timeOfDay = 'sunset';
-  else if (!/sunlit|morning|daylight|sunny|afternoon/.test(worldBlob)) {
-    if (/twilight|moon|night|bedtime/.test(textBlob)) timeOfDay = 'night';
-    else if (/sunset|golden/.test(textBlob) && worldTheme !== 'coral') timeOfDay = 'sunset';
-  }
+  else if (/\b(twilight|moon|night|bedtime|starlight|lullaby|sleep)\b/.test(titleWorldBlob)) timeOfDay = 'night';
+  else if (/\b(sunset|golden|evening|dusk)\b/.test(titleWorldBlob) && worldTheme !== 'coral') timeOfDay = 'sunset';
+  else if (/\b(morning|daylight|sunny|sunlit|afternoon|bright)\b/.test(titleWorldBlob)) timeOfDay = 'day';
 
   const characters = [];
   const addChar = (kind, name, accentColor) => {
@@ -417,22 +452,31 @@ function mapJobToStageProject(job) {
       characters.push({ id: `${job.job_id}-${kind}`, name, kind, accentColor });
     }
   };
-  if (worldTheme === 'space_cosmos' || /rocket|astronaut|spaceship/.test(textBlob)) addChar('rocket', 'Zoom Rocket', '#ef4444');
-  if (/robot|beep|tech|android/.test(textBlob)) addChar('robot', 'Bleep Buddy', '#38bdf8');
-  if (worldTheme === 'dino_jungle' || /dino|dragon|trex/.test(textBlob)) addChar('dino', 'Rex Baby Dino', '#22c55e');
-  if (worldTheme === 'coral' && /submarine|\bsub\b/.test(textBlob)) addChar('submarine', 'Rainbow Sub', '#38bdf8');
-  else if (worldTheme === 'river' || /boat|ship|origami/.test(textBlob)) addChar('boat', 'Rainbow Explorer', '#f97316');
-  if (worldTheme === 'town' || /bus|wheel|drive/.test(textBlob)) addChar('bus', 'Happy Town Bus', '#f59e0b');
+  if (/\b(dino|dinosaur|dragon|trex)\b/.test(titleWorldBlob)) addChar('dino', 'Rex Baby Dino', '#22c55e');
+  if (/\b(bunny|rabbit|hopper)\b/.test(titleWorldBlob)) addChar('bunny', 'Clover Bunny', '#f5ebe0');
+  if (/\b(fox|rusty)\b/.test(titleWorldBlob)) addChar('fox', 'Rusty Fox', '#ea580c');
+  if (/\b(duck|quack|duckling)\b/.test(titleWorldBlob)) addChar('duck', 'Sunny Duck', '#facc15');
+  if (/\b(bear|teddy|cub)\b/.test(titleWorldBlob)) addChar('bear', 'Honey Bear', '#b45309');
+  if (/\b(sheep|lamb|wool)\b/.test(titleWorldBlob)) addChar('sheep', 'Woolly Lamb', '#f8fafc');
+  if (/\b(elephant)\b/.test(titleWorldBlob)) addChar('elephant', 'Milo Elephant', '#7dd3fc');
+  if (/\b(panda)\b/.test(titleWorldBlob)) addChar('panda', 'Pip Panda', '#facc15');
+  if (/\b(rocket|astronaut|spaceship)\b/.test(titleWorldBlob)) addChar('rocket', 'Zoom Rocket', '#ef4444');
+  if (/\b(robot|beep|android)\b/.test(titleWorldBlob)) addChar('robot', 'Bleep Buddy', '#38bdf8');
+  if (/\b(submarine|\bsub\b)\b/.test(titleWorldBlob)) addChar('submarine', 'Coral Sub', '#38bdf8');
+  if (/\b(boat|ship|origami)\b/.test(titleWorldBlob)) addChar('boat', 'Rainbow Explorer', '#f97316');
+  if (/\b(bus|wheel|drive|school)\b/.test(titleWorldBlob)) addChar('bus', 'Happy Town Bus', '#f59e0b');
+  if (worldTheme === 'starlight' || /\b(star|twinkle)\b/.test(titleWorldBlob)) addChar('star', 'Sunny Star', '#fde047');
 
-  const humanLead = HUMAN_POOL[(seedHash >>> 1) % HUMAN_POOL.length] || HUMAN_POOL[0];
-  addChar(humanLead.kind, humanLead.name, humanLead.accentColor);
+  // Include a human kid hero (~2 out of 3 videos) alternating cleanly between boy & girl
+  if (characters.length < 3 && (seedHash % 3) !== 2) {
+    const humanLead = HUMAN_POOL[(seedHash >>> 1) % HUMAN_POOL.length] || HUMAN_POOL[0];
+    addChar(humanLead.kind, humanLead.name, humanLead.accentColor);
+  }
 
-  if (/milo_elephant|elephant/.test(textBlob)) addChar('elephant', 'Milo Elephant', '#7dd3fc');
-  if (/pip_panda|panda/.test(textBlob)) addChar('panda', 'Pip Panda', '#facc15');
-  if (worldTheme === 'starlight' || /sunny_star|\bstar\b|twinkle/.test(textBlob)) addChar('star', 'Sunny Star', '#fde047');
-
+  // Coprime +1 rotation over ALL 14 non-human characters (fixes the offset*3 % 9 subgroup bug!)
   for (let offset = 0; offset < UNIQUE_CHAR_POOL.length && characters.length < 3; offset += 1) {
-    const fallback = UNIQUE_CHAR_POOL[(seedHash + offset * 3) % UNIQUE_CHAR_POOL.length];
+    const fallback = UNIQUE_CHAR_POOL[(seedHash + offset) % UNIQUE_CHAR_POOL.length];
+    if (fallback.kind === 'star' && timeOfDay !== 'night') continue;
     addChar(fallback.kind, fallback.name, fallback.accentColor);
   }
 
@@ -491,6 +535,8 @@ function mapJobToStageProject(job) {
     id: job.job_id,
     title: script.title_working || job.publish_metadata?.title || job.source_title || 'KikiMooTv 3D',
     subtitle: script.moral_or_learning_goal || 'KikiMooTv Kids',
+    contentFormat: script.content_format || 'nursery_rhyme',
+    seedHash,
     worldTheme,
     timeOfDay,
     tempoBpm: Math.min(126, Math.max(88, Number(script.bpm || job.brief?.bpm_suggestion || 108))),
@@ -516,35 +562,39 @@ function markModelDeadIfPermanent(model, statusOrMsg) {
   }
 }
 
-async function generateSceneVoice(text, voiceName, outWavPath, characterIds = [], seedHint = 0) {
+const EDGE_VOICE_POOL = [
+  { voice: 'en-US-AnaNeural', rate: '+8%', pitch: '+8Hz' },
+  { voice: 'en-GB-MaisieNeural', rate: '+6%', pitch: '+7Hz' },
+  { voice: 'en-US-JennyNeural', rate: '+7%', pitch: '+6Hz' },
+  { voice: 'en-AU-NatashaNeural', rate: '+6%', pitch: '+6Hz' },
+  { voice: 'en-CA-ClaraNeural', rate: '+5%', pitch: '+5Hz' },
+  { voice: 'en-US-AriaNeural', rate: '+7%', pitch: '+7Hz' },
+  { voice: 'en-GB-LibbyNeural', rate: '+6%', pitch: '+6Hz' },
+  { voice: 'en-US-SteffanNeural', rate: '+4%', pitch: '+2Hz' },
+];
+
+async function generateSceneVoice(text, voiceName, outWavPath, characterIds = [], seedHint = 0, contentFormat = 'nursery_rhyme') {
   const spoken = String(text || '').trim();
-  if (!spoken) return false;
+  if (!spoken) return { ok: false, engine: 'none' };
 
   const roleText = (characterIds || []).join(' ').toLowerCase();
+  const isLullaby = contentFormat === 'bedtime_lullaby';
+  const isRhyme = contentFormat === 'nursery_rhyme';
   let preferredGeminiVoice = voiceName || 'Kore';
-  let voiceStylePrompt = 'Warm, cheerful, melodic children’s storybook narrator reciting a playful nursery rhyme with gentle pacing';
-  let edgeProfile = { voice: 'en-US-AnaNeural', rate: '+3%', pitch: '+4Hz' };
-  if (/helper|officer|parent|teacher|mom|dad|milo/.test(roleText)) {
-    preferredGeminiVoice = 'Kore';
-    voiceStylePrompt = 'Friendly, calm, encouraging adult teacher or helper speaking warmly to a young child';
-    edgeProfile = { voice: 'en-US-AriaNeural', rate: '+0%', pitch: '+1Hz' };
-  } else if (/singer|star|sunny|quiz|chorus/.test(roleText)) {
-    preferredGeminiVoice = 'Zephyr';
-    voiceStylePrompt = 'Upbeat musical kids rhyme singer reciting with bouncy rhythm and happy energy';
-    edgeProfile = { voice: 'en-US-JennyNeural', rate: '+4%', pitch: '+4Hz' };
-  } else if (/toddler|kid|baby|pip|boy|girl|nunu/.test(roleText)) {
-    preferredGeminiVoice = 'Puck';
-    voiceStylePrompt = 'Playful, expressive, bright child voice full of wonder and joyful giggles';
-    edgeProfile = { voice: 'en-GB-MaisieNeural', rate: '+3%', pitch: '+5Hz' };
-  } else {
-    const edgePool = [
-      { voice: 'en-US-AnaNeural', rate: '+2%', pitch: '+4Hz' },
-      { voice: 'en-US-AriaNeural', rate: '+0%', pitch: '+2Hz' },
-      { voice: 'en-GB-MaisieNeural', rate: '+2%', pitch: '+4Hz' },
-      { voice: 'en-US-JennyNeural', rate: '+3%', pitch: '+3Hz' },
-    ];
-    edgeProfile = edgePool[spoken.length % edgePool.length];
-  }
+  let voiceStylePrompt = isLullaby
+    ? 'Soft, warm, soothing bedtime lullaby singer humming and singing gently with slow musical melody'
+    : isRhyme
+      ? 'Joyful, bouncy, SING-SONG children nursery rhyme performer singing enthusiastically with upbeat musical rhythm'
+      : 'Lively, expressive, animated kids TV host speaking with playful pitch swings and excitement';
+
+  const basePick = EDGE_VOICE_POOL[Math.abs(seedHint) % EDGE_VOICE_POOL.length];
+  let edgeProfile = isLullaby
+    ? { voice: basePick.voice, rate: '-8%', pitch: '-2Hz' }
+    : /helper|officer|parent|teacher|mom|dad/.test(roleText)
+      ? { voice: 'en-US-AriaNeural', rate: '+4%', pitch: '+3Hz' }
+      : /singer|star|sunny|quiz|chorus/.test(roleText)
+        ? { voice: EDGE_VOICE_POOL[Math.abs(seedHint + 2) % EDGE_VOICE_POOL.length].voice, rate: '+9%', pitch: '+8Hz' }
+        : basePick;
 
   if (GEMINI_KEY && !DEAD_MODELS.has('gemini_tts_all')) {
     const ttsCandidates = rotateModels(TTS_MODELS, seedHint).filter((m) => !DEAD_MODELS.has(m)).slice(0, 2);
@@ -572,23 +622,24 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
             const raw = Buffer.from(p.inlineData.data, 'base64');
             const wavBuf = raw.subarray(0, 4).toString('ascii') === 'RIFF' ? raw : wrapPcmL16ToWav(raw, 24000);
             fs.writeFileSync(outWavPath, wavBuf);
-            return true;
+            return { ok: true, engine: `gemini:${model}:${preferredGeminiVoice}` };
           }
         } else {
-          const errTxt = await r.text().catch(() => '');
-          if (r.status === 429 && /limit\s*[:=]\s*0|billing/i.test(errTxt)) {
+          const errTxt = (await r.text().catch(() => '')).slice(0, 120);
+          console.warn(`Gemini TTS ${model} skipped: HTTP ${r.status} ${errTxt}`);
+          if (r.status === 429 && /limit\s*[:=]\s*0|billing|quota/i.test(errTxt)) {
             DEAD_MODELS.add('gemini_tts_all');
             break;
           }
           markModelDeadIfPermanent(model, `${r.status} ${errTxt}`);
         }
-      } catch {
-        // try next or fast edge-tts fallback
+      } catch (err) {
+        console.warn(`Gemini TTS ${model} error: ${(err?.message || String(err)).slice(0, 90)}`);
       }
     }
   }
 
-  // Neural kids & helper voices fallback via Microsoft Edge TTS
+  // Neural multi-voice fallback via Microsoft Edge TTS
   const mp3Tmp = outWavPath.replace(/\.wav$/i, '.mp3');
   try {
     await execFileAsync(
@@ -599,12 +650,13 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
     if (fs.existsSync(mp3Tmp)) {
       await execFileAsync('ffmpeg', ['-y', '-i', mp3Tmp, '-ar', '24000', '-ac', '1', outWavPath], { timeout: 30_000 });
       fs.unlinkSync(mp3Tmp);
-      return fs.existsSync(outWavPath);
+      return { ok: fs.existsSync(outWavPath), engine: `edge:${edgeProfile.voice}` };
     }
-  } catch {
+  } catch (err) {
     if (fs.existsSync(mp3Tmp)) fs.unlinkSync(mp3Tmp);
+    console.warn(`edge-tts ${edgeProfile.voice} failed: ${(err?.message || String(err)).slice(0, 90)}`);
   }
-  return false;
+  return { ok: false, engine: 'none' };
 }
 
 async function probeDurationSec(filePath, fallback = 4.5) {
@@ -960,8 +1012,16 @@ async function prepareSyncedAudio(project, outDir) {
     const rawWav = path.join(outDir, `${project.id}_vraw_${i}.wav`);
     const padWav = path.join(outDir, `${project.id}_vpad_${i}.wav`);
 
-    const roleVoice = ['Puck', 'Kore', 'Zephyr'][i % 3];
-    const hasVoice = await generateSceneVoice(v.spokenText, roleVoice, rawWav, v.characterIds, i + project.verses.length);
+    const roleVoice = ['Puck', 'Kore', 'Zephyr'][(project.seedHash + i) % 3];
+    const voiceRes = await generateSceneVoice(
+      v.spokenText,
+      roleVoice,
+      rawWav,
+      v.characterIds,
+      project.seedHash + i,
+      project.contentFormat,
+    );
+    const hasVoice = Boolean(voiceRes.ok);
     if (i < project.verses.length - 1) {
       await new Promise((r) => setTimeout(r, 350));
     }
@@ -969,7 +1029,7 @@ async function prepareSyncedAudio(project, outDir) {
     const minShare = Math.max(4.0, 20.5 / Math.max(1, project.verses.length));
     const dur = Math.max(v.durationSec, voiceDur + 0.55, minShare);
 
-    console.log(`Verse ${i + 1}: tts_voice=${hasVoice}, spoken_dur=${voiceDur.toFixed(2)}s, verse_dur=${dur.toFixed(2)}s`);
+    console.log(`Verse ${i + 1}: engine=${voiceRes.engine}, spoken_dur=${voiceDur.toFixed(2)}s, verse_dur=${dur.toFixed(2)}s`);
 
     if (hasVoice) {
       await execFileAsync(
@@ -997,11 +1057,13 @@ async function prepareSyncedAudio(project, outDir) {
     { timeout: 30_000 },
   );
 
-  const lyriaOk = await synthesizeLyriaOrInstrumental(bgmWav, totalDur + 0.4, project);
+  const wantsSong = project.contentFormat === 'nursery_rhyme' || project.contentFormat === 'bedtime_lullaby';
+  const lyriaOk = await synthesizeLyriaOrInstrumental(bgmWav, totalDur + 0.4, project, wantsSong);
   if (!lyriaOk) {
-    synthesizeMarimbaMelodyWav(bgmWav, totalDur + 0.4, project.melodyPreset, project.tempoBpm);
+    console.log(`[${project.id}] Using multi-instrument transposed backing track (preset=${project.melodyPreset}, seed=${project.seedHash % 8})`);
+    synthesizeMarimbaMelodyWav(bgmWav, totalDur + 0.4, project.melodyPreset, project.tempoBpm, project.seedHash);
   }
-  return { verseTimings, totalDur, voiceFullWav, bgmWav };
+  return { verseTimings, totalDur, voiceFullWav, bgmWav, usedSungLyria: lyriaOk && wantsSong };
 }
 
 async function renderJobReal3D(page, project, audioBundle, outDir) {
@@ -1021,7 +1083,9 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     '-i', 'pipe:0',
     '-i', voiceFullWav,
     '-i', bgmWav,
-    '-filter_complex', `[0:v]scale=1080:1920:flags=bilinear,fps=${FPS},format=yuv420p,setsar=1[vout];[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]`,
+    '-filter_complex', audioBundle.usedSungLyria
+      ? `[0:v]scale=1080:1920:flags=bilinear,fps=${FPS},format=yuv420p,setsar=1[vout];[2:a]volume=1.35[aout]`
+      : `[0:v]scale=1080:1920:flags=bilinear,fps=${FPS},format=yuv420p,setsar=1[vout];[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.6[v];[2:a]volume=0.22[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]`,
     '-map', '[vout]',
     '-map', '[aout]',
     '-c:v', 'libx264',
@@ -1034,6 +1098,7 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     '-movflags', '+faststart',
     finalMp4,
   ]);
+  ff.stdin.on('error', () => {});
 
   let ffStderr = '';
   ff.stderr.on('data', (chunk) => {
@@ -1144,12 +1209,11 @@ async function renderJobImageFallback(project, audioBundle, outDir) {
   return finalMp4;
 }
 
-async function renderJobSafeClipCut(job, audioBundle, outDir) {
+async function renderJobSafeClipCut(job, outDir) {
   const plan = job.clip_plan;
   const win = plan?.recommended_clips?.[0] || { start_sec: 2, end_sec: 26, duration_sec: 24 };
   const rawMp4 = path.join(outDir, `${job.job_id}_yt_raw.mp4`);
   const outMp4 = path.join(outDir, `${job.job_id}_clipcut.mp4`);
-  const { voiceFullWav, bgmWav } = audioBundle;
   const startSec = Math.max(0, Number(win.start_sec) || 2);
   const clipDur = Math.max(20, Math.min(30, Number(win.duration_sec) || 24));
 
@@ -1160,56 +1224,61 @@ async function renderJobSafeClipCut(job, audioBundle, outDir) {
   let downloaded = false;
   let lastDlErr = '';
   for (const ytUrl of ytUrls) {
-    try {
-      await execFileAsync(
-        'yt-dlp',
-        [
-          '--no-playlist',
-          '--force-ipv4',
-          '--geo-bypass',
-          '--extractor-args',
-          'youtube:player_client=android,tv,web',
-          '-f',
-          'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b',
-          '--merge-output-format',
-          'mp4',
-          '-o',
-          rawMp4,
-          ytUrl,
-        ],
-        { timeout: 90_000 },
-      );
-      if (fs.existsSync(rawMp4) && fs.statSync(rawMp4).size > 10_000) {
-        downloaded = true;
-        break;
+    for (const clientArg of ['youtube:player_client=ios,android', 'youtube:player_client=mweb,web']) {
+      try {
+        await execFileAsync(
+          'yt-dlp',
+          [
+            '--no-playlist',
+            '--force-ipv4',
+            '--geo-bypass',
+            '--extractor-args',
+            clientArg,
+            '-f',
+            'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b',
+            '--merge-output-format',
+            'mp4',
+            '-o',
+            rawMp4,
+            ytUrl,
+          ],
+          { timeout: 90_000 },
+        );
+        if (fs.existsSync(rawMp4) && fs.statSync(rawMp4).size > 10_000) {
+          downloaded = true;
+          break;
+        }
+      } catch (dlErr) {
+        lastDlErr = dlErr?.message || String(dlErr);
       }
-    } catch (dlErr) {
-      lastDlErr = dlErr?.message || String(dlErr);
     }
+    if (downloaded) break;
   }
   if (!downloaded) {
-    throw new Error(`yt-dlp could not fetch ${job.source_video_id}: ${lastDlErr}`);
+    throw new Error(`yt-dlp could not fetch ${job.source_video_id}: ${lastDlErr.slice(0, 260)}`);
   }
 
-  // Strip original audio (-an), crop corner logos (center 84%), fit YouTube Shorts 9:16 1080x1920 (SAR 1:1, 30fps), mix voice & marimba
+  // Probe raw duration so startSec never seeks past the end of a short clip
+  const rawDur = await probeDurationSec(rawMp4, clipDur);
+  const safeStartSec = rawDur > clipDur + 1 ? Math.min(startSec, Math.max(0, rawDur - clipDur)) : rawDur > startSec + 3 ? startSec : 0;
+
+  // Crop directly to YouTube Shorts 9:16 1080x1920 (center 84% watermark-free crop) and KEEP the clip's own audio directly!
   await execFileAsync(
     'ffmpeg',
     [
       '-y',
-      '-stream_loop', '-1',
-      '-ss', String(startSec),
+      ...(rawDur < clipDur ? ['-stream_loop', '-1'] : []),
+      '-ss', safeStartSec.toFixed(2),
       '-t', String(clipDur),
       '-i', rawMp4,
-      '-i', voiceFullWav,
-      '-i', bgmWav,
-      '-filter_complex',
-      `[0:v]setsar=1,crop=trunc(iw*0.84/2)*2:trunc(ih*0.84/2)*2:trunc(iw*0.08/2)*2:trunc(ih*0.08/2)*2,scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920:(iw-1080)/2:(ih-1920)/2,fps=30,format=yuv420p,setsar=1[vout];[1:a]volume=1.35[v];[2:a]volume=0.25[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]`,
-      '-map', '[vout]',
-      '-map', '[aout]',
+      '-vf',
+      'setsar=1,crop=trunc(iw*0.84/2)*2:trunc(ih*0.84/2)*2:trunc(iw*0.08/2)*2:trunc(ih*0.08/2)*2,scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920:(iw-1080)/2:(ih-1920)/2,fps=30,format=yuv420p,setsar=1',
+      '-map', '0:v:0',
+      '-map', '0:a:0?',
       '-aspect', '9:16',
       '-c:v', 'libx264',
       '-pix_fmt', 'yuv420p',
-      '-preset', 'medium',
+      '-preset', 'fast',
       '-crf', '23',
       '-c:a', 'aac',
       '-b:a', '128k',
@@ -1289,56 +1358,54 @@ async function processSingleJobInWorker(job, commonHeaders) {
   const hfState = { exhausted: false, deadlineMs: Date.now() + 16 * 60_000 };
   const softJobDeadlineMs = Date.now() + 26 * 60_000;
   try {
-    const project = mapJobToStageProject(job);
-    const audioBundle = await prepareSyncedAudio(project, outDir);
-
     let mp4Path = null;
     let engineKey = 'threejs_3d';
     let usedEngine = 'Three.js 3D';
 
+    // Direct Cut Clips: cut the actual YouTube video + original audio directly without running TTS or 3D generation!
     if (job.render_engine_used === 'clip_cut_ci' && job.clip_plan) {
-      try {
-        mp4Path = await renderJobSafeClipCut(job, audioBundle, outDir);
-        engineKey = 'clip_cut_ci';
-        usedEngine = 'Safe Clip Cut (yt-dlp + FFmpeg)';
-      } catch (clipErr) {
-        console.warn(`[${job.job_id}] Safe clip cut fallback to AI video:`, clipErr?.message || clipErr);
-      }
-    }
+      mp4Path = await renderJobSafeClipCut(job, outDir);
+      engineKey = 'clip_cut_ci';
+      usedEngine = 'Direct YouTube Cut Clip (1080x1920 Shorts)';
+    } else {
+      const project = mapJobToStageProject(job);
+      const audioBundle = await prepareSyncedAudio(project, outDir);
 
-    if (!mp4Path) {
-      const aiRes = await renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState).catch((err) => {
-        console.warn(`[${job.job_id}] AI diffusion/Pixar step fallback:`, err?.message || err);
-        return null;
-      });
-      if (aiRes?.mp4Path) {
-        mp4Path = aiRes.mp4Path;
-        engineKey = aiRes.engineKey;
-        usedEngine = aiRes.summary;
-      }
-    }
-
-    if (!mp4Path) {
-      if (Date.now() < softJobDeadlineMs) {
-        stageCtx = await openPlaywrightStage().catch((err) => {
-          console.warn(`[${job.job_id}] Could not start headless WebGL 3D stage:`, err?.message || err);
+      // Only invoke HF Inference Providers when explicitly opted in (free HF tier moved FLUX/T2V to paid credit providers)
+      if (process.env.ENABLE_HF_INFERENCE === 'true') {
+        const aiRes = await renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState).catch((err) => {
+          console.warn(`[${job.job_id}] AI diffusion/Pixar step fallback:`, err?.message || err);
           return null;
         });
-        if (stageCtx?.page) {
-          mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir).catch((err) => {
-            console.warn(`[${job.job_id}] Three.js 3D render fallback:`, err?.message || err);
-            return null;
-          });
-          if (mp4Path) {
-            engineKey = 'threejs_3d';
-            usedEngine = 'Three.js 3D';
-          }
+        if (aiRes?.mp4Path) {
+          mp4Path = aiRes.mp4Path;
+          engineKey = aiRes.engineKey;
+          usedEngine = aiRes.summary;
         }
       }
+
       if (!mp4Path) {
-        mp4Path = await renderJobImageFallback(project, audioBundle, outDir);
-        engineKey = 'threejs_3d';
-        usedEngine = 'Pastel Fallback';
+        if (Date.now() < softJobDeadlineMs) {
+          stageCtx = await openPlaywrightStage().catch((err) => {
+            console.warn(`[${job.job_id}] Could not start headless WebGL 3D stage:`, err?.message || err);
+            return null;
+          });
+          if (stageCtx?.page) {
+            mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir).catch((err) => {
+              console.warn(`[${job.job_id}] Three.js 3D render fallback:`, err?.message || err);
+              return null;
+            });
+            if (mp4Path) {
+              engineKey = 'threejs_3d';
+              usedEngine = 'Three.js 3D';
+            }
+          }
+        }
+        if (!mp4Path) {
+          mp4Path = await renderJobImageFallback(project, audioBundle, outDir);
+          engineKey = 'threejs_3d';
+          usedEngine = 'Pastel Fallback';
+        }
       }
     }
 
@@ -1352,6 +1419,7 @@ async function processSingleJobInWorker(job, commonHeaders) {
         method: 'POST',
         headers: { ...commonHeaders, 'Content-Type': 'video/mp4' },
         body: mp4Buf,
+        signal: AbortSignal.timeout(120_000),
       },
     );
     const upData = await upRes.json().catch(() => ({}));

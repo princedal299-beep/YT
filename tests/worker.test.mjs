@@ -2314,3 +2314,53 @@ test('cron auto-renders awaiting_flow_render under flow_hybrid via HF and schedu
   assert.equal(updated.render_engine_used, 'hf_wan22_i2v');
   assert.equal(updated.rendered_video_url, '/api/media/render/job_cronhf01.mp4');
 });
+
+test('3D diversity & CI safeguards: varied worlds/cast across 16 characters, no candy_land trap, direct cut clips', async () => {
+  const { jobToStage3DProject } = await import('../src/engine3d/types.ts');
+  const genericNoisyScenes = [
+    {
+      scene_index: 1,
+      duration_seconds: 6,
+      narration_or_lyric: 'Rainbow balloons at our sweet party!',
+      caption_text: 'Sweet party!',
+      character_ids: [],
+      camera_motion: 'wide',
+      fresh_visual_focus: 'rainbow sky',
+      visual_prompt: 'bright rainbow sweet party balloons candy colors',
+    },
+  ];
+  const realJobs = [
+    { job_id: 'job_7886dedf6f', source_video_id: 'v1', source_title: 'Tidy Up Song', script: { title_working: 'Rainy Courtyard Tidy-Up Time', unique_world: 'Rainy Courtyard', concept_fingerprint: 'c1', scenes: genericNoisyScenes } },
+    { job_id: 'job_74a4953a66', source_video_id: 'v2', source_title: 'Berry Friends', script: { title_working: 'Berry Best Friends at the Farmers Market', unique_world: 'Farmers Market', concept_fingerprint: 'c2', scenes: genericNoisyScenes } },
+    { job_id: 'job_0b7ea5d0b5', source_video_id: 'v3', source_title: 'Shell Song', script: { title_working: 'The Singing Shell Melody', unique_world: 'Sunny Tidepool', concept_fingerprint: 'c3', scenes: genericNoisyScenes } },
+    { job_id: 'job_f78dcd1570', source_video_id: 'v4', source_title: 'Weather Song', script: { title_working: 'Weather Wonders on the Orchard Bridge', unique_world: 'Orchard Bridge', concept_fingerprint: 'c4', scenes: genericNoisyScenes } },
+    { job_id: 'job_3d145cd9fc', source_video_id: 'v5', source_title: 'Winter Shapes', script: { title_working: 'Winter Shapes at the Snow Globe Cocoa Stand', unique_world: 'Snow Globe Stand', concept_fingerprint: 'c5', scenes: genericNoisyScenes } },
+    { job_id: 'job_993f52636b', source_video_id: 'v6', source_title: 'Sunset Friends', script: { title_working: 'Big Milo and Little Pip at Sunset Meadow', unique_world: 'Sunset Meadow', concept_fingerprint: 'c6', scenes: genericNoisyScenes } },
+  ];
+
+  const mapped = realJobs.map((j) => jobToStage3DProject(j));
+  const worlds = new Set(mapped.map((m) => m.worldTheme));
+  assert.ok(!worlds.has('candy_land'), `expected no false candy_land match, got ${[...worlds].join(',')}`);
+  assert.ok(worlds.size >= 4, `expected >=4 distinct worlds across 6 jobs, got ${worlds.size}`);
+
+  // Confirm coprime rotation spans all 16 characters (no offset*3 % 9 lockup)
+  const seenKinds = new Set();
+  for (let i = 0; i < 24; i += 1) {
+    const p = jobToStage3DProject({
+      job_id: `job_div_${i}`,
+      source_video_id: `src_${i}`,
+      source_title: `Kids Adventure ${i}`,
+      script: { title_working: `Fun Quest ${i}`, unique_world: `World ${i}`, concept_fingerprint: `fp_${i}`, scenes: genericNoisyScenes },
+    });
+    assert.equal(p.characters.length, 3);
+    for (const c of p.characters) seenKinds.add(c.kind);
+  }
+  assert.ok(seenKinds.size >= 12, `expected >=12 distinct 3D character kinds, got ${seenKinds.size}: ${[...seenKinds].join(',')}`);
+  assert.ok(seenKinds.has('boy') && seenKinds.has('girl'), 'expected both human heroes boy and girl in rotation');
+
+  // Verify scripts/ci-render-pending.mjs keeps direct cut clips isolated and gates paid HF calls
+  const ciCode = fs.readFileSync('scripts/ci-render-pending.mjs', 'utf8');
+  assert.ok(ciCode.includes("process.env.ENABLE_HF_INFERENCE === 'true'"));
+  assert.ok(ciCode.includes("'-map', '0:a:0?'"));
+  assert.ok(ciCode.includes('if (job.render_engine_used === \'clip_cut_ci\' && job.clip_plan)'));
+});
