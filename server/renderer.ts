@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { KidsScript, ProductionJob } from './types.ts';
 import { jobToStage3DProject } from '../src/engine3d/types.ts';
+import { generateVoicePreviewWav } from './gemini.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -19,18 +20,24 @@ const FPS = 30;
 export function getFfmpegExecutable(): string {
   const configured = process.env.FFMPEG_PATH?.trim();
   if (configured && configured !== 'ffmpeg') return configured;
-  if (process.platform === 'win32' && process.env.APPDATA) {
-    const binDir = path.join(
-      process.env.APPDATA,
-      'Python',
-      'Python314',
-      'site-packages',
-      'imageio_ffmpeg',
-      'binaries',
-    );
-    if (fs.existsSync(binDir)) {
-      const exe = fs.readdirSync(binDir).find((f) => f.startsWith('ffmpeg') && f.endsWith('.exe'));
-      if (exe) return path.join(binDir, exe);
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      const wingetFfmpeg = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe');
+      if (fs.existsSync(wingetFfmpeg)) return wingetFfmpeg;
+    }
+    if (process.env.APPDATA) {
+      const binDir = path.join(
+        process.env.APPDATA,
+        'Python',
+        'Python314',
+        'site-packages',
+        'imageio_ffmpeg',
+        'binaries',
+      );
+      if (fs.existsSync(binDir)) {
+        const exe = fs.readdirSync(binDir).find((f) => f.startsWith('ffmpeg') && f.endsWith('.exe'));
+        if (exe) return path.join(binDir, exe);
+      }
     }
   }
   return configured || 'ffmpeg';
@@ -564,20 +571,38 @@ async function tryRenderThreeJs3DMp4(
   const totalDur = Math.max(4, cursor);
 
   const bgmWav = path.resolve(RENDERS_TMP_DIR, `${jobId}_3d_bgm.wav`);
+  const voiceWav = path.resolve(RENDERS_TMP_DIR, `${jobId}_3d_voice.wav`);
   synthesizeMarimbaMelodyWav(bgmWav, totalDur + 0.3, project.melodyPreset, project.tempoBpm);
+
+  let hasVoice = false;
+  if (process.env.GEMINI_API_KEY?.trim()) {
+    try {
+      const voiceRes = await generateVoicePreviewWav(script);
+      if (voiceRes?.audioBase64) {
+        fs.writeFileSync(voiceWav, Buffer.from(voiceRes.audioBase64, 'base64'));
+        hasVoice = true;
+      }
+    } catch {
+      hasVoice = false;
+    }
+  }
 
   const driver = await openHeadlessStageDriver();
   try {
     await driver.evalFn(`window.__KIKIMOOTV_STAGE__.loadProject(${JSON.stringify(project)})`);
 
-    const ff = spawn(ffmpeg, [
+    const ffArgs = [
       '-y',
       '-f', 'image2pipe',
       '-vcodec', 'mjpeg',
       '-r', String(FPS),
       '-i', 'pipe:0',
       '-i', bgmWav,
-      '-filter_complex', '[1:a]volume=0.85[aout]',
+      ...(hasVoice ? ['-i', voiceWav] : []),
+      '-filter_complex',
+      hasVoice
+        ? '[2:a]apad,highpass=f=80,dynaudnorm=f=150:g=7,volume=1.55[v];[1:a]volume=0.22[m];[v][m]amix=inputs=2:duration=shortest:normalize=0[aout]'
+        : '[1:a]volume=0.85[aout]',
       '-map', '0:v',
       '-map', '[aout]',
       '-c:v', 'libx264',
@@ -589,7 +614,8 @@ async function tryRenderThreeJs3DMp4(
       '-t', totalDur.toFixed(3),
       '-movflags', '+faststart',
       finalOutPath,
-    ]);
+    ];
+    const ff = spawn(ffmpeg, ffArgs);
 
     let ffStderr = '';
     ff.stderr?.on('data', (c) => {
@@ -645,6 +671,7 @@ async function tryRenderThreeJs3DMp4(
   } finally {
     await driver.close();
     if (fs.existsSync(bgmWav)) fs.unlinkSync(bgmWav);
+    if (fs.existsSync(voiceWav)) fs.unlinkSync(voiceWav);
   }
 }
 

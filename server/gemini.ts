@@ -166,6 +166,7 @@ export async function deconstructTrend(
     'NEVER copy copyrighted characters, melodies, lyrics, or channel names like Cocomelon, JJ, Baby Shark, or ChuChu.',
     'EVERY video must explore a completely unique, exciting concept — never recycle a previous story or setting.',
     '',
+    `Assigned Content Archetype: ${conceptSeed.archetype_label} — ${conceptSeed.archetype_notes}`,
     `Assigned Fresh Storybook World: ${conceptSeed.world}`,
     `Assigned Fresh Learning / Play Angle: ${conceptSeed.learning_angle}`,
     `Assigned Fresh Visual Mood: ${conceptSeed.visual_mood}`,
@@ -258,11 +259,12 @@ export async function generateKidsScript(
     `Write a 100% ORIGINAL, EXCITING ${language} YouTube Kids Short script (total 22 to 36 seconds, 4 to 5 scenes, each scene 4 to 8 seconds) built specifically for fresh per-scene Google Flow 9:16 animation.`,
     '',
     `Format: ${brief.target_format}`,
+    `Viral Kids Archetype: ${conceptSeed.archetype_label} — ${conceptSeed.archetype_notes}`,
     `Age Group: ${ageGroup}`,
     `Unique Storybook World (set EVERY scene in a distinct spot inside this world): ${conceptSeed.world}`,
     `Fresh Learning / Play Angle: ${conceptSeed.learning_angle}`,
     `Fresh Visual Mood & Lighting: ${conceptSeed.visual_mood}`,
-    `Featured Lead Cast Rotation: ${conceptSeed.lead_character_id} and ${conceptSeed.secondary_character_id}`,
+    `Featured Lead Cast Rotation (DO NOT reuse recent cast—invent fresh character personalities matching the archetype!): ${conceptSeed.lead_character_id} and ${conceptSeed.secondary_character_id}`,
     `0-3s Hook Pattern: ${brief.hook_pattern_0_3s}`,
     `Learning / Moral Goal: ${brief.core_educational_theme}`,
     `Tone: ${brief.emotional_tone}`,
@@ -274,8 +276,10 @@ export async function generateKidsScript(
     '',
     avoidBlock,
     '',
-    'Strict Uniqueness & Visual Rules:',
+    'Strict Uniqueness, Human Rhyme & Visual Rules:',
     '- 100% original characters, fresh rhyme/story twist, and playful surprise moment so kids want to rewatch.',
+    '- RHYME & SINGING LYRICS (CRITICAL): Every scene narration_or_lyric MUST be 2 to 4 short, bouncy, singable rhyming lines separated by newline (\\n) with clear end-rhymes (AABB or ABCB, 4-7 syllables per line, 10-16 words max per scene). Write in warm, natural everyday human language with contractions (let\'s, we\'re, it\'s, you\'re) and joyful musical cues (la-la-la!, yay!, wheee!, clap, clap!). NEVER write stiff storybook prose or robotic AI words like "embark", "discover", "vibrant", "delightful", "enchanted", "marvelous", "journey", or "let us observe".',
+    '- Example good lyric: "One, two, three, look up high!\\nRed balloons go floating by!\\nWave hello and jump up too,\\nYay, they\'re dancing just for you!"',
     '- NEVER recycle static cached images or repeat the same camera angle/background across scenes.',
     '- Every single scene must have a distinct fresh_visual_focus (new prop, new action, new camera angle, new location detail inside the world).',
     '- Every scene visual_prompt MUST specify 9:16 vertical framing, unique environment details, lighting mood, dynamic camera motion, and NO text overlays baked into visuals.',
@@ -547,43 +551,122 @@ export async function generateTrendingSeo(
   );
 }
 
+function ensureWavBase64(b64Data: string, mimeType?: string): { audioBase64: string; mimeType: string } {
+  const raw = Buffer.from(b64Data, 'base64');
+  if (raw.subarray(0, 4).toString('ascii') === 'RIFF') {
+    return { audioBase64: b64Data, mimeType: mimeType || 'audio/wav' };
+  }
+  const sampleRate = 24000;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + raw.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(raw.length, 40);
+  return {
+    audioBase64: Buffer.concat([header, raw]).toString('base64'),
+    mimeType: 'audio/wav',
+  };
+}
+
+export function formatRhymePerformanceText(script: KidsScript): string {
+  const sceneLines = script.scenes
+    .map((s) => String(s.narration_or_lyric ?? '').trim())
+    .filter(Boolean);
+  const joined = sceneLines.length > 0 ? sceneLines.join('\n') : String(script.full_narration_text ?? '').trim();
+  return joined
+    .replace(/\s*\|\s*/g, '\n')
+    .replace(/([.!?])\s+(?=[A-Z])/g, '$1\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function getRhymeVoiceDirectorPrompt(format: ContentFormat): string {
+  if (format === 'bedtime_lullaby') {
+    return 'Sing-speak these bedtime rhyme lines in a soft, gentle, loving human parent voice with a slow, swaying musical lullaby melody and warm pauses between lines—never like flat reading';
+  }
+  if (format === 'interactive_quiz') {
+    return 'Perform these playful rhyme lines like a warm, excited human preschool friend playing a singing game—bouncy musical rhythm, happy pitch lifts on questions and cheers, natural human warmth, never stiff or robotic reading';
+  }
+  return 'Sing-song and chant these nursery rhyme lines in a bright, warm, joyful human voice with a bouncy musical beat, playful pitch lifts on the rhyming words at the end of each line, and crisp rhythmic pauses between lines—sound like a real person singing a rhyme to a happy toddler, never like reading prose';
+}
+
 export async function generateVoicePreviewWav(script: KidsScript): Promise<{
   audioBase64: string;
   mimeType: string;
 }> {
   const audioAi = getBetaAiClient();
-  const interaction = await audioAi.interactions.create({
-    model: 'gemini-3.8-flash-lite-tts',
-    input: [
-      {
-        type: 'text',
-        text: script.full_narration_text,
-        annotations: [
+  const formattedText = formatRhymePerformanceText(script);
+  const directorPrompt = getRhymeVoiceDirectorPrompt(script.content_format);
+  const voiceName = script.content_format === 'bedtime_lullaby' ? 'Zephyr' : 'Kore';
+
+  for (const model of ['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts']) {
+    try {
+      const response = await audioAi.models.generateContent({
+        model,
+        contents: `${directorPrompt}:\n\n${formattedText}`,
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName },
+            },
+          },
+        },
+      });
+      const parts = response.candidates?.[0]?.content?.parts ?? [];
+      const inline = parts.find((p) => p.inlineData?.data)?.inlineData;
+      if (inline?.data) {
+        return ensureWavBase64(inline.data, inline.mimeType);
+      }
+    } catch {
+      // Fall through to next TTS model or Interactions API
+    }
+  }
+
+  for (const model of ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts']) {
+    try {
+      const interaction = await audioAi.interactions.create({
+        model,
+        input: [
           {
-            type: 'speech_metadata',
-            style:
-              'Warm, cheerful, playful preschool kids storyteller with clear, rhythmic pronunciation',
+            type: 'text',
+            text: formattedText,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: directorPrompt,
+              },
+            ],
           },
         ],
-      },
-    ],
-    response_format: { type: 'audio' },
-    generation_config: {
-      speech_config: [
-        {
-          language: 'en-US',
-          voice: 'Kore',
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'en-US',
+              voice: voiceName,
+            },
+          ],
         },
-      ],
-    },
-  });
+      });
 
-  const audio = interaction.output_audio;
-  if (!audio?.data) {
-    throw new Error('TTS narration model returned no audio payload.');
+      const audio = interaction.output_audio;
+      if (audio?.data) {
+        return ensureWavBase64(audio.data, audio.mime_type);
+      }
+    } catch {
+      // Try next fallback model
+    }
   }
-  return {
-    audioBase64: audio.data,
-    mimeType: audio.mime_type || 'audio/wav',
-  };
+
+  throw new Error('TTS narration model returned no audio payload.');
 }

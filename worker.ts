@@ -23,6 +23,7 @@ import type {
 import {
   evaluateConceptUniqueness,
   STORYBOOK_WORLDS,
+  VIRAL_ARCHETYPES,
 } from './server/uniqueness.ts';
 import {
   hasDirtyPublicText,
@@ -2645,6 +2646,20 @@ async function produceJobD1(
       ? requestedFormat
       : VALID_FORMATS[existingJobs.length % VALID_FORMATS.length];
 
+  const recentWorlds = new Set(existingJobs.slice(0, 12).map((j) => (j.script?.unique_world ?? '').toLowerCase()).filter(Boolean));
+  const recentChars = new Set(existingJobs.slice(0, 4).flatMap((j) => (j.script?.scenes ?? []).flatMap((s) => s.character_ids ?? [])));
+  const formatArchetypes = requestedFormat
+    ? VIRAL_ARCHETYPES.filter((a) => a.preferred_format === requestedFormat)
+    : VIRAL_ARCHETYPES;
+  const freshArchPool = (formatArchetypes.length > 0 ? formatArchetypes : VIRAL_ARCHETYPES).filter(
+    (a) => !a.sample_characters.some((c) => recentChars.has(c)),
+  );
+  const archPool = freshArchPool.length > 0 ? freshArchPool : (formatArchetypes.length > 0 ? formatArchetypes : VIRAL_ARCHETYPES);
+  const assignedArchetype = archPool[existingJobs.length % archPool.length];
+  const unusedWorlds = STORYBOOK_WORLDS.filter((w) => !recentWorlds.has(w.toLowerCase()));
+  const assignedWorld = (unusedWorlds.length > 0 ? unusedWorlds : STORYBOOK_WORLDS)[existingJobs.length % (unusedWorlds.length > 0 ? unusedWorlds.length : STORYBOOK_WORLDS.length)];
+  const assignedCast = assignedArchetype.sample_characters.join(', ');
+
   // Distinct verified model chains per task so one model never gets overloaded
   const briefModels = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.8-flash'];
   const scriptModels = [
@@ -2673,8 +2688,9 @@ async function produceJobD1(
     [
       `Carefully analyze this real scraped YouTube trending video and extract why viewers click and watch it: [${candDetailsBlock}].`,
       liveTrendSummary ? `Other live scraped YouTube trends right now: ${liveTrendSummary}.` : '',
-      recentTitles.length > 0 ? `Avoid repeating recent produced videos: ${recentTitles.join(' | ')}.` : '',
-      `Do NOT invent unrelated generic topics: ground both the brief AND your 2 our_ideas directly in the real theme, song/rhyme/story structure, characters/creatures, pacing, and hook discovered in this scraped YouTube video! Score scraped_relevance_score (0-100) for how well this scraped video's core visual clip + theme fits today's audience, and craft 2 copyright-safe original KikiMooTv adaptations in our_ideas inspired directly by its analyzed hook and trend keywords (with varied musical styles and multi-character voices). Give each idea trend_relevance_score (0-100), matched_trend_keywords, world_setting, visual_style, characters, learning_angle, and hook_line.`,
+      recentTitles.length > 0 ? `Avoid repeating recent produced videos (MUST use a completely different character, rhyme, and world): ${recentTitles.join(' | ')}.` : '',
+      `Fresh Archetype Rotation for this video: [${assignedArchetype.label}] — ${assignedArchetype.style_notes}. Fresh World: ${assignedWorld}. Fresh Unique Cast (avoid repeating Pip/Milo/Sunny if used recently): ${assignedCast}.`,
+      `Ground the brief in the scraped video's pacing/hook, and craft 2 copyright-safe original adaptations in our_ideas—one closely inspired by the scraped video and one fresh twist using the assigned ${assignedArchetype.label} archetype and ${assignedCast} cast! Give each idea trend_relevance_score (0-100), matched_trend_keywords, world_setting, visual_style, characters, learning_angle, and hook_line.`,
     ]
       .filter(Boolean)
       .join(' '),
@@ -2862,10 +2878,20 @@ async function produceJobD1(
       ? ' Structure as an exciting Interactive Quiz with clear Guess the Sound/Color/Animal questions, countdown pause cues ("3, 2, 1!"), and joyful answer reveals!'
       : '';
 
+  const rhymeStyleRules = [
+    `ARCHETYPE STYLE: ${assignedArchetype.label} (${assignedArchetype.style_notes}).`,
+    `USE UNIQUE CHARACTERS: ${assignedCast} (set character_ids per scene to the specific speaking character, e.g. ${assignedArchetype.sample_characters.map((c) => `["${c}"]`).join(' or ')}, NOT always the same generic cast!).`,
+    'RHYME & HUMAN LANGUAGE RULES (CRITICAL):',
+    'For musical rhymes/songs, every scene narration_or_lyric MUST be 2 to 4 short, bouncy, singable rhyming lines separated by newline (\\n) with clear end-rhymes (AABB or ABCB, 4-7 syllables per line, 8-14 words max per scene).',
+    'For comedic skits or action counting (e.g. talking food, manners oopsie, playground slide), use ultra-punchy, expressive human character reactions & rhythmic chants (e.g. "1, 2, 3, 4, 5! Ready, steady, GO!", "Yummy! Oh no!", "Hey, I\'m cool Carrot!").',
+    'Write in warm, natural everyday human language with contractions (let\'s, we\'re, it\'s, you\'re, don\'t) and joyful song sounds (la-la-la!, yay!, wheee!, clap, clap!) so it sounds like real humans—NEVER like stiff reading prose.',
+    'FORBIDDEN AI prose words: embark, discover, vibrant, delightful, enchanted, marvelous, journey, explore, whimsical, observe.',
+  ].join(' ');
+
   const chosenPrompt =
     winnerSource === 'scraped_yt_trend'
-      ? `Create a fresh 5-scene 24s playful rhyming kids voiceover script (${fmt}, strictly between 20 and 30 seconds total) inspired by the theme of "${cand.title}" (${cand.description.slice(0, 240)}). Include varied expressive voice roles across character_ids (e.g. ["toddler_kid"], ["friendly_helper"], ["playful_singer"]) so multiple voices bring the rhyme and dialogue to life.${quizGuidance} Hook: ${brief.hook_pattern_0_3s}. Theme: ${brief.core_educational_theme}. IMPORTANT: For title_working, hook_line, moral_or_learning_goal, narration_or_lyric, and caption_text, use clean KikiMooTv kids wording ONLY — NEVER mention any other YouTube channel name, @handle, trademarked brand (such as CoComelon, Pinkfong, ChuChu, Baby Shark, NuNu, LuLu), or words like "Remix", "Cut Clip", "Transformative", or "Commentary".`
-      : `Write a 5-scene 24s viral KikiMooTv Short script (${fmt}, strictly between 20 and 30 seconds total) faithfully inspired by the analyzed scraped YouTube video "${cand.title}" (${cand.description.slice(0, 220)}) using adaptation: "${bestIdea.title}". Setting/World: ${bestIdea.world_setting}. Visual Style: ${bestIdea.visual_style}. Cast/Characters: ${bestIdea.characters}. Hook: ${bestIdea.hook_line}. Learning/Story Angle: ${bestIdea.learning_angle}. Matched trend signals: ${trendComparison.matched_trend_keywords.join(', ')}. Avoid recent titles: ${recentTitles.slice(0, 6).join('; ')}.${quizGuidance} Keep the scene actions, rhyme rhythm, and visual style closely aligned with the analyzed YouTube trend, with varied character_ids voice roles across scenes (mix ["toddler_kid"], ["friendly_helper"], ["playful_singer"]), upbeat music_prompt for music accompaniment, and richly detailed 3D CGI visual_prompt per scene (zero text in image). IMPORTANT: Never mention any third-party channel names, @handles, trademarked brands, or words like "Remix" in title_working, hook_line, moral_or_learning_goal, narration_or_lyric, or caption_text.`;
+      ? `Create a fresh 5-scene 24s playful rhyming kids song/voiceover script (${fmt}, strictly between 20 and 30 seconds total) inspired by the theme of "${cand.title}" (${cand.description.slice(0, 240)}). Include varied expressive voice roles across character_ids (e.g. ["toddler_kid"], ["friendly_helper"], ["playful_singer"]) so multiple voices bring the rhyme and dialogue to life.${quizGuidance} ${rhymeStyleRules} Hook: ${brief.hook_pattern_0_3s}. Theme: ${brief.core_educational_theme}. IMPORTANT: For title_working, hook_line, moral_or_learning_goal, narration_or_lyric, and caption_text, use clean KikiMooTv kids wording ONLY — NEVER mention any other YouTube channel name, @handle, trademarked brand (such as CoComelon, Pinkfong, ChuChu, Baby Shark, NuNu, LuLu), or words like "Remix", "Cut Clip", "Transformative", or "Commentary".`
+      : `Write a 5-scene 24s viral KikiMooTv Short script (${fmt}, strictly between 20 and 30 seconds total) faithfully inspired by the analyzed scraped YouTube video "${cand.title}" (${cand.description.slice(0, 220)}) using adaptation: "${bestIdea.title}". Setting/World: ${bestIdea.world_setting}. Visual Style: ${bestIdea.visual_style}. Cast/Characters: ${bestIdea.characters}. Hook: ${bestIdea.hook_line}. Learning/Story Angle: ${bestIdea.learning_angle}. Matched trend signals: ${trendComparison.matched_trend_keywords.join(', ')}. Avoid recent titles: ${recentTitles.slice(0, 6).join('; ')}.${quizGuidance} ${rhymeStyleRules} Keep the scene actions, rhyme rhythm, and visual style closely aligned with the analyzed YouTube trend, with varied character_ids voice roles across scenes (mix ["toddler_kid"], ["friendly_helper"], ["playful_singer"]), upbeat music_prompt for music accompaniment, and richly detailed 3D CGI visual_prompt per scene (zero text in image). IMPORTANT: Never mention any third-party channel names, @handles, trademarked brands, or words like "Remix" in title_working, hook_line, moral_or_learning_goal, narration_or_lyric, or caption_text.`;
 
   const scriptData = await callGeminiJson<Record<string, unknown>>(
     env.DB,
@@ -4502,15 +4528,28 @@ export default {
       const job = JSON.parse(row.payload_json) as ProductionJob;
       if (action === 'audio') {
         const apiKey = env.GEMINI_API_KEY?.trim() || '';
-        const spoken =
+        const rawSpoken =
+          job.script?.scenes.map((s) => s.narration_or_lyric.trim()).filter(Boolean).join('\n') ||
           job.script?.full_narration_text ||
-          job.script?.scenes.map((s) => s.narration_or_lyric).join(' ') ||
           job.source_title;
+        const spoken = rawSpoken
+          .replace(/\s*\|\s*/g, '\n')
+          .replace(/([.!?])\s+(?=[A-Z])/g, '$1\n')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim();
         if (!apiKey) {
           return jsonResponse({ error: 'Set GEMINI_API_KEY secret in Cloudflare to synthesize Gemini TTS audio.' }, 400);
         }
+        const fmt = job.script?.content_format ?? 'nursery_rhyme';
+        const rhymeDirectorPrompt =
+          fmt === 'bedtime_lullaby'
+            ? 'Sing-speak these bedtime rhyme lines in a soft, gentle, loving human parent voice with a slow swaying musical lullaby melody and warm pauses between lines—never like flat reading'
+            : fmt === 'interactive_quiz'
+              ? 'Perform these playful rhyme lines like a warm, excited human kids-show friend playing a singing game—bouncy musical rhythm, happy pitch lifts on questions and cheers, natural human warmth, never stiff reading'
+              : 'Sing-song and chant these nursery rhyme lines in a bright, warm, joyful human voice with a bouncy musical beat, playful pitch lifts on the rhyming words at the end of each line, and crisp rhythmic pauses between lines—sound like a real person singing a rhyme to a happy toddler, never like reading a book';
         const voices = ['Puck', 'Kore', 'Zephyr'];
-        const chosenVoice = voices[jobId.charCodeAt(jobId.length - 1) % voices.length];
+        const chosenVoice =
+          fmt === 'bedtime_lullaby' ? 'Zephyr' : voices[jobId.charCodeAt(jobId.length - 1) % voices.length];
         const wrapWav = (raw: Uint8Array): string => {
           const isRiff = raw.length >= 4 && raw[0] === 82 && raw[1] === 73 && raw[2] === 70 && raw[3] === 70;
           let wavBytes = raw;
@@ -4550,44 +4589,7 @@ export default {
           return bytes;
         };
 
-        for (const model of ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts']) {
-          try {
-            const ir = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-              body: JSON.stringify({
-                model,
-                input: [
-                  {
-                    type: 'text',
-                    text: spoken,
-                    annotations: [
-                      {
-                        type: 'speech_metadata',
-                        style: 'Warm, cheerful, melodic preschool children storyteller reciting playfully with expressive intonation',
-                      },
-                    ],
-                  },
-                ],
-                response_format: { type: 'audio' },
-                generation_config: { speech_config: [{ language: 'en-US', voice: chosenVoice }] },
-                store: false,
-              }),
-            });
-            if (ir.ok) {
-              const idata = (await ir.json()) as { output_audio?: { data?: string } };
-              if (idata.output_audio?.data) {
-                return jsonResponse({
-                  audioBase64: wrapWav(decodeB64(idata.output_audio.data)),
-                  mimeType: 'audio/wav',
-                  voice: chosenVoice,
-                  model,
-                });
-              }
-            }
-          } catch {
-            // fallback to generateContent
-          }
+        for (const model of ['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts', 'gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']) {
           try {
             const gr = await fetch(
               `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
@@ -4595,7 +4597,7 @@ export default {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
                 body: JSON.stringify({
-                  contents: [{ role: 'user', parts: [{ text: `Read joyfully like a warm kids TV storyteller: ${spoken}` }] }],
+                  contents: [{ role: 'user', parts: [{ text: `${rhymeDirectorPrompt}:\n\n${spoken}` }] }],
                   generationConfig: {
                     responseModalities: ['AUDIO'],
                     speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: chosenVoice } } },
@@ -4611,6 +4613,43 @@ export default {
               if (part?.inlineData?.data) {
                 return jsonResponse({
                   audioBase64: wrapWav(decodeB64(part.inlineData.data)),
+                  mimeType: 'audio/wav',
+                  voice: chosenVoice,
+                  model,
+                });
+              }
+            }
+          } catch {
+            // fallback to interactions endpoint
+          }
+          try {
+            const ir = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+              body: JSON.stringify({
+                model,
+                input: [
+                  {
+                    type: 'text',
+                    text: spoken,
+                    annotations: [
+                      {
+                        type: 'speech_metadata',
+                        style: rhymeDirectorPrompt,
+                      },
+                    ],
+                  },
+                ],
+                response_format: { type: 'audio' },
+                generation_config: { speech_config: [{ language: 'en-US', voice: chosenVoice }] },
+                store: false,
+              }),
+            });
+            if (ir.ok) {
+              const idata = (await ir.json()) as { output_audio?: { data?: string } };
+              if (idata.output_audio?.data) {
+                return jsonResponse({
+                  audioBase64: wrapWav(decodeB64(idata.output_audio.data)),
                   mimeType: 'audio/wav',
                   voice: chosenVoice,
                   model,

@@ -27,6 +27,9 @@ const ACE_MUSIC_SPACE = (process.env.ACE_MUSIC_SPACE || 'ACE-Music/ACE-Music-V1-
 const DIFFRHYTHM_SPACE = (process.env.DIFFRHYTHM_SPACE || 'ASLP-lab/DiffRhythm2').trim();
 const QWEN_TTS_SPACE = (process.env.QWEN_TTS_SPACE || 'Qwen/Qwen3-TTS').trim();
 const CHATTERBOX_SPACE = (process.env.CHATTERBOX_SPACE || 'ResembleAI/chatterbox').trim();
+const FLUX_IMAGE_SPACE = (process.env.FLUX_IMAGE_SPACE || 'black-forest-labs/FLUX.1-schnell').trim();
+const WAN_VIDEO_SPACE = (process.env.WAN_VIDEO_SPACE || 'MultimodalArt/wan2-1-fast').trim();
+const LTX_VIDEO_SPACE = (process.env.LTX_VIDEO_SPACE || 'Lightricks/LTX-Video-Distilled').trim();
 const FPS = 30;
 
 if (!WORKER_URL || !CRON_TOKEN) {
@@ -82,11 +85,42 @@ function selectHfProfileForProject(project) {
   return HF_STYLE_PROFILES.fast_rhyme_quiz;
 }
 
+function resolveSystemBin(cmd) {
+  if (process.platform !== 'win32') return cmd;
+  const localApp = process.env.LOCALAPPDATA || '';
+  const appData = process.env.APPDATA || '';
+  const candidates = [];
+  if (cmd === 'ffmpeg' || cmd === 'ffprobe') {
+    if (localApp) {
+      candidates.push(path.join(localApp, 'Microsoft', 'WinGet', 'Links', `${cmd}.exe`));
+    }
+    if (cmd === 'ffmpeg' && appData) {
+      const ffDir = path.join(appData, 'Python', 'Python314', 'site-packages', 'imageio_ffmpeg', 'binaries');
+      if (fs.existsSync(ffDir)) {
+        const exe = fs.readdirSync(ffDir).find((f) => f.startsWith('ffmpeg') && f.endsWith('.exe'));
+        if (exe) candidates.push(path.join(ffDir, exe));
+      }
+    }
+  } else if (appData) {
+    candidates.push(path.join(appData, 'Python', 'Python314', 'Scripts', `${cmd}.exe`));
+  }
+  candidates.push(`C:\\Python314\\Scripts\\${cmd}.exe`);
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return cmd;
+}
+
+const BIN_FFMPEG = resolveSystemBin('ffmpeg');
+const BIN_FFPROBE = resolveSystemBin('ffprobe');
+const BIN_EDGETTS = resolveSystemBin('edge-tts');
+const BIN_YTDLP = resolveSystemBin('yt-dlp');
+
 const TTS_MODELS = [
+  'gemini-2.5-flash-preview-tts',
   'gemini-2.5-pro-preview-tts',
   'gemini-3.8-flash-tts',
   'gemini-3.8-flash-lite-tts',
-  'gemini-2.5-flash-preview-tts',
 ];
 
 const NURSERY_MELODIES = {
@@ -386,7 +420,7 @@ async function extractAudioToWav(rawResult, outWavPath, maxSec = 35) {
     }
     if (!fs.existsSync(tmpRaw) || fs.statSync(tmpRaw).size < 1000) return false;
     await execFileAsync(
-      'ffmpeg',
+      BIN_FFMPEG,
       ['-y', '-i', tmpRaw, '-t', maxSec.toFixed(3), '-ar', '24000', '-ac', '1', outWavPath],
       { timeout: 30_000 },
     );
@@ -396,12 +430,14 @@ async function extractAudioToWav(rawResult, outWavPath, maxSec = 35) {
   }
 }
 
-async function resolveGradioEndpoint(client, preferRegex) {
+async function resolveGradioEndpoint(client, preferRegex, excludeRegex = null) {
   try {
     const api = await client.view_api();
     const entries = Object.entries(api?.named_endpoints || {});
     if (entries.length === 0) return null;
-    const hit = entries.find(([name]) => preferRegex.test(name)) || entries[0];
+    const eligible = excludeRegex ? entries.filter(([name]) => !excludeRegex.test(name)) : entries;
+    const pool = eligible.length > 0 ? eligible : entries;
+    const hit = pool.find(([name]) => preferRegex.test(name)) || pool[0];
     return { name: hit[0], params: hit[1]?.parameters || [] };
   } catch {
     return null;
@@ -412,65 +448,151 @@ function buildGradioArgsFromSchema(params, valueMap) {
   if (!Array.isArray(params) || params.length === 0) return valueMap.fallback || {};
   const payload = {};
   for (const p of params) {
-    const label = `${p.parameter_name || ''} ${p.label || ''}`.toLowerCase();
+    const pName = String(p.parameter_name || '');
+    const label = `${pName} ${p.label || ''}`.toLowerCase();
     const defVal = p.parameter_has_default ? p.parameter_default : undefined;
-    if (/lyric/.test(label)) {
-      payload[p.parameter_name] = valueMap.lyrics ?? defVal ?? '';
-    } else if (/instruct|style|tag|genre|description|mood/.test(label)) {
-      payload[p.parameter_name] = valueMap.style ?? defVal ?? '';
-    } else if (/text|prompt|script|sentence|input/.test(label)) {
-      payload[p.parameter_name] = valueMap.text ?? defVal ?? '';
-    } else if (/duration|length|second|time/.test(label) && /number|int|float|slider/i.test(String(p.type || p.component || ''))) {
-      payload[p.parameter_name] = Math.round(valueMap.durationSec ?? 24);
+    const isFileOrAudioRef = /audio_prompt|ref_audio|input_image|input_video|cover/.test(label);
+    if (isFileOrAudioRef) {
+      if (defVal !== undefined) payload[pName] = defVal;
+      continue;
+    }
+    if (/^(lrc|lyrics)$|\blyric/.test(label)) {
+      payload[pName] = valueMap.lyrics ?? defVal ?? '';
+    } else if (/voice_description|instruct|caption|style|tag|genre|mood/.test(label)) {
+      payload[pName] = valueMap.style ?? defVal ?? '';
+    } else if (/text_prompt|text_input|target_text|^(text|prompt)$/.test(pName.toLowerCase()) || (/text|prompt|script|sentence/.test(label) && !/negative/.test(label))) {
+      payload[pName] = valueMap.text ?? defVal ?? '';
+    } else if (/duration|length|second/.test(label) && /number|int|float|slider/i.test(String(p.type || p.component || ''))) {
+      payload[pName] = Math.round(valueMap.durationSec ?? 24);
     } else if (/lang/.test(label)) {
-      payload[p.parameter_name] = valueMap.language ?? defVal ?? 'English';
+      payload[pName] = valueMap.language ?? defVal ?? 'English';
     } else if (/exaggerat|emotion/.test(label) && typeof defVal === 'number') {
-      payload[p.parameter_name] = valueMap.exaggeration ?? 0.65;
-    } else if (/speaker|voice/.test(label) && defVal !== undefined) {
-      payload[p.parameter_name] = defVal;
+      payload[pName] = valueMap.exaggeration ?? 0.78;
     } else if (defVal !== undefined) {
-      payload[p.parameter_name] = defVal;
+      payload[pName] = defVal;
     }
   }
   return payload;
+}
+
+function formatRhymeLyricsForSong(verses, timestamped = false) {
+  const lines = (verses || [])
+    .flatMap((v) =>
+      String(v.spokenText || v.lyric || '')
+        .trim()
+        .replace(/\s*\|\s*/g, '\n')
+        .replace(/([.!?])\s+(?=[A-Z])/g, '$1\n')
+        .split('\n'),
+    )
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return timestamped ? '[00:00.00]La la la, let\'s sing and play!' : '[verse]\nLa la la, let\'s sing and play!';
+  if (timestamped) {
+    return lines.map((line, i) => {
+      const sec = i * 2.5;
+      const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+      const ss = (sec % 60).toFixed(2).padStart(5, '0');
+      return `[${mm}:${ss}]${line}`;
+    }).join('\n');
+  }
+  const mid = Math.max(1, Math.floor(lines.length / 2));
+  const versePart = lines.slice(0, mid).join('\n');
+  const chorusPart = lines.slice(mid).join('\n');
+  return chorusPart ? `[verse]\n${versePart}\n\n[chorus]\n${chorusPart}` : `[verse]\n${versePart}`;
+}
+
+async function downloadGradioMediaItem(rawResult, destPath) {
+  const flat = Array.isArray(rawResult?.data) ? rawResult.data : [rawResult];
+  let item = null;
+  for (const entry of flat) {
+    if (!entry) continue;
+    if (entry instanceof Uint8Array || Buffer.isBuffer(entry)) {
+      fs.writeFileSync(destPath, Buffer.from(entry));
+      return fs.existsSync(destPath) && fs.statSync(destPath).size > 1000;
+    }
+    if (typeof entry === 'string' && /^https?:\/\//i.test(entry)) {
+      item = { url: entry };
+      break;
+    }
+    if (typeof entry === 'object' && (entry.url || entry.path || entry.video?.url)) {
+      item = entry.video ? entry.video : entry;
+      break;
+    }
+  }
+  if (!item) return false;
+  if (item.url && /^https?:\/\//i.test(item.url)) {
+    const headers = HF_TOKEN && item.url.includes('.hf.space') ? { Authorization: `Bearer ${HF_TOKEN}` } : {};
+    const r = await fetch(item.url, { headers, signal: AbortSignal.timeout(40_000) });
+    if (!r.ok) return false;
+    fs.writeFileSync(destPath, Buffer.from(await r.arrayBuffer()));
+  } else if (item.path && fs.existsSync(item.path)) {
+    fs.copyFileSync(item.path, destPath);
+  } else {
+    return false;
+  }
+  return fs.existsSync(destPath) && fs.statSync(destPath).size > 1000;
 }
 
 async function synthesizeViaGradioSongSpace(bgmWavPath, durationSec, project) {
   if (!ENABLE_HF_SPACES) return { ok: false, engine: 'disabled' };
   const isLullaby = project.contentFormat === 'bedtime_lullaby';
   const stylePrompt = isLullaby
-    ? `soft gentle kids bedtime lullaby, warm sung female vocals, music box, acoustic guitar, calm ${project.tempoBpm || 88} bpm, nursery rhyme`
-    : `cheerful kids nursery rhyme song, bright joyful sung vocals, ukulele, xylophone, hand claps, bouncy ${project.tempoBpm || 118} bpm, cocomelon style, major key`;
-  const formattedLyrics = project.verses
-    .map((v) => String(v.spokenText || v.lyric || '').trim())
-    .filter(Boolean)
-    .join('\n');
+    ? `soft warm human female singer, gentle bedtime nursery rhyme lullaby, clear English singing vocals, music box, acoustic guitar, calm ${project.tempoBpm || 88} bpm`
+    : `bright cheerful human singer, catchy kids nursery rhyme song, clear playful English singing vocals, ukulele, marimba, xylophone, hand claps, bouncy ${project.tempoBpm || 118} bpm, major key`;
+  const aceLyrics = formatRhymeLyricsForSong(project.verses, false);
+  const diffLrc = formatRhymeLyricsForSong(project.verses, true);
 
   const spaces = [
-    { id: ACE_MUSIC_SPACE, label: 'ace_music_v1_flash' },
-    { id: DIFFRHYTHM_SPACE, label: 'diffrhythm2' },
+    { id: ACE_MUSIC_SPACE, label: 'ace_music_v1_flash', epName: '/compose' },
+    { id: DIFFRHYTHM_SPACE, label: 'diffrhythm2', epName: '/infer_music' },
   ].filter((s) => s.id && !DEAD_MODELS.has(`space:${s.id}`));
 
   for (const sp of spaces) {
     const client = await connectGradioSpace(sp.id, 20_000);
     if (!client) continue;
     try {
-      const ep = await resolveGradioEndpoint(client, /gen|song|music|rhythm|predict|infer|create|run/i);
-      if (!ep) {
-        console.warn(`[${project.id}] HF Space ${sp.id} exposed no readable named endpoint.`);
-        DEAD_MODELS.add(`space:${sp.id}`);
-        continue;
+      const dur = Math.min(30, Math.max(20, Math.round(durationSec)));
+      let payload;
+      let epName = sp.epName;
+      if (sp.label === 'ace_music_v1_flash') {
+        payload = {
+          caption: stylePrompt,
+          lyrics: aceLyrics,
+          seconds: dur,
+          seed: Math.abs(project.seedHash || 42) % 100000,
+          score: 0.75,
+          cover: 0,
+        };
+      } else if (sp.label === 'diffrhythm2') {
+        payload = {
+          lrc: diffLrc,
+          audio_prompt: null,
+          text_prompt: stylePrompt,
+          seed: Math.abs(project.seedHash || 42) % 100000,
+          randomize_seed: true,
+          steps: 16,
+          cfg_strength: 4.0,
+          file_type: 'wav',
+          odeint_method: 'euler',
+        };
+      } else {
+        const ep = await resolveGradioEndpoint(client, /compose|infer_music|gen|song|music|predict/i);
+        if (!ep) {
+          DEAD_MODELS.add(`space:${sp.id}`);
+          continue;
+        }
+        epName = ep.name;
+        payload = buildGradioArgsFromSchema(ep.params, {
+          text: stylePrompt,
+          style: stylePrompt,
+          lyrics: aceLyrics,
+          durationSec: dur,
+          fallback: { caption: stylePrompt, lyrics: aceLyrics },
+        });
       }
-      const payload = buildGradioArgsFromSchema(ep.params, {
-        text: stylePrompt,
-        style: stylePrompt,
-        lyrics: formattedLyrics,
-        durationSec: Math.min(30, Math.max(20, durationSec)),
-        fallback: { prompt: stylePrompt, lyrics: formattedLyrics },
-      });
-      console.log(`[${project.id}] Generating sung nursery track via HF ZeroGPU Space ${sp.id} (${ep.name})...`);
+      console.log(`[${project.id}] Generating sung nursery track via HF ZeroGPU Space ${sp.id} (${epName})...`);
       const res = await Promise.race([
-        client.predict(ep.name, payload),
+        client.predict(epName, payload),
         new Promise((_, rej) => setTimeout(() => rej(new Error('Space song timeout (120s)')), 120_000)),
       ]);
       const ok = await extractAudioToWav(res, bgmWavPath, Math.min(32, Math.max(20, durationSec)));
@@ -499,20 +621,47 @@ async function synthesizeViaGradioTtsSpace(spoken, outWavPath, styleHint, seedHi
     const client = await connectGradioSpace(sp.id, 18_000);
     if (!client) continue;
     try {
-      const ep = await resolveGradioEndpoint(client, /gen|tts|synth|design|custom|predict|speak|voice/i);
-      if (!ep) {
-        DEAD_MODELS.add(`space:${sp.id}`);
-        continue;
+      let epName;
+      let payload;
+      if (sp.label === 'qwen3_tts') {
+        epName = '/generate_voice_design';
+        payload = {
+          text: spoken,
+          language: 'English',
+          voice_description: styleHint,
+        };
+      } else if (sp.label === 'chatterbox') {
+        epName = '/generate_tts_audio';
+        payload = {
+          text_input: spoken.slice(0, 290),
+          audio_prompt_path_input: null,
+          exaggeration_input: seedHint % 2 === 0 ? 0.8 : 0.72,
+          temperature_input: 0.8,
+          seed_num_input: 0,
+          cfgw_input: 0.5,
+          vad_trim_input: false,
+        };
+      } else {
+        const ep = await resolveGradioEndpoint(
+          client,
+          /voice_design|custom_voice|tts_audio|gen|tts|synth|speak/i,
+          /clone|ref|upload/i,
+        );
+        if (!ep) {
+          DEAD_MODELS.add(`space:${sp.id}`);
+          continue;
+        }
+        epName = ep.name;
+        payload = buildGradioArgsFromSchema(ep.params, {
+          text: spoken,
+          style: styleHint,
+          language: 'English',
+          exaggeration: 0.78,
+          fallback: { text: spoken },
+        });
       }
-      const payload = buildGradioArgsFromSchema(ep.params, {
-        text: spoken,
-        style: styleHint,
-        language: 'English',
-        exaggeration: seedHint % 2 === 0 ? 0.68 : 0.58,
-        fallback: { text: spoken },
-      });
       const res = await Promise.race([
-        client.predict(ep.name, payload),
+        client.predict(epName, payload),
         new Promise((_, rej) => setTimeout(() => rej(new Error('Space TTS timeout (45s)')), 45_000)),
       ]);
       const ok = await extractAudioToWav(res, outWavPath, 16);
@@ -530,11 +679,11 @@ async function synthesizeViaGradioTtsSpace(spoken, outWavPath, styleHint, seedHi
 
 async function synthesizeLyriaOrInstrumental(bgmWavPath, durationSec, project, includeVocals = false) {
   if (!GEMINI_KEY || DEAD_MODELS.has('lyria_all')) return false;
-  const lyricsSnippet = project.verses.map((v) => v.spokenText).join(' ').slice(0, 320);
+  const formattedSongLyrics = formatRhymeLyricsForSong(project.verses).slice(0, 420);
   const musicPrompt = includeVocals
-    ? `Joyful melodic kids nursery rhyme song WITH cheerful sung vocals, ${project.tempoBpm || 118} BPM, acoustic ukulele, xylophone, playful claps, bright major key matching "${project.title}". Sing these fun lines clearly: ${lyricsSnippet}`
+    ? `Joyful, natural human kids nursery rhyme song WITH warm, clear sung English vocals, ${project.tempoBpm || 118} BPM, acoustic ukulele, marimba, xylophone, playful hand claps, bright major key matching "${project.title}". Sing these rhyming lines clearly with bouncy nursery melody:\n${formattedSongLyrics}`
     : `Joyful colorful preschool nursery rhyme music bed, ${project.tempoBpm || 116} BPM, wooden marimba, glockenspiel, bright ukulele strum, soft shaker groove, warm upright bass matching "${project.title}", no vocals, instrumental only.`;
-  for (const model of ['lyria-3.5', 'lyria-3-clip-preview']) {
+  for (const model of ['lyria-4', 'lyria-3.5', 'lyria-3-clip-preview']) {
     if (DEAD_MODELS.has(model)) continue;
     try {
       const r = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
@@ -564,7 +713,7 @@ async function synthesizeLyriaOrInstrumental(bgmWavPath, durationSec, project, i
       const tmpRaw = bgmWavPath.replace(/\.wav$/i, '.lyria.bin');
       fs.writeFileSync(tmpRaw, Buffer.from(b64, 'base64'));
       await execFileAsync(
-        'ffmpeg',
+        BIN_FFMPEG,
         ['-y', '-stream_loop', '-1', '-i', tmpRaw, '-t', durationSec.toFixed(3), '-ar', '24000', '-ac', '1', bgmWavPath],
         { timeout: 30_000 },
       );
@@ -782,18 +931,36 @@ function markModelDeadIfPermanent(model, statusOrMsg) {
 }
 
 const EDGE_VOICE_POOL = [
-  { voice: 'en-US-AnaNeural', rate: '+8%', pitch: '+8Hz' },
-  { voice: 'en-GB-MaisieNeural', rate: '+6%', pitch: '+7Hz' },
-  { voice: 'en-US-JennyNeural', rate: '+7%', pitch: '+6Hz' },
-  { voice: 'en-AU-NatashaNeural', rate: '+6%', pitch: '+6Hz' },
-  { voice: 'en-CA-ClaraNeural', rate: '+5%', pitch: '+5Hz' },
-  { voice: 'en-US-AriaNeural', rate: '+7%', pitch: '+7Hz' },
-  { voice: 'en-GB-LibbyNeural', rate: '+6%', pitch: '+6Hz' },
-  { voice: 'en-US-SteffanNeural', rate: '+4%', pitch: '+2Hz' },
+  { voice: 'en-US-AnaNeural', rate: '+3%', pitch: '+4Hz' },
+  { voice: 'en-GB-MaisieNeural', rate: '+2%', pitch: '+4Hz' },
+  { voice: 'en-US-JennyNeural', rate: '+3%', pitch: '+3Hz' },
+  { voice: 'en-AU-NatashaNeural', rate: '+2%', pitch: '+3Hz' },
+  { voice: 'en-CA-ClaraNeural', rate: '+2%', pitch: '+3Hz' },
+  { voice: 'en-US-AriaNeural', rate: '+3%', pitch: '+4Hz' },
+  { voice: 'en-GB-LibbyNeural', rate: '+2%', pitch: '+4Hz' },
+  { voice: 'en-US-SteffanNeural', rate: '+1%', pitch: '+1Hz' },
 ];
 
+function formatTextForRhymeCadence(spoken) {
+  return String(spoken || '')
+    .trim()
+    .replace(/\s*\|\s*/g, '\n')
+    .replace(/([.!?])\s+(?=[A-Z])/g, '$1\n')
+    .replace(/,\s+/g, ', ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function formatTextForEdgeRhyme(spoken) {
+  return formatTextForRhymeCadence(spoken)
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(' ... ');
+}
+
 async function generateSceneVoice(text, voiceName, outWavPath, characterIds = [], seedHint = 0, contentFormat = 'nursery_rhyme') {
-  const spoken = String(text || '').trim();
+  const spoken = formatTextForRhymeCadence(text);
   if (!spoken) return { ok: false, engine: 'none' };
 
   const roleText = (characterIds || []).join(' ').toLowerCase();
@@ -801,22 +968,32 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
   const isRhyme = contentFormat === 'nursery_rhyme';
   let preferredGeminiVoice = voiceName || 'Kore';
   let voiceStylePrompt = isLullaby
-    ? 'Soft, warm, soothing bedtime lullaby singer humming and singing gently with slow musical melody'
-    : isRhyme
-      ? 'Joyful, bouncy, SING-SONG children nursery rhyme performer singing enthusiastically with upbeat musical rhythm'
-      : 'Lively, expressive, animated kids TV host speaking with playful pitch swings and excitement';
+    ? 'Sing-speak these bedtime rhyme lines in a soft, gentle, loving human parent voice with a slow swaying musical lullaby melody and warm pauses between lines—never like flat reading'
+    : /carrot|cucumber|spinach|mango|food|fruit|veggie/.test(roleText)
+      ? 'Playful, cheeky, high-energy animated cartoon character voice with funny human comedic swagger and punchy rhythm—never dry narration'
+      : /bear|teddy|barnaby/.test(roleText)
+        ? 'Cute, bouncy, slightly goofy plush teddy bear character voice with warm toddler cartoon charm'
+        : /elephant|hathi|monkey|dino|frog/.test(roleText)
+          ? 'Bubbly, expressive cartoon animal kid voice chanting playfully in a rhythmic sing-song loop—never flat reading'
+          : isRhyme
+            ? 'Sing-song and chant these nursery rhyme lines in a bright, warm, joyful human voice with a bouncy musical beat, playful pitch lifts on the rhyming words at the end of each line, and crisp rhythmic pauses between lines—sound like a real person singing a rhyme to a happy toddler, never like reading a book'
+            : 'Perform these playful rhyme lines like a warm, friendly human kids-show host playing a singing game—natural conversational warmth, bouncy musical rhythm on rhymes, happy pitch jumps, never stiff or robotic reading';
 
   const basePick = EDGE_VOICE_POOL[Math.abs(seedHint) % EDGE_VOICE_POOL.length];
   let edgeProfile = isLullaby
-    ? { voice: basePick.voice, rate: '-8%', pitch: '-2Hz' }
-    : /helper|officer|parent|teacher|mom|dad/.test(roleText)
-      ? { voice: 'en-US-AriaNeural', rate: '+4%', pitch: '+3Hz' }
-      : /singer|star|sunny|quiz|chorus/.test(roleText)
-        ? { voice: EDGE_VOICE_POOL[Math.abs(seedHint + 2) % EDGE_VOICE_POOL.length].voice, rate: '+9%', pitch: '+8Hz' }
-        : basePick;
+    ? { voice: basePick.voice, rate: '-7%', pitch: '-2Hz' }
+    : /carrot|spinach|bear|teddy|dino/.test(roleText)
+      ? { voice: 'en-US-SteffanNeural', rate: '+4%', pitch: '+3Hz' }
+      : /helper|officer|parent|teacher|mom|dad/.test(roleText)
+        ? { voice: 'en-US-AriaNeural', rate: '+2%', pitch: '+3Hz' }
+        : /singer|star|sunny|quiz|chorus/.test(roleText)
+          ? { voice: EDGE_VOICE_POOL[Math.abs(seedHint + 2) % EDGE_VOICE_POOL.length].voice, rate: '+4%', pitch: '+5Hz' }
+          : basePick;
 
   if (GEMINI_KEY && !DEAD_MODELS.has('gemini_tts_all')) {
-    const ttsCandidates = rotateModels(TTS_MODELS, seedHint).filter((m) => !DEAD_MODELS.has(m)).slice(0, 2);
+    const primary25 = rotateModels(['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts'], seedHint);
+    const extraModels = TTS_MODELS.filter((m) => !primary25.includes(m));
+    const ttsCandidates = [...primary25, ...extraModels].filter((m) => !DEAD_MODELS.has(m));
     for (const model of ttsCandidates) {
       try {
         const r = await fetch(
@@ -825,13 +1002,13 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
             body: JSON.stringify({
-              contents: [{ role: 'user', parts: [{ text: `${voiceStylePrompt}: ${spoken}` }] }],
+              contents: [{ role: 'user', parts: [{ text: `${voiceStylePrompt}:\n\n${spoken}` }] }],
               generationConfig: {
                 responseModalities: ['AUDIO'],
                 speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: preferredGeminiVoice } } },
               },
             }),
-            signal: AbortSignal.timeout(12_000),
+            signal: AbortSignal.timeout(15_000),
           },
         );
         if (r.ok) {
@@ -866,14 +1043,15 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
 
   // Neural multi-voice fallback via Microsoft Edge TTS
   const mp3Tmp = outWavPath.replace(/\.wav$/i, '.mp3');
+  const edgeText = formatTextForEdgeRhyme(spoken);
   try {
     await execFileAsync(
-      'edge-tts',
-      ['--voice', edgeProfile.voice, `--rate=${edgeProfile.rate}`, `--pitch=${edgeProfile.pitch}`, '--text', spoken, '--write-media', mp3Tmp],
+      BIN_EDGETTS,
+      ['--voice', edgeProfile.voice, `--rate=${edgeProfile.rate}`, `--pitch=${edgeProfile.pitch}`, '--text', edgeText, '--write-media', mp3Tmp],
       { timeout: 30_000 },
     );
     if (fs.existsSync(mp3Tmp)) {
-      await execFileAsync('ffmpeg', ['-y', '-i', mp3Tmp, '-ar', '24000', '-ac', '1', outWavPath], { timeout: 30_000 });
+      await execFileAsync(BIN_FFMPEG, ['-y', '-i', mp3Tmp, '-ar', '24000', '-ac', '1', outWavPath], { timeout: 30_000 });
       fs.unlinkSync(mp3Tmp);
       return { ok: fs.existsSync(outWavPath), engine: `edge:${edgeProfile.voice}` };
     }
@@ -887,7 +1065,7 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
 async function probeDurationSec(filePath, fallback = 4.5) {
   try {
     const { stdout } = await execFileAsync(
-      'ffprobe',
+      BIN_FFPROBE,
       ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
       { timeout: 10_000 },
     );
@@ -1013,10 +1191,106 @@ async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx 
       }
     }
   }
+  if (ENABLE_HF_SPACES && FLUX_IMAGE_SPACE && !DEAD_MODELS.has(`space:${FLUX_IMAGE_SPACE}`)) {
+    const client = await connectGradioSpace(FLUX_IMAGE_SPACE, 18_000);
+    if (client) {
+      try {
+        console.log(`[${project.id}] Generating Pixar-3D keyframe ${sceneIdx + 1} via ZeroGPU ${FLUX_IMAGE_SPACE}...`);
+        const res = await Promise.race([
+          client.predict('/infer', {
+            prompt: fullPrompt,
+            seed: Math.abs(seedHint) % 2147483647,
+            randomize_seed: true,
+            width: 720,
+            height: 1280,
+            num_inference_steps: 4,
+          }),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('FLUX Space timeout (60s)')), 60_000)),
+        ]);
+        if (await downloadGradioMediaItem(res, outPath)) {
+          return true;
+        }
+      } catch (err) {
+        const msg = err?.message || String(err);
+        console.warn(`ZeroGPU FLUX keyframe skipped: ${msg.slice(0, 140)}`);
+        DEAD_MODELS.add(`space:${FLUX_IMAGE_SPACE}`);
+      }
+    }
+  }
+
+  return false;
+}
+
+async function generateSceneSpaceVideo(verse, project, keyframePath, outMp4Path, sceneIdx = 0) {
+  if (!ENABLE_HF_SPACES) return false;
+  const motionPrompt = `Smooth lively Pixar 3D CGI animation, ${verse.visualPrompt || verse.lyric}, expressive blinking eyes, happy mouth movement, cute bouncing gestures, bright warm daylight`;
+  if (keyframePath && fs.existsSync(keyframePath) && WAN_VIDEO_SPACE && !DEAD_MODELS.has(`space:${WAN_VIDEO_SPACE}`)) {
+    const client = await connectGradioSpace(WAN_VIDEO_SPACE, 18_000);
+    if (client) {
+      try {
+        console.log(`[${project.id}] Animating scene ${sceneIdx + 1} via ZeroGPU ${WAN_VIDEO_SPACE}...`);
+        const imgBuf = fs.readFileSync(keyframePath);
+        const res = await Promise.race([
+          client.predict('/generate_video', {
+            input_image: new Blob([imgBuf], { type: 'image/png' }),
+            prompt: motionPrompt,
+            height: 896,
+            width: 512,
+            duration_seconds: 3,
+            guidance_scale: 1,
+            steps: 4,
+            seed: 42,
+            randomize_seed: true,
+          }),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('Wan2.1 Space timeout (90s)')), 90_000)),
+        ]);
+        if (await downloadGradioMediaItem(res, outMp4Path)) {
+          return WAN_VIDEO_SPACE;
+        }
+      } catch (err) {
+        console.warn(`ZeroGPU Wan2.1 skipped: ${(err?.message || String(err)).slice(0, 130)}`);
+        DEAD_MODELS.add(`space:${WAN_VIDEO_SPACE}`);
+      }
+    }
+  }
+  if (keyframePath && fs.existsSync(keyframePath) && LTX_VIDEO_SPACE && !DEAD_MODELS.has(`space:${LTX_VIDEO_SPACE}`)) {
+    const client = await connectGradioSpace(LTX_VIDEO_SPACE, 18_000);
+    if (client) {
+      try {
+        console.log(`[${project.id}] Animating scene ${sceneIdx + 1} via ZeroGPU ${LTX_VIDEO_SPACE}...`);
+        const imgBuf = fs.readFileSync(keyframePath);
+        const res = await Promise.race([
+          client.predict('/image_to_video', {
+            prompt: motionPrompt,
+            input_image_filepath: new Blob([imgBuf], { type: 'image/png' }),
+            height_ui: 896,
+            width_ui: 512,
+            mode: 'image-to-video',
+            duration_ui: 3,
+            ui_frames_to_use: 9,
+            seed_ui: 42,
+            randomize_seed: true,
+            ui_guidance_scale: 1,
+            improve_texture_flag: true,
+          }),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('LTX Space timeout (90s)')), 90_000)),
+        ]);
+        if (await downloadGradioMediaItem(res, outMp4Path)) {
+          return LTX_VIDEO_SPACE;
+        }
+      } catch (err) {
+        console.warn(`ZeroGPU LTX skipped: ${(err?.message || String(err)).slice(0, 130)}`);
+        DEAD_MODELS.add(`space:${LTX_VIDEO_SPACE}`);
+      }
+    }
+  }
   return false;
 }
 
 async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hfState, sceneIdx = 0) {
+  if (process.env.ENABLE_HF_INFERENCE !== 'true') {
+    return generateSceneSpaceVideo(verse, project, keyframePath, outMp4Path, sceneIdx);
+  }
   if (!HF_TOKEN || hfState.exhausted || DEAD_MODELS.has('hf_vid_all') || Date.now() > hfState.deadlineMs) return false;
   const hf = await getHfClient();
   if (!hf) return false;
@@ -1127,13 +1401,13 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
         const baseVf = `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=${FPS}`;
         try {
           await execFileAsync(
-            'ffmpeg',
+            BIN_FFMPEG,
             ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', `${baseVf},${captionVf}`, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '22', segPath],
             { timeout: 90_000 },
           );
         } catch {
           await execFileAsync(
-            'ffmpeg',
+            BIN_FFMPEG,
             ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', baseVf, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '23', segPath],
             { timeout: 90_000 },
           );
@@ -1144,13 +1418,13 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
         const baseVf = `scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='min(zoom+0.0012,1.14)':x='${panExpr}':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=${FPS}`;
         try {
           await execFileAsync(
-            'ffmpeg',
+            BIN_FFMPEG,
             ['-y', '-i', pngPath, '-vf', `${baseVf},${captionVf}`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '22', '-t', v.actualDur.toFixed(3), segPath],
             { timeout: 90_000 },
           );
         } catch {
           await execFileAsync(
-            'ffmpeg',
+            BIN_FFMPEG,
             ['-y', '-i', pngPath, '-vf', baseVf, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '23', '-t', v.actualDur.toFixed(3), segPath],
             { timeout: 90_000 },
           );
@@ -1169,9 +1443,9 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
   const videoOnly = path.join(outDir, `${project.id}_aiv.mp4`);
   const finalMp4 = path.join(outDir, `${project.id}_ai.mp4`);
   fs.writeFileSync(listTxt, segList.join('\n'));
-  await execFileAsync('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', listTxt, '-c', 'copy', videoOnly], { timeout: 60_000 });
+  await execFileAsync(BIN_FFMPEG, ['-y', '-f', 'concat', '-safe', '0', '-i', listTxt, '-c', 'copy', videoOnly], { timeout: 60_000 });
   await execFileAsync(
-    'ffmpeg',
+    BIN_FFMPEG,
     [
       '-y', '-i', videoOnly, '-i', voiceFullWav, '-i', bgmWav,
       '-filter_complex', '[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
@@ -1183,7 +1457,7 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
   if (fs.existsSync(finalMp4) && fs.statSync(finalMp4).size > 11.5 * 1024 * 1024) {
     const compact = path.join(outDir, `${project.id}_ai_compact.mp4`);
     await execFileAsync(
-      'ffmpeg',
+      BIN_FFMPEG,
       ['-y', '-i', finalMp4, '-c:v', 'libx264', '-preset', 'fast', '-crf', '27', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', compact],
       { timeout: 60_000 },
     );
@@ -1230,7 +1504,13 @@ function startStaticDistServer(distDir) {
 async function prepareSyncedAudio(project, outDir) {
   const voiceFullWav = path.join(outDir, `${project.id}_voice_full.wav`);
   const bgmWav = path.join(outDir, `${project.id}_bgm.wav`);
-  const wantsSong = project.contentFormat === 'nursery_rhyme' || project.contentFormat === 'bedtime_lullaby';
+  const lyricBlob = `${project.title || ''} ${project.verses.map((v) => `${v.spokenText} ${(v.characterIds || []).join(' ')}`).join(' ')}`.toLowerCase();
+  const isDialogueComedySkit = /\b(carrot|cucumber|spinach|mango|litter|trash|bin|sorry|skit)\b/.test(lyricBlob) && !/\b(lullaby|sing along|melody)\b/.test(lyricBlob);
+  const wantsSong =
+    !isDialogueComedySkit &&
+    (project.contentFormat === 'nursery_rhyme' ||
+      project.contentFormat === 'bedtime_lullaby' ||
+      (project.contentFormat === 'moral_story' && /\b(song|rhyme|sing|wash|clean|brush|lullaby)\b/.test(lyricBlob)));
 
   // For rhymes & lullabies, try REAL sung melody generation FIRST (Gemini Lyria -> ACE-Music-V1-Flash -> DiffRhythm2)
   // so we skip robotic speech TTS completely when a real sung track succeeds!
@@ -1290,7 +1570,7 @@ async function prepareSyncedAudio(project, outDir) {
 
     if (hasVoice) {
       await execFileAsync(
-        'ffmpeg',
+        BIN_FFMPEG,
         ['-y', '-i', rawWav, '-af', `apad=whole_dur=${dur.toFixed(3)}`, '-ar', '24000', '-ac', '1', '-t', dur.toFixed(3), padWav],
         { timeout: 30_000 },
       );
@@ -1306,7 +1586,7 @@ async function prepareSyncedAudio(project, outDir) {
   const concatTxt = path.join(outDir, `${project.id}_voice_list.txt`);
   fs.writeFileSync(concatTxt, paddedList.join('\n'));
   await execFileAsync(
-    'ffmpeg',
+    BIN_FFMPEG,
     ['-y', '-f', 'concat', '-safe', '0', '-i', concatTxt, '-c:a', 'pcm_s16le', voiceFullWav],
     { timeout: 30_000 },
   );
@@ -1329,7 +1609,7 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
   const loadInfo = await page.evaluate((proj) => window.__KIKIMOOTV_STAGE__.loadProject(proj), project);
   console.log(`Loaded Three.js 3D Stage [${project.worldTheme}/${project.timeOfDay}] Cast: ${loadInfo.characters.join(', ')}`);
 
-  const ff = spawn('ffmpeg', [
+  const ff = spawn(BIN_FFMPEG, [
     '-y',
     '-f', 'image2pipe',
     '-vcodec', 'mjpeg',
@@ -1421,7 +1701,7 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
   if (fs.existsSync(finalMp4) && fs.statSync(finalMp4).size > 11.5 * 1024 * 1024) {
     const compact = path.join(outDir, `${project.id}_3d_compact.mp4`);
     await execFileAsync(
-      'ffmpeg',
+      BIN_FFMPEG,
       ['-y', '-i', finalMp4, '-c:v', 'libx264', '-preset', 'fast', '-crf', '27', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', compact],
       { timeout: 60_000 },
     );
@@ -1439,7 +1719,7 @@ async function renderJobImageFallback(project, audioBundle, outDir) {
     const v = verseTimings[i];
     const segPath = path.join(outDir, `${project.id}_fbseg_${i}.mp4`);
     await execFileAsync(
-      'ffmpeg',
+      BIN_FFMPEG,
       ['-y', '-f', 'lavfi', '-i', `color=c=${bgPalette[i % bgPalette.length]}:s=1080x1920:r=${FPS}:d=${v.actualDur.toFixed(3)}`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', segPath],
       { timeout: 60_000 },
     );
@@ -1450,9 +1730,9 @@ async function renderJobImageFallback(project, audioBundle, outDir) {
   const videoOnly = path.join(outDir, `${project.id}_fbv.mp4`);
   const finalMp4 = path.join(outDir, `${project.id}_fb.mp4`);
   fs.writeFileSync(listTxt, segList.join('\n'));
-  await execFileAsync('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', listTxt, '-c', 'copy', videoOnly], { timeout: 60_000 });
+  await execFileAsync(BIN_FFMPEG, ['-y', '-f', 'concat', '-safe', '0', '-i', listTxt, '-c', 'copy', videoOnly], { timeout: 60_000 });
   await execFileAsync(
-    'ffmpeg',
+    BIN_FFMPEG,
     [
       '-y', '-i', videoOnly, '-i', voiceFullWav, '-i', bgmWav,
       '-filter_complex', '[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
@@ -1478,18 +1758,22 @@ async function renderJobSafeClipCut(job, outDir) {
   let downloaded = false;
   let lastDlErr = '';
   for (const ytUrl of ytUrls) {
-    for (const clientArg of ['youtube:player_client=ios,android', 'youtube:player_client=mweb,web']) {
+    for (const clientArg of ['youtube:player_client=tv,web', 'youtube:player_client=ios,android']) {
       try {
         await execFileAsync(
-          'yt-dlp',
+          BIN_YTDLP,
           [
             '--no-playlist',
             '--force-ipv4',
             '--geo-bypass',
+            '--js-runtimes',
+            'node',
+            '--remote-components',
+            'ejs:github',
             '--extractor-args',
             clientArg,
             '-f',
-            'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b',
+            'bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*+ba/b',
             '--merge-output-format',
             'mp4',
             '-o',
@@ -1518,7 +1802,7 @@ async function renderJobSafeClipCut(job, outDir) {
 
   // Crop directly to YouTube Shorts 9:16 1080x1920 (center 84% watermark-free crop) and KEEP the clip's own audio directly!
   await execFileAsync(
-    'ffmpeg',
+    BIN_FFMPEG,
     [
       '-y',
       ...(rawDur < clipDur ? ['-stream_loop', '-1'] : []),
@@ -1546,7 +1830,7 @@ async function renderJobSafeClipCut(job, outDir) {
   if (fs.existsSync(outMp4) && fs.statSync(outMp4).size > 11.5 * 1024 * 1024) {
     const compact = path.join(outDir, `${job.job_id}_clip_compact.mp4`);
     await execFileAsync(
-      'ffmpeg',
+      BIN_FFMPEG,
       [
         '-y',
         '-i', outMp4,
@@ -1625,8 +1909,8 @@ async function processSingleJobInWorker(job, commonHeaders) {
       const project = mapJobToStageProject(job);
       const audioBundle = await prepareSyncedAudio(project, outDir);
 
-      // Only invoke HF Inference Providers when explicitly opted in (free HF tier moved FLUX/T2V to paid credit providers)
-      if (process.env.ENABLE_HF_INFERENCE === 'true') {
+      // Run Pixar-3D / AI Diffusion when paid HF Inference is opted in OR free ZeroGPU Spaces / Gemini Image are enabled!
+      if (process.env.ENABLE_HF_INFERENCE === 'true' || ENABLE_HF_SPACES || GEMINI_KEY) {
         const aiRes = await renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState).catch((err) => {
           console.warn(`[${job.job_id}] AI diffusion/Pixar step fallback:`, err?.message || err);
           return null;

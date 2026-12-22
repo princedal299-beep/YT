@@ -1,7 +1,101 @@
 import crypto from 'node:crypto';
 import type { KidsScript, ProductionJob } from './types.ts';
 
+export interface ViralArchetypeSpec {
+  id: string;
+  label: string;
+  style_notes: string;
+  sample_characters: string[];
+  preferred_format: 'nursery_rhyme' | 'moral_story' | 'interactive_quiz' | 'bedtime_lullaby';
+}
+
+export const VIRAL_ARCHETYPES: ViralArchetypeSpec[] = [
+  {
+    id: 'talking_food_comedy',
+    label: 'Talking 3D Food & Veggie Comedy',
+    style_notes:
+      'Photorealistic Pixar-3D talking fruits/veggies with expressive faces, sunglasses/props, and funny first-person rhyming lines + healthy tip for kids.',
+    sample_characters: ['cool_carrot', 'spa_cucumber', 'spinach_hero', 'giggling_mango'],
+    preferred_format: 'interactive_quiz',
+  },
+  {
+    id: 'good_habits_song',
+    label: 'Good Habits Melodic Kids Song',
+    style_notes:
+      'Warm Pixar-3D child doing everyday healthy habits (washing water bottle, brushing teeth, soapy handwash, tidying toys) with true sing-along AABB nursery rhyme lyrics.',
+    sample_characters: ['maya_girl', 'leo_boy'],
+    preferred_format: 'nursery_rhyme',
+  },
+  {
+    id: 'playground_counting',
+    label: '3D Playground Action & Counting Chant',
+    style_notes:
+      'Energetic 3D toddler climbing rainbow slide, hopping puddles, or bouncing on trampoline—sparse punchy 1-2-3-4-5 counting chant + Ready, steady, GO!',
+    sample_characters: ['leo_boy', 'maya_girl', 'hoppy_frog'],
+    preferred_format: 'nursery_rhyme',
+  },
+  {
+    id: 'manners_slapstick',
+    label: 'Cute Manners & Rescue Micro-Skit',
+    style_notes:
+      'Playful 3D plush animal (bear/bunny) makes a funny oopsie (drops wrapper/spills blocks) and a helpful kid teaches kindness cleanly with short 2-5 word character reactions.',
+    sample_characters: ['barnaby_bear', 'leo_boy'],
+    preferred_format: 'moral_story',
+  },
+  {
+    id: 'animal_loop_comedy',
+    label: 'Funny Animal Slapstick & Catchphrase Loop',
+    style_notes:
+      'Cute 3D animal in quirky gear (baby elephant in headphones spilling juice, cheeky monkey juggling bananas) with a catchy rhythmic loop rhyme.',
+    sample_characters: ['milo_elephant', 'bongo_monkey', 'rex_dino'],
+    preferred_format: 'nursery_rhyme',
+  },
+  {
+    id: 'vehicle_rescue_rhyme',
+    label: 'Friendly Vehicle & Town Helper Rhyme',
+    style_notes:
+      'Smiling 3D fire truck, yellow school bus, or steam train helping friends around a sunny pastel town with bouncy rhythmic chorus.',
+    sample_characters: ['sunny_bus', 'toot_train', 'leo_boy'],
+    preferred_format: 'nursery_rhyme',
+  },
+  {
+    id: 'dino_safari_discovery',
+    label: 'Baby Dino & Jungle Color/Size Rhyme',
+    style_notes:
+      'Cute baby dinosaur and jungle buddies learning bright colors, big vs small, or animal sounds with energetic rhyme pairs.',
+    sample_characters: ['rex_dino', 'bongo_monkey'],
+    preferred_format: 'interactive_quiz',
+  },
+  {
+    id: 'ocean_bubble_song',
+    label: 'Underwater Coral & Bubble Song',
+    style_notes:
+      'Glowing underwater reef with a friendly submarine, baby whale, and singing seashells counting colorful bubbles.',
+    sample_characters: ['coral_sub', 'milo_elephant'],
+    preferred_format: 'nursery_rhyme',
+  },
+  {
+    id: 'guess_sound_quiz',
+    label: 'Guess-the-Sound & Color Interactive Quiz',
+    style_notes:
+      'Playful 3-2-1 countdown guessing game where kids guess mystery animal sounds, fruits, or shapes before the big cheerful reveal.',
+    sample_characters: ['bleep_robot', 'clover_bunny'],
+    preferred_format: 'interactive_quiz',
+  },
+  {
+    id: 'starlight_lullaby',
+    label: 'Cozy Bedtime & Moonbeam Lullaby',
+    style_notes:
+      'Gentle twilight bedroom or floating cloud cradle where sleepy friends yawn, count glowing stars, and drift off to a soft sung melody.',
+    sample_characters: ['sunny_star', 'pip_panda', 'clover_bunny'],
+    preferred_format: 'bedtime_lullaby',
+  },
+];
+
 export interface FreshConceptSeed {
+  archetype_id: string;
+  archetype_label: string;
+  archetype_notes: string;
   world: string;
   learning_angle: string;
   visual_mood: string;
@@ -23,6 +117,11 @@ export interface UniquenessEvaluation {
 }
 
 export const STORYBOOK_WORLDS: string[] = [
+  'Sunny Kitchen Sink with Shiny Blue Water Bottle & Bubbles',
+  'Colorful Backyard Rainbow Slide & Grassy Playground',
+  'Sunny Town Park with Yellow Toy Car & Recycling Bin',
+  'Warm Wooden Kitchen Table with Talking Sunglasses Carrot & Juice',
+  'Bright Pastel Backyard with Headphones Baby Elephant & Juice Cup',
   'Sunlit Apple Orchard with Wooden Tree Bridges',
   'Fluffy Cloud Bakery Floating Above Pastel Hills',
   'Rainbow Glass Submarine in a Friendly Coral Reef',
@@ -67,7 +166,22 @@ const VISUAL_MOODS: string[] = [
   'Gentle sunlit nursery studio bounce with warm birchwood accents',
 ];
 
-const CHARACTER_IDS = ['pip_panda', 'milo_elephant', 'sunny_star'];
+const CHARACTER_IDS = [
+  'cool_carrot',
+  'spa_cucumber',
+  'spinach_hero',
+  'leo_boy',
+  'maya_girl',
+  'barnaby_bear',
+  'milo_elephant',
+  'rex_dino',
+  'bongo_monkey',
+  'hoppy_frog',
+  'clover_bunny',
+  'bleep_robot',
+  'pip_panda',
+  'sunny_star',
+];
 
 function tokenize(text: string): string[] {
   return (text.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length > 2);
@@ -105,6 +219,19 @@ export function buildFreshConceptSeed(
   const recentMoods = new Set(
     recentJobs.map((j) => j.script?.visual_mood?.toLowerCase()).filter(Boolean),
   );
+  const recentChars = new Set(
+    recentJobs.slice(0, 4).flatMap((j) => (j.script?.scenes ?? []).flatMap((s) => s.character_ids ?? [])),
+  );
+  const recentTextBlob = recentJobs
+    .slice(0, 6)
+    .map((j) => `${j.script?.title_working ?? ''} ${j.script?.unique_world ?? ''}`.toLowerCase())
+    .join(' ');
+
+  const unusedArchetypes = VIRAL_ARCHETYPES.filter(
+    (a) => !recentTextBlob.includes(a.id.replace(/_/g, ' ')) && !a.sample_characters.some((c) => recentChars.has(c)),
+  );
+  const archetypePool = unusedArchetypes.length > 0 ? unusedArchetypes : VIRAL_ARCHETYPES;
+  const archetype = archetypePool[existingJobs.length % archetypePool.length];
 
   const unusedWorlds = STORYBOOK_WORLDS.filter((w) => !recentWorlds.has(w.toLowerCase()));
   const worldPool = unusedWorlds.length > 0 ? unusedWorlds : STORYBOOK_WORLDS;
@@ -118,16 +245,21 @@ export function buildFreshConceptSeed(
   const moodPool = unusedMoods.length > 0 ? unusedMoods : VISUAL_MOODS;
   const visual_mood = moodPool[crypto.randomInt(moodPool.length)];
 
-  const cast = characterIds.length > 0 ? characterIds : CHARACTER_IDS;
-  const leadIdx = existingJobs.length % cast.length;
-  const secondIdx = (leadIdx + 1) % cast.length;
+  const mergedCast = Array.from(new Set([...archetype.sample_characters, ...(characterIds.length > 0 ? characterIds : CHARACTER_IDS), ...CHARACTER_IDS]));
+  const freshCast = mergedCast.filter((id) => !recentChars.has(id));
+  const cast = freshCast.length >= 2 ? freshCast : mergedCast;
+  const lead_character_id = cast[0];
+  const secondary_character_id = cast[1] ?? cast[0];
 
   return {
+    archetype_id: archetype.id,
+    archetype_label: archetype.label,
+    archetype_notes: archetype.style_notes,
     world,
     learning_angle,
     visual_mood,
-    lead_character_id: cast[leadIdx],
-    secondary_character_id: cast[secondIdx],
+    lead_character_id,
+    secondary_character_id,
     forbidden_titles: recentJobs
       .map((j) => j.script?.title_working)
       .filter((t): t is string => Boolean(t))

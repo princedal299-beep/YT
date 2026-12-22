@@ -2370,3 +2370,177 @@ test('3D diversity & CI safeguards: varied worlds/cast across 16 characters, no 
   assert.ok(ciCode.includes('synthesizeViaGradioSongSpace'));
   assert.ok(ciCode.includes('synthesizeViaGradioTtsSpace'));
 });
+
+test('rhyme voice synthesis uses sing-song human prompts and verified Gemini 2.5 TTS priority', async () => {
+  const { call, sqlite } = createMockEnv({ GEMINI_API_KEY: 'gem_rhyme_test' });
+  const login = await call('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@kikimootv.local', password: 'SuperStrongAdminPassword_123!' }),
+  });
+  const { csrf_token: csrf } = await login.json();
+  const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+
+  const jobId = 'job_ab12cd34ef';
+  const nowIso = new Date().toISOString();
+  const jobObj = {
+    job_id: jobId,
+    source_video_id: 'src_rhyme',
+    source_title: 'Bounce Little Star',
+    status: 'ready_to_publish',
+    brief: null,
+    script: {
+      script_id: 'scr_rhyme1',
+      brief_id: 'br_rhyme1',
+      title_working: 'Bounce Little Star',
+      content_format: 'nursery_rhyme',
+      age_group: '2-5',
+      language: 'en',
+      hook_line: 'Look up high!',
+      moral_or_learning_goal: 'Counting stars',
+      music_prompt: 'ukulele and marimba',
+      bpm: 118,
+      total_target_seconds: 24,
+      scenes: [
+        {
+          scene_index: 1,
+          duration_seconds: 6,
+          narration_or_lyric: 'One, two, three — look up high!\nLittle stars go floating by!',
+          caption_text: 'Look up high!',
+          character_ids: ['pip_panda'],
+          camera_motion: 'wide',
+          fresh_visual_focus: 'Starry sky',
+          visual_prompt: '3D panda waving at stars',
+          sfx_cue: null,
+          scene_seed: 123456,
+        },
+      ],
+      full_narration_text: 'One, two, three — look up high! Little stars go floating by!',
+      unique_world: 'Starlight Meadow',
+      learning_angle: 'Counting',
+      visual_mood: 'Warm',
+      concept_fingerprint: 'fp_rhyme_1',
+      created_at: nowIso,
+    },
+    flow_pack_dir: null,
+    flow_renders_received: 1,
+    qa_report: null,
+    publish_metadata: null,
+    youtube_video_id: null,
+    scheduled_publish_at: null,
+    published_at: null,
+    error_message: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+  sqlite
+    .prepare(
+      'INSERT INTO production_jobs (job_id, source_video_id, source_title, status, content_format, payload_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    .run(jobId, 'src_rhyme', 'Bounce Little Star', 'ready_to_publish', 'nursery_rhyme', JSON.stringify(jobObj), nowIso, nowIso);
+
+  const capturedUrls = [];
+  const capturedBodies = [];
+  globalThis.fetch = async (url, init) => {
+    capturedUrls.push(String(url));
+    capturedBodies.push(JSON.parse(String(init?.body || '{}')));
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [{ inlineData: { data: Buffer.from([1, 2, 3, 4]).toString('base64') } }],
+            },
+          },
+        ],
+      }),
+      { status: 200 },
+    );
+  };
+
+  const audioRes = await call(`/api/jobs/${jobId}/audio`, {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrf },
+  });
+  assert.equal(audioRes.status, 200);
+  const payload = await audioRes.json();
+  assert.equal(payload.model, 'gemini-2.5-flash-preview-tts');
+  assert.ok(capturedUrls[0].includes('gemini-2.5-flash-preview-tts:generateContent'));
+  const sentText = String(capturedBodies[0]?.contents?.[0]?.parts?.[0]?.text || '');
+  assert.ok(sentText.toLowerCase().includes('sing-song'), 'expected sing-song rhyme cadence prompt');
+  assert.ok(!sentText.includes('Read joyfully'), 'must not tell TTS to read prose');
+
+  const ciCode = fs.readFileSync('scripts/ci-render-pending.mjs', 'utf8');
+  assert.ok(ciCode.includes('formatRhymeLyricsForSong'));
+  assert.ok(ciCode.includes('formatTextForRhymeCadence'));
+  assert.ok(ciCode.includes('formatTextForEdgeRhyme'));
+  assert.ok(ciCode.includes("'/clone|ref|upload/i'") || ciCode.includes('/clone|ref|upload/i'));
+
+  const geminiCode = fs.readFileSync('server/gemini.ts', 'utf8');
+  assert.ok(geminiCode.includes('RHYME & SINGING LYRICS'));
+  assert.ok(geminiCode.includes('gemini-2.5-flash-preview-tts'));
+
+  const uniqMod = await import('../server/uniqueness.ts');
+  assert.ok(Array.isArray(uniqMod.VIRAL_ARCHETYPES) && uniqMod.VIRAL_ARCHETYPES.length >= 10);
+  const s1 = uniqMod.buildFreshConceptSeed([]);
+  const s2 = uniqMod.buildFreshConceptSeed([
+    {
+      job_id: 'job_seed1',
+      source_video_id: 'v1',
+      source_title: 't1',
+      status: 'ready_to_publish',
+      brief: null,
+      script: {
+        script_id: 's1',
+        brief_id: 'b1',
+        title_working: 'Talking Carrot Sunglasses',
+        content_format: 'nursery_rhyme',
+        age_group: '2-5',
+        language: 'en',
+        hook_line: 'Hey!',
+        moral_or_learning_goal: 'Eat veggies',
+        music_prompt: 'upbeat',
+        bpm: 118,
+        total_target_seconds: 24,
+        scenes: [
+          {
+            scene_index: 1,
+            duration_seconds: 6,
+            narration_or_lyric: 'Cool carrot!',
+            caption_text: 'Cool carrot!',
+            character_ids: [s1.lead_character_id],
+            camera_motion: 'pan',
+            fresh_visual_focus: 'Kitchen',
+            visual_prompt: '3D carrot',
+            sfx_cue: null,
+            scene_seed: 1,
+          },
+        ],
+        full_narration_text: 'Cool carrot!',
+        unique_world: s1.world,
+        learning_angle: s1.learning_angle,
+        visual_mood: s1.visual_mood,
+        concept_fingerprint: 'fp1',
+        created_at: new Date().toISOString(),
+      },
+      flow_pack_dir: null,
+      flow_renders_received: 1,
+      qa_report: null,
+      publish_metadata: null,
+      youtube_video_id: null,
+      scheduled_publish_at: null,
+      published_at: null,
+      error_message: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+  ]);
+  assert.notEqual(s2.lead_character_id, s1.lead_character_id);
+  assert.notEqual(s2.archetype_id, s1.archetype_id);
+
+  assert.ok(ciCode.includes('/compose'));
+  assert.ok(ciCode.includes('/infer_music'));
+  assert.ok(ciCode.includes('/generate_voice_design'));
+  assert.ok(ciCode.includes('/generate_tts_audio'));
+  assert.ok(ciCode.includes('black-forest-labs/FLUX.1-schnell'));
+  assert.ok(ciCode.includes('--js-runtimes'));
+});

@@ -40,18 +40,24 @@ const STRICT_TRADEMARK_BRANDS = [
 function getFfmpegBin(): string {
   const configured = process.env.FFMPEG_PATH?.trim();
   if (configured && configured !== 'ffmpeg') return configured;
-  if (process.platform === 'win32' && process.env.APPDATA) {
-    const binDir = path.join(
-      process.env.APPDATA,
-      'Python',
-      'Python314',
-      'site-packages',
-      'imageio_ffmpeg',
-      'binaries',
-    );
-    if (fs.existsSync(binDir)) {
-      const exe = fs.readdirSync(binDir).find((f) => f.startsWith('ffmpeg') && f.endsWith('.exe'));
-      if (exe) return path.join(binDir, exe);
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      const wingetFfmpeg = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe');
+      if (fs.existsSync(wingetFfmpeg)) return wingetFfmpeg;
+    }
+    if (process.env.APPDATA) {
+      const binDir = path.join(
+        process.env.APPDATA,
+        'Python',
+        'Python314',
+        'site-packages',
+        'imageio_ffmpeg',
+        'binaries',
+      );
+      if (fs.existsSync(binDir)) {
+        const exe = fs.readdirSync(binDir).find((f) => f.startsWith('ffmpeg') && f.endsWith('.exe'));
+        if (exe) return path.join(binDir, exe);
+      }
     }
   }
   return configured || 'ffmpeg';
@@ -457,8 +463,12 @@ export async function executeSafeClipCut(
       getYtdlpBin(),
       [
         '--no-playlist',
+        '--js-runtimes',
+        'node',
+        '--remote-components',
+        'ejs:github',
         '-f',
-        'bv*[height<=1080][ext=mp4]/b[ext=mp4]/b',
+        'bv*[height<=1080][ext=mp4]/bv*+ba/b',
         '--download-sections',
         `*${startSec}-${endSec}`,
         '-o',
