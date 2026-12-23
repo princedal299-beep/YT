@@ -9,6 +9,7 @@ interface ScheduleViewProps {
     jobId?: string,
     options?: { mode?: 'schedule' | 'publish_now'; publish_at?: string },
   ) => void;
+  onScheduleAllReady?: () => void;
   onUploadCustomVideo: (payload: {
     file: File;
     title: string;
@@ -30,6 +31,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   data,
   busyAction,
   onPublishNext,
+  onScheduleAllReady,
   onUploadCustomVideo,
   onTuneAnalytics,
 }) => {
@@ -175,6 +177,19 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                     ? 'Schedule at Selected Time'
                     : `Schedule Next Slot (${readyJobs.length})`}
             </button>
+            {onScheduleAllReady && readyJobs.length > 1 && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={onScheduleAllReady}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap"
+              >
+                <CalendarClock className="w-3.5 h-3.5" />
+                {busyAction === 'schedule_all'
+                  ? 'Scheduling All...'
+                  : `Schedule All Ready (${readyJobs.length})`}
+              </button>
+            )}
           </div>
         </div>
 

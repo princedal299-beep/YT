@@ -56,8 +56,14 @@ async function getYouTubeAccessToken(): Promise<string> {
   };
 
   if (!resp.ok || !payload.access_token) {
+    const isExpiredOrRevoked =
+      payload.error === 'invalid_grant' ||
+      /expired or revoked/i.test(payload.error_description || '');
+    const hint = isExpiredOrRevoked
+      ? ' — Set Google Auth Platform / OAuth consent screen to "In production" (Testing tokens expire every 7 days), generate a new refresh token with youtube.upload scope, and update YOUTUBE_REFRESH_TOKEN.'
+      : '';
     throw new Error(
-      `YouTube OAuth refresh failed (${resp.status}): ${payload.error_description || payload.error || 'unknown error'}`,
+      `YouTube OAuth refresh failed (${resp.status}): ${payload.error_description || payload.error || 'unknown error'}${hint}`,
     );
   }
 

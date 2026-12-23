@@ -317,6 +317,11 @@ async function createApp() {
       return;
     }
     res.type('video/mp4');
+    if (req.query.download === '1') {
+      const rawName = String(req.query.name ?? filename).replace(/[^a-zA-Z0-9._-]+/g, '_');
+      const dlName = rawName.toLowerCase().endsWith('.mp4') ? rawName : `${rawName}.mp4`;
+      res.setHeader('Content-Disposition', `attachment; filename="${dlName}"`);
+    }
     res.sendFile(target);
   });
 
@@ -332,7 +337,14 @@ async function createApp() {
       res.status(404).json({ error: 'Rendered media file not found.' });
       return;
     }
-    res.type(filename.endsWith('.srt') ? 'text/plain; charset=utf-8' : 'video/mp4');
+    const isSrt = filename.endsWith('.srt');
+    res.type(isSrt ? 'text/plain; charset=utf-8' : 'video/mp4');
+    if (req.query.download === '1') {
+      const rawName = String(req.query.name ?? filename).replace(/[^a-zA-Z0-9._-]+/g, '_');
+      const ext = isSrt ? '.srt' : '.mp4';
+      const dlName = rawName.toLowerCase().endsWith(ext) ? rawName : `${rawName}${ext}`;
+      res.setHeader('Content-Disposition', `attachment; filename="${dlName}"`);
+    }
     res.sendFile(target);
   });
 
@@ -1213,6 +1225,32 @@ async function createApp() {
     } catch (err) {
       const code = (err as { statusCode?: number }).statusCode || 500;
       res.status(code).json({ error: err instanceof Error ? err.message : 'Publishing failed.' });
+    }
+  });
+
+  app.post('/api/jobs/schedule-all', async (_req: Request, res: Response) => {
+    try {
+      const state = loadState();
+      const readyIds = state.jobs
+        .filter((j) => j.status === 'ready_to_publish')
+        .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+        .map((j) => j.job_id);
+      let scheduledCount = 0;
+      const skippedErrors: string[] = [];
+      for (const jobId of readyIds) {
+        try {
+          await publishReadyJob(jobId, { mode: 'schedule' });
+          scheduledCount += 1;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Scheduling failed.';
+          skippedErrors.push(`${jobId}: ${msg}`);
+          if ((err as { statusCode?: number }).statusCode === 429 || /quota/i.test(msg)) break;
+        }
+      }
+      res.json({ scheduledCount, requeuedCount: 0, skippedErrors });
+    } catch (err) {
+      const code = (err as { statusCode?: number }).statusCode || 500;
+      res.status(code).json({ error: err instanceof Error ? err.message : 'Bulk scheduling failed.' });
     }
   });
 

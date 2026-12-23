@@ -305,6 +305,16 @@ export function publishNextJob(
   });
 }
 
+export function scheduleAllReadyJobs(): Promise<{
+  scheduledCount: number;
+  requeuedCount: number;
+  skippedErrors: string[];
+}> {
+  return requestJson('/api/jobs/schedule-all', {
+    method: 'POST',
+  });
+}
+
 export async function uploadCustomVideo(
   payload: {
     file: File;
@@ -428,3 +438,34 @@ export function tuneAnalytics(payload: {
     body: JSON.stringify(payload),
   });
 }
+
+export async function downloadMediaFile(url: string, suggestedFilename: string): Promise<void> {
+  const safeName =
+    suggestedFilename.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'video.mp4';
+  const sep = url.includes('?') ? '&' : '?';
+  const dlUrl = `${url}${sep}download=1&name=${encodeURIComponent(safeName)}`;
+  const resp = await fetch(dlUrl, { credentials: 'include' });
+  const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+  if (!resp.ok || ctype.includes('text/html') || ctype.includes('application/json')) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(
+      errText && !ctype.includes('text/html')
+        ? errText.slice(0, 160)
+        : `Download failed (${resp.status}). Please sign in again and retry.`,
+    );
+  }
+  const blob = await resp.blob();
+  const isSrt = safeName.toLowerCase().endsWith('.srt');
+  const typedBlob = isSrt
+    ? new Blob([blob], { type: 'text/plain;charset=utf-8' })
+    : new Blob([blob], { type: 'video/mp4' });
+  const objectUrl = URL.createObjectURL(typedBlob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = safeName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 15_000);
+}
+

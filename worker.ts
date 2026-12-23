@@ -1622,9 +1622,15 @@ async function uploadR2JobToYouTube(
     error_description?: string;
   };
   if (!tokenResp.ok || !tokenData.access_token) {
+    const isExpiredOrRevoked =
+      tokenData.error === 'invalid_grant' ||
+      /expired or revoked/i.test(tokenData.error_description || '');
+    const hint = isExpiredOrRevoked
+      ? ' — Set Google Auth Platform / OAuth consent screen to "In production" (Testing tokens expire every 7 days), generate a new refresh token with youtube.upload scope, and update YOUTUBE_REFRESH_TOKEN in Cloudflare secrets.'
+      : '';
     throw new ApiHttpError(
       502,
-      `YouTube OAuth refresh failed (${tokenResp.status}): ${tokenData.error_description || tokenData.error || 'check client/refresh token'}`,
+      `YouTube OAuth refresh failed (${tokenResp.status}): ${tokenData.error_description || tokenData.error || 'check client/refresh token'}${hint}`,
     );
   }
 
@@ -2466,31 +2472,47 @@ async function computeNextSlotUtcD1(db: D1Database, intervalHours: number): Prom
 async function autoScheduleReadyJobsD1(
   env: Env,
   settings: PipelineRuntimeSettings,
-): Promise<{ scheduledCount: number; skippedErrors: string[] }> {
-  if (settings.human_approval_required) return { scheduledCount: 0, skippedErrors: [] };
+  options?: { forceAll?: boolean },
+): Promise<{ scheduledCount: number; requeuedCount: number; skippedErrors: string[] }> {
+  const forceAll = Boolean(options?.forceAll);
+  if (!forceAll && settings.human_approval_required) {
+    return { scheduledCount: 0, requeuedCount: 0, skippedErrors: [] };
+  }
+  const dryRun = envBool(env.DRY_RUN, false);
   const nowIso = new Date().toISOString();
   const upcomingRow = await env.DB.prepare(
     "SELECT COUNT(*) AS n FROM production_jobs WHERE status = 'scheduled' AND scheduled_publish_at > ?",
   )
     .bind(nowIso)
     .first<{ n: number }>();
-  const targetScheduled = Math.max(2, Math.min(6, settings.videos_per_day || 6));
-  let futureScheduledCount = Number(upcomingRow?.n ?? 0);
+  const targetScheduled = forceAll
+    ? 24
+    : Math.max(2, Math.min(6, settings.videos_per_day || 6));
+  let futureScheduledCount = forceAll ? 0 : Number(upcomingRow?.n ?? 0);
   let scheduledCount = 0;
+  let requeuedCount = 0;
   const skippedErrors: string[] = [];
 
-  if (futureScheduledCount >= targetScheduled) {
-    return { scheduledCount, skippedErrors };
+  if (!forceAll && futureScheduledCount >= targetScheduled) {
+    return { scheduledCount, requeuedCount, skippedErrors };
   }
 
   const readyRows = await env.DB.prepare(
-    "SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY CASE WHEN json_extract(payload_json, '$.rendered_video_path') IS NOT NULL THEN 0 ELSE 1 END, CASE WHEN COALESCE(json_extract(payload_json, '$.error_message'), '') = '' THEN 0 ELSE 1 END, CASE WHEN json_extract(payload_json, '$.render_engine_used') = 'clip_cut_ci' THEN 0 ELSE 1 END, created_at ASC LIMIT 12",
+    "SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY CASE WHEN json_extract(payload_json, '$.rendered_video_path') IS NOT NULL THEN 0 ELSE 1 END, CASE WHEN COALESCE(json_extract(payload_json, '$.error_message'), '') = '' THEN 0 ELSE 1 END, CASE WHEN json_extract(payload_json, '$.render_engine_used') = 'clip_cut_ci' THEN 0 ELSE 1 END, created_at ASC LIMIT 24",
   ).all<{ payload_json: string }>();
 
   for (const row of readyRows.results) {
-    if (futureScheduledCount >= targetScheduled) break;
     const job = JSON.parse(row.payload_json) as ProductionJob;
-    if (!job.rendered_video_path && !envBool(env.DRY_RUN, false)) continue;
+    if (!job.rendered_video_path && !dryRun) {
+      // Self-heal stranded ready_to_publish jobs that have no MP4 yet so CI renders and schedules them.
+      job.status = 'awaiting_flow_render';
+      job.error_message = 'Missing rendered MP4 — re-queued for automatic rendering.';
+      job.updated_at = new Date().toISOString();
+      await saveJobD1(env.DB, job).catch(() => undefined);
+      requeuedCount += 1;
+      continue;
+    }
+    if (futureScheduledCount >= targetScheduled) continue;
     try {
       const slot = await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours);
       await publishOrScheduleJobD1(env, job, settings, slot);
@@ -2511,7 +2533,7 @@ async function autoScheduleReadyJobsD1(
       continue;
     }
   }
-  return { scheduledCount, skippedErrors };
+  return { scheduledCount, requeuedCount, skippedErrors };
 }
 
 async function checkQuotaD1(db: D1Database, dailyLimit: number, units = 1600): Promise<void> {
@@ -4299,6 +4321,15 @@ export default {
       return jsonResponse({ job });
     }
 
+    if (reqPath === '/api/jobs/schedule-all' && request.method === 'POST') {
+      const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+      const result = await autoScheduleReadyJobsD1(env, settings, { forceAll: true });
+      if (result.requeuedCount > 0 && ctx?.waitUntil) {
+        ctx.waitUntil(triggerCiRenderDispatch(env));
+      }
+      return jsonResponse(result);
+    }
+
     if (reqPath.startsWith('/api/media/clip/') && request.method === 'GET') {
       const filename = reqPath.slice('/api/media/clip/'.length);
       const clipIdMatch = filename.match(/^(clip_[a-f0-9]{6,20})\.mp4$/i);
@@ -4339,10 +4370,16 @@ export default {
       if (!mediaObj) return jsonResponse({ error: 'Rendered video not found or pruned' }, 404);
       const respBody: BodyInit =
         mediaObj.body instanceof Uint8Array ? toStrictArrayBuffer(mediaObj.body) : mediaObj.body;
+      const isSrt = filename.endsWith('.srt');
+      const wantDownload = url.searchParams.get('download') === '1';
+      const rawName = (url.searchParams.get('name') || filename).replace(/[^a-zA-Z0-9._-]+/g, '_');
+      const ext = isSrt ? '.srt' : '.mp4';
+      const dlName = rawName.toLowerCase().endsWith(ext) ? rawName : `${rawName}${ext}`;
       return new Response(respBody, {
         headers: {
-          'Content-Type': filename.endsWith('.srt') ? 'text/plain; charset=utf-8' : 'video/mp4',
+          'Content-Type': isSrt ? 'text/plain; charset=utf-8' : 'video/mp4',
           'Content-Length': String(mediaObj.size),
+          ...(wantDownload ? { 'Content-Disposition': `attachment; filename="${dlName}"` } : {}),
           ...SECURITY_HEADERS,
         },
       });

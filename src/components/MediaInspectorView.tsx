@@ -15,7 +15,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { fetchMediaInspect, getMusicBedUrl } from '../api';
+import { downloadMediaFile, fetchMediaInspect, getMusicBedUrl } from '../api';
 import {
   FORMAT_LABELS,
   STATUS_LABELS,
@@ -639,14 +639,14 @@ export const MediaInspectorView: React.FC<MediaInspectorViewProps> = ({
                           <Volume2 className="w-3.5 h-3.5" />
                         )}
                       </button>
-                      <a
-                        href={report.video_url}
-                        download
+                      <button
+                        type="button"
+                        onClick={() => void downloadMediaFile(report.video_url!, `${activeJob.job_id}.mp4`)}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                       >
                         <Download className="w-3 h-3" />
                         MP4
-                      </a>
+                      </button>
                     </div>
                   )}
                 </div>
@@ -685,14 +685,14 @@ export const MediaInspectorView: React.FC<MediaInspectorViewProps> = ({
                     <div className="mt-3 flex items-center justify-between text-xs font-mono tabular-nums text-slate-500">
                       <span>Playhead {formatSeconds(videoTime)}</span>
                       {report.srt_url ? (
-                        <a
-                          href={report.srt_url}
-                          download
+                        <button
+                          type="button"
+                          onClick={() => void downloadMediaFile(report.srt_url!, `${activeJob.job_id}.srt`)}
                           className="inline-flex items-center gap-1 font-sans font-medium text-slate-700 hover:text-slate-900 underline"
                         >
                           <FileText className="w-3 h-3" />
                           Download .SRT
-                        </a>
+                        </button>
                       ) : (
                         <span>No .SRT file</span>
                       )}

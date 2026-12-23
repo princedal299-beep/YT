@@ -16,7 +16,7 @@ import {
   Volume2,
   XCircle,
 } from 'lucide-react';
-import { fetchFlowPack } from '../api';
+import { downloadMediaFile, fetchFlowPack } from '../api';
 import { FORMAT_LABELS, STATUS_LABELS, type ContentFormat, type PipelineSnapshot, type ProductionJob } from '../types';
 import { classifyJobOrigin, computeStudioPipelineProgress, type JobOriginKey } from '../utils/studioProgress';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -732,14 +732,18 @@ export const StudioView: React.FC<StudioViewProps> = ({
                         Inspect Quality &amp; Sound
                       </button>
                     )}
-                    <a
-                      href={activeJob.rendered_video_url}
-                      download
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const rawTitle = activeJob.script?.title_working ?? activeJob.source_title ?? activeJob.job_id;
+                        const safeBase = rawTitle.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60) || activeJob.job_id;
+                        void downloadMediaFile(activeJob.rendered_video_url!, `${safeBase}.mp4`);
+                      }}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                     >
                       <Download className="w-3.5 h-3.5" />
                       Download MP4
-                    </a>
+                    </button>
                   </div>
                 </div>
                 <div className="mt-4 flex justify-center bg-slate-950 rounded-xl p-4">

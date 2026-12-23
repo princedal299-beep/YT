@@ -15,6 +15,7 @@ import {
   SkipForward,
   Trash2,
 } from 'lucide-react';
+import { downloadMediaFile } from '../api';
 import type { ChannelSource, PipelineSnapshot, SafeClipPlan, TrendCandidate } from '../types';
 
 interface ScoutViewProps {
@@ -348,13 +349,13 @@ export const ScoutView: React.FC<ScoutViewProps> = ({
                   src={clipSrc}
                   className="max-h-[380px] w-auto rounded-lg border border-slate-800"
                 />
-                <a
-                  href={clipSrc}
-                  download
+                <button
+                  type="button"
+                  onClick={() => void downloadMediaFile(clipSrc, `${activeClipPlan.clip_id}.mp4`)}
                   className="text-xs font-medium text-emerald-400 hover:text-emerald-300 underline"
                 >
                   Download Safe Watermark-Free Clip (.mp4)
-                </a>
+                </button>
               </div>
             );
           })()}

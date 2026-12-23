@@ -30,6 +30,7 @@ import {
   produceShort,
   produceTrendingBatch,
   publishNextJob,
+  scheduleAllReadyJobs,
   publishToInstagram,
   refreshJobSeo,
   rejectJob,
@@ -419,6 +420,27 @@ export default function App() {
       );
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Scheduling failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleScheduleAllReady = async () => {
+    setBusyAction('schedule_all');
+    try {
+      const res = await scheduleAllReadyJobs();
+      await refreshState();
+      const parts = [`Scheduled ${res.scheduledCount} video${res.scheduledCount === 1 ? '' : 's'}`];
+      if (res.requeuedCount > 0) parts.push(`re-queued ${res.requeuedCount} missing MP4`);
+      if (res.skippedErrors.length > 0) parts.push(`skipped ${res.skippedErrors.length}`);
+      showNotice(
+        res.scheduledCount > 0 || res.requeuedCount > 0 ? 'success' : 'error',
+        res.skippedErrors.length > 0
+          ? `${parts.join(' · ')}. First issue: ${res.skippedErrors[0]}`
+          : `${parts.join(' · ')}.`,
+      );
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Bulk scheduling failed.');
     } finally {
       setBusyAction(null);
     }
@@ -986,6 +1008,7 @@ export default function App() {
                   data={data}
                   busyAction={busyAction}
                   onPublishNext={(jobId, options) => handlePublishNext(jobId, options)}
+                  onScheduleAllReady={handleScheduleAllReady}
                   onUploadCustomVideo={handleUploadCustomVideo}
                   onTuneAnalytics={handleTuneAnalytics}
                 />
