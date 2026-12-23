@@ -128,22 +128,32 @@ async function runMasterMuxFfmpeg(videoOnly, voiceFullWav, bgmWav, finalMp4, tot
 
 async function ensureUnderUploadLimit(mp4Path, outDir, label, qProfile) {
   if (!fs.existsSync(mp4Path) || fs.statSync(mp4Path).size <= qProfile.targetMaxBytes) return;
-  const compact = path.join(outDir, `${label}_compact.mp4`);
-  await execFileAsync(
-    BIN_FFMPEG,
-    [
-      '-y', '-i', mp4Path,
-      '-c:v', 'libx264', '-profile:v', 'high', '-level', '4.1', '-pix_fmt', 'yuv420p',
-      '-preset', 'medium', '-crf', qProfile.compactCrf,
-      '-maxrate', qProfile.isR2Large ? '5500k' : '2700k',
-      '-bufsize', qProfile.isR2Large ? '11000k' : '5400k',
-      '-c:a', 'aac', '-b:a', qProfile.compactAudioBitrate, '-ar', String(MASTER_AUDIO_RATE), '-ac', '2',
-      '-movflags', '+faststart', compact,
-    ],
-    { timeout: 120_000 },
-  );
-  if (fs.existsSync(compact) && fs.statSync(compact).size > 1024) {
-    fs.renameSync(compact, mp4Path);
+  const passes = qProfile.isR2Large
+    ? [{ crf: qProfile.compactCrf, maxrate: '5500k', bufsize: '11000k', audio: qProfile.compactAudioBitrate }]
+    : [
+        { crf: qProfile.compactCrf, maxrate: '1800k', bufsize: '3600k', audio: '160k' },
+        { crf: '27', maxrate: '1300k', bufsize: '2600k', audio: '128k' },
+      ];
+  for (let p = 0; p < passes.length; p += 1) {
+    if (fs.statSync(mp4Path).size <= qProfile.targetMaxBytes) break;
+    const pass = passes[p];
+    const compact = path.join(outDir, `${label}_compact_${p}.mp4`);
+    await execFileAsync(
+      BIN_FFMPEG,
+      [
+        '-y', '-i', mp4Path,
+        '-c:v', 'libx264', '-profile:v', 'high', '-level', '4.1', '-pix_fmt', 'yuv420p',
+        '-preset', 'medium', '-crf', pass.crf,
+        '-maxrate', pass.maxrate,
+        '-bufsize', pass.bufsize,
+        '-c:a', 'aac', '-b:a', pass.audio, '-ar', String(MASTER_AUDIO_RATE), '-ac', '2',
+        '-movflags', '+faststart', compact,
+      ],
+      { timeout: 120_000 },
+    );
+    if (fs.existsSync(compact) && fs.statSync(compact).size > 1024) {
+      fs.renameSync(compact, mp4Path);
+    }
   }
 }
 
@@ -1603,23 +1613,25 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
         '-maxrate', qProfile.videoMaxrate, '-bufsize', qProfile.videoBufsize,
       ];
 
+      const fadePad = i < verseTimings.length - 1 ? 0.35 : 0;
+      const segDur = v.actualDur + fadePad;
       if (hfModel) {
         const baseVf = `scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,unsharp=3:3:0.35,setsar=1,fps=${FPS}`;
         try {
           await execFileAsync(
             BIN_FFMPEG,
-            ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', `${baseVf},${captionVf}`, ...encArgs, segPath],
+            ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', segDur.toFixed(3), '-vf', `${baseVf},${captionVf}`, ...encArgs, segPath],
             { timeout: 120_000 },
           );
         } catch {
           await execFileAsync(
             BIN_FFMPEG,
-            ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', baseVf, ...encArgs, segPath],
+            ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', segDur.toFixed(3), '-vf', baseVf, ...encArgs, segPath],
             { timeout: 120_000 },
           );
         }
       } else {
-        const frames = Math.max(2, Math.round(v.actualDur * FPS));
+        const frames = Math.max(2, Math.round(segDur * FPS));
         // Dynamic lively motion: 2160x3840 lanczos supersampling + beat-synced zoom bounce + diagonal smooth sway + warm breathing glow
         const zoomExpr =
           i % 3 === 0
@@ -1638,13 +1650,13 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
         try {
           await execFileAsync(
             BIN_FFMPEG,
-            ['-y', '-i', pngPath, '-vf', `${baseVf},${captionVf}`, ...encArgs, '-t', v.actualDur.toFixed(3), segPath],
+            ['-y', '-i', pngPath, '-vf', `${baseVf},${captionVf}`, ...encArgs, '-t', segDur.toFixed(3), segPath],
             { timeout: 120_000 },
           );
         } catch {
           await execFileAsync(
             BIN_FFMPEG,
-            ['-y', '-i', pngPath, '-vf', baseVf, ...encArgs, '-t', v.actualDur.toFixed(3), segPath],
+            ['-y', '-i', pngPath, '-vf', baseVf, ...encArgs, '-t', segDur.toFixed(3), segPath],
             { timeout: 120_000 },
           );
         }
@@ -1669,7 +1681,7 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
       const transitions = ['fade', 'smoothleft', 'smoothup', 'circleopen'];
       const inputs = segList.flatMap((p) => ['-i', p]);
       const parts = [];
-      let runningDur = verseTimings[0].actualDur;
+      let runningDur = verseTimings[0].actualDur + 0.35;
       let prev = '0:v';
       for (let i = 1; i < segList.length; i += 1) {
         const outLabel = i === segList.length - 1 ? 'vxfade' : `vx${i}`;
@@ -1677,7 +1689,7 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
         const tr = transitions[(i - 1) % transitions.length];
         parts.push(`[${prev}][${i}:v]xfade=transition=${tr}:duration=${fadeDur}:offset=${offset}[${outLabel}]`);
         prev = outLabel;
-        runningDur += verseTimings[i].actualDur;
+        runningDur += verseTimings[i].actualDur + (i < segList.length - 1 ? fadeDur : 0);
       }
       await execFileAsync(
         BIN_FFMPEG,

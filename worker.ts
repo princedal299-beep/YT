@@ -2424,17 +2424,94 @@ async function computeNextSlotUtcD1(db: D1Database, intervalHours: number): Prom
   const base = Math.ceil((now + 15 * 60_000) / stepMs) * stepMs;
   const rows = await db
     .prepare(
-      "SELECT scheduled_publish_at FROM production_jobs WHERE scheduled_publish_at IS NOT NULL AND status IN ('scheduled', 'published') ORDER BY scheduled_publish_at DESC LIMIT 20",
+      "SELECT scheduled_publish_at, status, published_at FROM production_jobs WHERE (scheduled_publish_at IS NOT NULL OR published_at IS NOT NULL) AND status IN ('scheduled', 'published') ORDER BY COALESCE(scheduled_publish_at, published_at) DESC LIMIT 20",
     )
-    .all<{ scheduled_publish_at: string }>();
+    .all<{ scheduled_publish_at: string | null; status: string; published_at: string | null }>();
+
+  const futureScheduled = rows.results
+    .filter((r) => r.status === 'scheduled' && r.scheduled_publish_at)
+    .map((r) => Date.parse(r.scheduled_publish_at!))
+    .filter((t) => !Number.isNaN(t) && t > now)
+    .sort((a, b) => b - a);
+
+  // If no future video is scheduled and the last published video is overdue (> intervalHours),
+  // schedule immediately (~15 min from now) instead of waiting up to another full interval.
+  if (futureScheduled.length === 0) {
+    const latestPubMs = rows.results
+      .filter((r) => r.status === 'published' && (r.published_at || r.scheduled_publish_at))
+      .map((r) => Date.parse((r.published_at || r.scheduled_publish_at)!))
+      .filter((t) => !Number.isNaN(t))
+      .sort((a, b) => b - a)[0];
+    if (latestPubMs && now - latestPubMs >= stepMs) {
+      return new Date(now + 15 * 60_000).toISOString();
+    }
+  } else {
+    // Preserve exact interval spacing after the latest upcoming scheduled slot.
+    return new Date(futureScheduled[0] + stepMs).toISOString();
+  }
+
   let candidate = base;
   const taken = new Set(
-    rows.results.map((r) => Date.parse(r.scheduled_publish_at)).filter((t) => !Number.isNaN(t)),
+    rows.results
+      .filter((r) => r.scheduled_publish_at)
+      .map((r) => Date.parse(r.scheduled_publish_at!))
+      .filter((t) => !Number.isNaN(t)),
   );
   while (taken.has(candidate)) {
     candidate += stepMs;
   }
   return new Date(candidate).toISOString();
+}
+
+async function autoScheduleReadyJobsD1(
+  env: Env,
+  settings: PipelineRuntimeSettings,
+): Promise<{ scheduledCount: number; skippedErrors: string[] }> {
+  if (settings.human_approval_required) return { scheduledCount: 0, skippedErrors: [] };
+  const nowIso = new Date().toISOString();
+  const upcomingRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM production_jobs WHERE status = 'scheduled' AND scheduled_publish_at > ?",
+  )
+    .bind(nowIso)
+    .first<{ n: number }>();
+  const targetScheduled = Math.max(2, Math.min(6, settings.videos_per_day || 6));
+  let futureScheduledCount = Number(upcomingRow?.n ?? 0);
+  let scheduledCount = 0;
+  const skippedErrors: string[] = [];
+
+  if (futureScheduledCount >= targetScheduled) {
+    return { scheduledCount, skippedErrors };
+  }
+
+  const readyRows = await env.DB.prepare(
+    "SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY CASE WHEN json_extract(payload_json, '$.rendered_video_path') IS NOT NULL THEN 0 ELSE 1 END, CASE WHEN COALESCE(json_extract(payload_json, '$.error_message'), '') = '' THEN 0 ELSE 1 END, CASE WHEN json_extract(payload_json, '$.render_engine_used') = 'clip_cut_ci' THEN 0 ELSE 1 END, created_at ASC LIMIT 12",
+  ).all<{ payload_json: string }>();
+
+  for (const row of readyRows.results) {
+    if (futureScheduledCount >= targetScheduled) break;
+    const job = JSON.parse(row.payload_json) as ProductionJob;
+    if (!job.rendered_video_path && !envBool(env.DRY_RUN, false)) continue;
+    try {
+      const slot = await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours);
+      await publishOrScheduleJobD1(env, job, settings, slot);
+      futureScheduledCount += 1;
+      scheduledCount += 1;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'failed';
+      const status = (err as { statusCode?: number; status?: number }).statusCode || (err as { status?: number }).status;
+      skippedErrors.push(`${job.job_id}: ${msg}`);
+      job.error_message = msg;
+      job.updated_at = new Date().toISOString();
+      await saveJobD1(env.DB, job).catch(() => undefined);
+      console.log(JSON.stringify({ message: 'auto-schedule skipped job', job_id: job.job_id, reason: msg }));
+      // Only halt the entire batch on global quota exhaustion or broken YouTube OAuth credentials.
+      if (status === 429 || /quota limit|YouTube OAuth refresh failed/i.test(msg)) {
+        break;
+      }
+      continue;
+    }
+  }
+  return { scheduledCount, skippedErrors };
 }
 
 async function checkQuotaD1(db: D1Database, dailyLimit: number, units = 1600): Promise<void> {
@@ -3504,8 +3581,14 @@ export default {
 
       if (reqPath === '/api/cron/pending-jobs' && request.method === 'GET') {
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
+        // Opportunistically heal/schedule any ready rendered videos on every 15-min CI poll.
+        await syncMaturedScheduledJobsD1(env).catch(() => undefined);
+        const schedRes = await autoScheduleReadyJobsD1(env, settings).catch(() => ({
+          scheduledCount: 0,
+          skippedErrors: [] as string[],
+        }));
         let pendingRows = await env.DB.prepare(
-          "SELECT payload_json FROM production_jobs WHERE status = 'awaiting_flow_render' ORDER BY created_at ASC LIMIT 1",
+          "SELECT payload_json FROM production_jobs WHERE status = 'awaiting_flow_render' ORDER BY CASE WHEN COALESCE(json_extract(payload_json, '$.error_message'), '') = '' THEN 0 ELSE 1 END, updated_at ASC, created_at ASC LIMIT 1",
         ).all<{ payload_json: string }>();
 
         let autoProduceWarning: string | null = null;
@@ -3522,10 +3605,22 @@ export default {
             console.warn('[cron/pending-jobs] auto-produce skipped:', autoProduceWarning);
           }
         }
+        const jobsOut = pendingRows.results.map((r) => JSON.parse(r.payload_json) as ProductionJob);
+        // Bump updated_at on dispatch so a single crashing job rotates behind healthy queued videos.
+        if (jobsOut.length > 0) {
+          const picked = jobsOut[0];
+          const touchIso = new Date().toISOString();
+          await env.DB.prepare('UPDATE production_jobs SET updated_at = ? WHERE job_id = ?')
+            .bind(touchIso, picked.job_id)
+            .run()
+            .catch(() => undefined);
+        }
         return jsonResponse({
-          jobs: pendingRows.results.map((r) => JSON.parse(r.payload_json) as ProductionJob),
+          jobs: jobsOut,
           max_upload_bytes: env.MEDIA_BUCKET ? 50 * 1024 * 1024 : MAX_D1_MP4_BYTES,
           storage_backend: env.MEDIA_BUCKET ? 'r2' : 'd1',
+          auto_scheduled_count: schedRes.scheduledCount,
+          ...(schedRes.skippedErrors.length > 0 ? { schedule_warnings: schedRes.skippedErrors.slice(0, 3) } : {}),
           ...(autoProduceWarning ? { warning: autoProduceWarning } : {}),
         });
       }
@@ -4967,35 +5062,7 @@ export default {
         }
 
         // 4. Fully automated 4-hour broadcast scheduler: keeps upcoming queue pre-scheduled in YouTube & Instagram
-        if (!settings.human_approval_required) {
-          const nowIso = new Date().toISOString();
-          const upcomingRow = await env.DB.prepare(
-            "SELECT COUNT(*) AS n FROM production_jobs WHERE status = 'scheduled' AND scheduled_publish_at > ?",
-          )
-            .bind(nowIso)
-            .first<{ n: number }>();
-          const targetScheduled = Math.max(2, Math.min(6, settings.videos_per_day || 6));
-          let futureScheduledCount = Number(upcomingRow?.n ?? 0);
-
-          if (futureScheduledCount < targetScheduled) {
-            const readyRows = await env.DB.prepare(
-              "SELECT payload_json FROM production_jobs WHERE status = 'ready_to_publish' ORDER BY CASE WHEN json_extract(payload_json, '$.rendered_video_path') IS NOT NULL THEN 0 ELSE 1 END, CASE WHEN json_extract(payload_json, '$.render_engine_used') = 'clip_cut_ci' THEN 0 ELSE 1 END, created_at ASC LIMIT 6",
-            ).all<{ payload_json: string }>();
-            for (const row of readyRows.results) {
-              if (futureScheduledCount >= targetScheduled) break;
-              const job = JSON.parse(row.payload_json) as ProductionJob;
-              if (!job.rendered_video_path && !envBool(env.DRY_RUN, false)) continue;
-              try {
-                const slot = await computeNextSlotUtcD1(env.DB, settings.publish_interval_hours);
-                await publishOrScheduleJobD1(env, job, settings, slot);
-                futureScheduledCount += 1;
-              } catch (err) {
-                console.log(JSON.stringify({ message: 'cron auto-schedule skipped', job_id: job.job_id, reason: err instanceof Error ? err.message : 'failed' }));
-                break;
-              }
-            }
-          }
-        }
+        await autoScheduleReadyJobsD1(env, settings);
         await pruneD1(env);
         console.log(JSON.stringify({ message: 'cron tick finished', cron: controller.cron }));
       })().catch((err) => {

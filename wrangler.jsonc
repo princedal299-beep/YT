@@ -45,7 +45,7 @@
     "USE_PRE_SCHEDULED_PUBLISH_AT": "true",
     "CONTAINS_SYNTHETIC_MEDIA": "true",
     "DEFAULT_AGE_GROUP": "2-5",
-    "DEFAULT_LANGUAGE": "en",
+    "DEFAULT_LANGUAGE": "hi-en",
     "DRY_RUN": "false"
   },
   "d1_databases": [
