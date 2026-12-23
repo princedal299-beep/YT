@@ -1755,10 +1755,24 @@ async function renderJobSafeClipCut(job, outDir) {
     `https://www.youtube.com/shorts/${job.source_video_id}`,
     `https://www.youtube.com/watch?v=${job.source_video_id}`,
   ];
+  const cookieB64 = (process.env.YT_COOKIES_B64 || '').trim();
+  const cookiePath = cookieB64 ? path.join(outDir, 'yt_cookies.txt') : '';
+  if (cookiePath) {
+    try {
+      fs.writeFileSync(cookiePath, Buffer.from(cookieB64, 'base64'));
+    } catch {
+      // ignore invalid cookie env
+    }
+  }
+  const clientAttempts = [
+    null,
+    'youtube:player_client=tv,mweb',
+    'youtube:player_client=android_vr,ios',
+  ];
   let downloaded = false;
   let lastDlErr = '';
   for (const ytUrl of ytUrls) {
-    for (const clientArg of ['youtube:player_client=tv,web', 'youtube:player_client=ios,android']) {
+    for (const clientArg of clientAttempts) {
       try {
         await execFileAsync(
           BIN_YTDLP,
@@ -1770,8 +1784,8 @@ async function renderJobSafeClipCut(job, outDir) {
             'node',
             '--remote-components',
             'ejs:github',
-            '--extractor-args',
-            clientArg,
+            ...(cookiePath && fs.existsSync(cookiePath) ? ['--cookies', cookiePath] : []),
+            ...(clientArg ? ['--extractor-args', clientArg] : []),
             '-f',
             'bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*+ba/b',
             '--merge-output-format',
@@ -1787,13 +1801,13 @@ async function renderJobSafeClipCut(job, outDir) {
           break;
         }
       } catch (dlErr) {
-        lastDlErr = dlErr?.message || String(dlErr);
+        lastDlErr = String(dlErr?.stderr || dlErr?.message || dlErr).replace(/\s+/g, ' ').trim();
       }
     }
     if (downloaded) break;
   }
   if (!downloaded) {
-    throw new Error(`yt-dlp could not fetch ${job.source_video_id}: ${lastDlErr.slice(0, 260)}`);
+    throw new Error(`yt-dlp could not fetch ${job.source_video_id}: ${lastDlErr.slice(-260)}`);
   }
 
   // Probe raw duration so startSec never seeks past the end of a short clip
@@ -1900,12 +1914,19 @@ async function processSingleJobInWorker(job, commonHeaders) {
     let engineKey = 'threejs_3d';
     let usedEngine = 'Three.js 3D';
 
-    // Direct Cut Clips: cut the actual YouTube video + original audio directly without running TTS or 3D generation!
+    // Direct Cut Clips: try cutting the YouTube clip first; if YouTube blocks datacenter IP, fall back seamlessly to AI Pixar-3D / 3D Stage!
     if (job.render_engine_used === 'clip_cut_ci' && job.clip_plan) {
-      mp4Path = await renderJobSafeClipCut(job, outDir);
-      engineKey = 'clip_cut_ci';
-      usedEngine = 'Direct YouTube Cut Clip (1080x1920 Shorts)';
-    } else {
+      try {
+        mp4Path = await renderJobSafeClipCut(job, outDir);
+        engineKey = 'clip_cut_ci';
+        usedEngine = 'Direct YouTube Cut Clip (1080x1920 Shorts)';
+      } catch (clipErr) {
+        console.warn(`[${job.job_id}] Direct cut clip unavailable on runner, falling back to AI Pixar-3D / 3D Stage: ${(clipErr?.message || String(clipErr)).slice(0, 220)}`);
+        mp4Path = null;
+      }
+    }
+
+    if (!mp4Path) {
       const project = mapJobToStageProject(job);
       const audioBundle = await prepareSyncedAudio(project, outDir);
 

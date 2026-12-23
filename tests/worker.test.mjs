@@ -2543,4 +2543,5 @@ test('rhyme voice synthesis uses sing-song human prompts and verified Gemini 2.5
   assert.ok(ciCode.includes('/generate_tts_audio'));
   assert.ok(ciCode.includes('black-forest-labs/FLUX.1-schnell'));
   assert.ok(ciCode.includes('--js-runtimes'));
+  assert.ok(ciCode.includes('Direct cut clip unavailable on runner, falling back to AI Pixar-3D'));
 });

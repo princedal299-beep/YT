@@ -46,6 +46,7 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_READ_TOKEN: ${{ secrets.HF_READ_TOKEN }}
+          YT_COOKIES_B64: ${{ secrets.YT_COOKIES_B64 }}
           ENABLE_HF_SPACES: ${{ vars.ENABLE_HF_SPACES || 'true' }}
           ACE_MUSIC_SPACE: ${{ vars.ACE_MUSIC_SPACE || 'ACE-Music/ACE-Music-V1-Flash' }}
           DIFFRHYTHM_SPACE: ${{ vars.DIFFRHYTHM_SPACE || 'ASLP-lab/DiffRhythm2' }}
