@@ -383,7 +383,7 @@ function getDefaultSettings(env: Env): PipelineRuntimeSettings {
     contains_synthetic_media: envBool(env.CONTAINS_SYNTHETIC_MEDIA, true),
     youtube_daily_quota_limit: envInt(env.YOUTUBE_DAILY_QUOTA_LIMIT, 10000, 1600, 200000),
     default_age_group: env.DEFAULT_AGE_GROUP?.trim() || '2-5',
-    default_language: env.DEFAULT_LANGUAGE?.trim() || 'en',
+    default_language: env.DEFAULT_LANGUAGE?.trim() || 'hi-en',
     instagram_enabled: envBool(env.INSTAGRAM_ACCESS_TOKEN, Boolean(env.INSTAGRAM_IG_USER_ID?.trim())),
     instagram_account_id: env.INSTAGRAM_IG_USER_ID?.trim() || '',
     instagram_handle: '@kikimootv',
@@ -1248,7 +1248,7 @@ async function renderOmniVideoToR2(
   if (!apiKey) return null;
   await assertNoApiCooldown(env.DB, 'video_cooldown');
 
-  const duration = Math.max(20, Math.min(30, Math.round(script.total_target_seconds || 24)));
+  const duration = Math.max(30, Math.min(40, Math.round(script.total_target_seconds || 34)));
   const slice = duration / Math.max(1, script.scenes.length);
   const prompt = [
     `3D CGI animated kids Short for KikiMooTv, 9:16 vertical, pastel storybook world (${script.unique_world ?? 'meadow'}), cheerful motion, NO text baked in.`,
@@ -1351,7 +1351,7 @@ async function triggerCiRenderDispatch(env: Env): Promise<boolean> {
   const ghToken = env.GH_WORKFLOW_TOKEN?.trim();
   if (!ghToken || envBool(env.DRY_RUN, false)) return false;
   const lastMs = await kvGet<number>(env.DB, 'last_ci_dispatch_ms', 0).catch(() => 0);
-  if (Date.now() - lastMs < 180_000) return false;
+  if (Date.now() - lastMs < 60_000) return false;
   await kvSet(env.DB, 'last_ci_dispatch_ms', Date.now()).catch(() => undefined);
   const repo = env.GITHUB_REPO?.trim() || 'princedal299-beep/YT';
   try {
@@ -1368,8 +1368,25 @@ async function triggerCiRenderDispatch(env: Env): Promise<boolean> {
         body: JSON.stringify({ ref: 'main' }),
       },
     );
-    return resp.ok;
-  } catch {
+    if (!resp.ok) {
+      console.warn(
+        JSON.stringify({
+          message: 'GitHub workflow dispatch returned non-2xx',
+          repo,
+          status: resp.status,
+        }),
+      );
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        message: 'GitHub workflow dispatch failed',
+        repo,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
     return false;
   }
 }
@@ -2910,21 +2927,26 @@ async function produceJobD1(
       ? ' Structure as an exciting Interactive Quiz with clear Guess the Sound/Color/Animal questions, countdown pause cues ("3, 2, 1!"), and joyful answer reveals!'
       : '';
 
+  const isHindiMode = /^hi\b/i.test(settings.default_language || '') || /hi-en|hinglish|hindi/i.test(settings.default_language || '');
+  const langRule = isHindiMode
+    ? 'LANGUAGE & VOICE (HINDI / HINGLISH): Write playful, easy-to-sing Hinglish (natural Roman-script Hindi mixed with joyful simple English toddler words, e.g. "Chalo suno ji, haath hilao! One two three, khush ho jaao!") so Hindi TTS and Indian kids singers sound authentic, cheerful, and super catchy!'
+    : 'Write in warm, natural everyday human language with contractions (let\'s, we\'re, it\'s, you\'re, don\'t) and joyful song sounds (la-la-la!, yay!, wheee!, clap, clap!).';
+
   const rhymeStyleRules = [
     `ARCHETYPE STYLE: ${assignedArchetype.label} (${assignedArchetype.style_notes}).`,
     `USE UNIQUE CHARACTERS: ${assignedCast} (set character_ids per scene to the specific speaking character, e.g. ${assignedArchetype.sample_characters.map((c) => `["${c}"]`).join(' or ')}, NOT always the same generic cast!).`,
     'RHYME & HUMAN LANGUAGE RULES (CRITICAL):',
-    'For musical rhymes/songs, every scene narration_or_lyric MUST be 2 to 4 short, bouncy, singable rhyming lines separated by newline (\\n) with clear end-rhymes (AABB or ABCB, 4-7 syllables per line, 8-14 words max per scene).',
+    'For musical rhymes/songs, every scene narration_or_lyric MUST be 2 to 4 short, bouncy, singable rhyming lines separated by newline (\\n) with clear end-rhymes (AABB or ABCB, 4-7 syllables per line, 10-16 words max per scene).',
     'For comedic skits or action counting (e.g. talking food, manners oopsie, playground slide), use ultra-punchy, expressive human character reactions & rhythmic chants (e.g. "1, 2, 3, 4, 5! Ready, steady, GO!", "Yummy! Oh no!", "Hey, I\'m cool Carrot!").',
-    'Write in warm, natural everyday human language with contractions (let\'s, we\'re, it\'s, you\'re, don\'t) and joyful song sounds (la-la-la!, yay!, wheee!, clap, clap!) so it sounds like real humans—NEVER like stiff reading prose.',
+    langRule,
     'FORBIDDEN AI prose words: embark, discover, vibrant, delightful, enchanted, marvelous, journey, explore, whimsical, observe.',
     `HERO CHARACTER ANCHOR (${assignedHero.name} — ${assignedHero.species}): ${assignedHero.anchor} Include hero_character_anchor, suno_style_prompt (playful pitched kid vocalist + BPM + instruments), suno_lyrics (tightly rhyming [Verse]/[Hook] lines matching this Short), and negative_prompt.`,
   ].join(' ');
 
   const chosenPrompt =
     winnerSource === 'scraped_yt_trend'
-      ? `Create a fresh 5-scene 24s playful rhyming kids song/voiceover script (${fmt}, strictly between 20 and 30 seconds total) inspired by the theme of "${cand.title}" (${cand.description.slice(0, 240)}). Include varied expressive voice roles across character_ids (e.g. ["toddler_kid"], ["friendly_helper"], ["playful_singer"]) so multiple voices bring the rhyme and dialogue to life.${quizGuidance} ${rhymeStyleRules} Hook: ${brief.hook_pattern_0_3s}. Theme: ${brief.core_educational_theme}. IMPORTANT: For title_working, hook_line, moral_or_learning_goal, narration_or_lyric, and caption_text, use clean KikiMooTv kids wording ONLY — NEVER mention any other YouTube channel name, @handle, trademarked brand (such as CoComelon, Pinkfong, ChuChu, Baby Shark, NuNu, LuLu), or words like "Remix", "Cut Clip", "Transformative", or "Commentary".`
-      : `Write a 5-scene 24s viral KikiMooTv Short script (${fmt}, strictly between 20 and 30 seconds total) faithfully inspired by the analyzed scraped YouTube video "${cand.title}" (${cand.description.slice(0, 220)}) using adaptation: "${bestIdea.title}". Setting/World: ${bestIdea.world_setting}. Visual Style: ${bestIdea.visual_style}. Cast/Characters: ${bestIdea.characters}. Hook: ${bestIdea.hook_line}. Learning/Story Angle: ${bestIdea.learning_angle}. Matched trend signals: ${trendComparison.matched_trend_keywords.join(', ')}. Avoid recent titles: ${recentTitles.slice(0, 6).join('; ')}.${quizGuidance} ${rhymeStyleRules} Keep the scene actions, rhyme rhythm, and visual style closely aligned with the analyzed YouTube trend, with varied character_ids voice roles across scenes (mix ["toddler_kid"], ["friendly_helper"], ["playful_singer"]), upbeat music_prompt for music accompaniment, and richly detailed 3D CGI visual_prompt per scene (zero text in image). IMPORTANT: Never mention any third-party channel names, @handles, trademarked brands, or words like "Remix" in title_working, hook_line, moral_or_learning_goal, narration_or_lyric, or caption_text.`;
+      ? `Create a fresh 7-scene 35s playful rhyming kids song/voiceover script (${fmt}, strictly between 30 and 40 seconds total) inspired by the theme of "${cand.title}" (${cand.description.slice(0, 240)}). Include varied expressive voice roles across character_ids (e.g. ["toddler_kid"], ["friendly_helper"], ["playful_singer"]) so multiple voices bring the rhyme and dialogue to life.${quizGuidance} ${rhymeStyleRules} Hook: ${brief.hook_pattern_0_3s}. Theme: ${brief.core_educational_theme}. IMPORTANT: For title_working, hook_line, moral_or_learning_goal, narration_or_lyric, and caption_text, use clean KikiMooTv kids wording ONLY — NEVER mention any other YouTube channel name, @handle, trademarked brand (such as CoComelon, Pinkfong, ChuChu, Baby Shark, NuNu, LuLu), or words like "Remix", "Cut Clip", "Transformative", or "Commentary".`
+      : `Write a 7-scene 35s viral KikiMooTv Short script (${fmt}, strictly between 30 and 40 seconds total) faithfully inspired by the analyzed scraped YouTube video "${cand.title}" (${cand.description.slice(0, 220)}) using adaptation: "${bestIdea.title}". Setting/World: ${bestIdea.world_setting}. Visual Style: ${bestIdea.visual_style}. Cast/Characters: ${bestIdea.characters}. Hook: ${bestIdea.hook_line}. Learning/Story Angle: ${bestIdea.learning_angle}. Matched trend signals: ${trendComparison.matched_trend_keywords.join(', ')}. Avoid recent titles: ${recentTitles.slice(0, 6).join('; ')}.${quizGuidance} ${rhymeStyleRules} Keep the scene actions, rhyme rhythm, and visual style closely aligned with the analyzed YouTube trend, with varied character_ids voice roles across scenes (mix ["toddler_kid"], ["friendly_helper"], ["playful_singer"]), upbeat music_prompt for music accompaniment, and richly detailed lively-motion 3D CGI visual_prompt per scene (zero text in image). IMPORTANT: Never mention any third-party channel names, @handles, trademarked brands, or words like "Remix" in title_working, hook_line, moral_or_learning_goal, narration_or_lyric, or caption_text.`;
 
   const scriptData = await callGeminiJson<Record<string, unknown>>(
     env.DB,
@@ -2968,9 +2990,9 @@ async function produceJobD1(
   );
 
   const rawScenes = (Array.isArray(scriptData.scenes) ? scriptData.scenes : []) as Array<Record<string, unknown>>;
-  const scenes = rawScenes.slice(0, 6).map((s, i) => ({
+  const scenes = rawScenes.slice(0, 8).map((s, i) => ({
     scene_index: i + 1,
-    duration_seconds: Math.max(4, Math.min(10, Number(s.duration_seconds) || 5)),
+    duration_seconds: Math.max(4, Math.min(8, Number(s.duration_seconds) || 5)),
     narration_or_lyric: String(s.narration_or_lyric ?? ''),
     caption_text: String(s.caption_text ?? ''),
     character_ids: Array.isArray(s.character_ids) ? s.character_ids.map(String) : ['lead_character'],
@@ -2984,13 +3006,13 @@ async function produceJobD1(
   if (scenes.length > 0) {
     let totalDur = scenes.reduce((a, b) => a + b.duration_seconds, 0);
     let safety = 0;
-    while (totalDur < 20 && safety < 40) {
+    while (totalDur < 30 && safety < 40) {
       const idx = safety % scenes.length;
       scenes[idx].duration_seconds += 1;
       totalDur += 1;
       safety += 1;
     }
-    while (totalDur > 30 && safety < 80) {
+    while (totalDur > 40 && safety < 80) {
       const longest = scenes.reduce((best, cur) => (cur.duration_seconds > best.duration_seconds ? cur : best), scenes[0]);
       if (longest.duration_seconds <= 4) break;
       longest.duration_seconds -= 1;
@@ -3019,7 +3041,7 @@ async function produceJobD1(
     moral_or_learning_goal: String(scriptData.moral_or_learning_goal ?? bestIdea.learning_angle ?? brief.core_educational_theme),
     music_prompt: String(scriptData.music_prompt ?? ''),
     bpm: resolvedBpm,
-    total_target_seconds: Math.max(20, Math.min(30, scenes.reduce((a, b) => a + b.duration_seconds, 0) || 24)),
+    total_target_seconds: Math.max(30, Math.min(40, scenes.reduce((a, b) => a + b.duration_seconds, 0) || 34)),
     scenes,
     full_narration_text: scenes.map((s) => s.narration_or_lyric).join(' '),
     unique_world: bestIdea.world_setting,
@@ -3502,6 +3524,8 @@ export default {
         }
         return jsonResponse({
           jobs: pendingRows.results.map((r) => JSON.parse(r.payload_json) as ProductionJob),
+          max_upload_bytes: env.MEDIA_BUCKET ? 50 * 1024 * 1024 : MAX_D1_MP4_BYTES,
+          storage_backend: env.MEDIA_BUCKET ? 'r2' : 'd1',
           ...(autoProduceWarning ? { warning: autoProduceWarning } : {}),
         });
       }
@@ -4724,7 +4748,18 @@ export default {
                   },
                 ],
                 response_format: { type: 'audio' },
-                generation_config: { speech_config: [{ language: 'en-US', voice: chosenVoice }] },
+                generation_config: {
+                  speech_config: [
+                    {
+                      language:
+                        /^hi\b|hi-en/i.test(job.script?.language || '') ||
+                        /[\u0900-\u097F]|\b(golu|gajar|suno|yaar|karo|mera|chintu|bittu|laga|dekho|bhai|arey|kya|hai|chalo|aao|bachho|dosto|namaste)\b/i.test(spoken)
+                          ? 'hi-IN'
+                          : 'en-US',
+                      voice: chosenVoice,
+                    },
+                  ],
+                },
                 store: false,
               }),
             });

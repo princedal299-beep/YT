@@ -530,7 +530,7 @@ export async function generateKidsScript(
     moral_or_learning_goal: String(parsed.moral_or_learning_goal ?? brief.core_educational_theme),
     music_prompt: String(parsed.music_prompt ?? ''),
     bpm: Math.max(60, Math.min(150, Number(parsed.bpm) || brief.bpm_suggestion)),
-    total_target_seconds: Math.max(20, Math.min(36, totalSec || 26)),
+    total_target_seconds: Math.max(30, Math.min(40, totalSec || 34)),
     scenes,
     full_narration_text: fullNarration,
     unique_world: conceptSeed.world,
@@ -819,7 +819,7 @@ export async function generateUnifiedShortPack(params: {
       ].join('\n')
     : [
         `You are the complete ${bible.brand_name} Kids Shorts Studio (Brief + StoryBox 3D Director + SEO) running in ONE consolidated step.`,
-        `Create a 100% ORIGINAL, heartwarming, melodious ${language} YouTube Kids Short (total 22 to 32 seconds, 4 scenes, 5-8 seconds each) inspired only by the pacing and energy of the trending reference video.`,
+        `Create a 100% ORIGINAL, heartwarming, melodious ${effectiveLang === 'hi-en' ? 'Hinglish / Hindi-English playful toddler' : effectiveLang} YouTube Kids Short (total 30 to 40 seconds, 6 scenes, 5-7 seconds each) inspired only by the pacing and energy of the trending reference video.`,
         'NEVER copy copyrighted characters, melodies, lyrics, or channel names (CoComelon, JJ, Baby Shark, ChuChu, Pinkfong, Peppa Pig).',
         '',
         `Reference Title: ${candidate.title}`,
@@ -989,8 +989,8 @@ export async function generateUnifiedShortPack(params: {
     music_prompt: String(parsed.music_prompt ?? 'Bright marimba, ukulele, bouncy nursery rhyme percussion'),
     bpm: resolvedBpm,
     total_target_seconds: hybridFlowMode
-      ? Math.max(9, Math.min(18, totalSec || 12))
-      : Math.max(9, Math.min(36, totalSec || 24)),
+      ? Math.max(9, Math.min(40, totalSec || 32))
+      : Math.max(30, Math.min(40, totalSec || 34)),
     scenes,
     full_narration_text: fullNarration,
     unique_world: conceptSeed.world,

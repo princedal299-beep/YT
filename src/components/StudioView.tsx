@@ -696,55 +696,28 @@ export const StudioView: React.FC<StudioViewProps> = ({
               </div>
             )}
 
-            {activeJob.script &&
-              (activeJob.render_engine_used === 'flow_hybrid' && !activeJob.rendered_video_url ? (
-                <details className="bg-white border border-slate-200 rounded-xl px-5 py-3">
-                  <summary className="cursor-pointer text-xs font-medium text-slate-600 hover:text-slate-900 select-none">
-                    Optional Local 3D Layout Preview (Best quality comes from pasting the Pixar Hybrid Prompt Pack below into Google Flow / Kling / Hailuo / PixVerse)
-                  </summary>
-                  <div className="pt-4">
-                    <ErrorBoundary
-                      fallbackTitle="Interactive 3D Stage Fallback (AI MP4 Rendering Continues Normally)"
-                      resetKey={activeJob.job_id}
-                    >
-                      <Stage3DPreview
-                        job={activeJob}
-                        onSynthesizeAudio={onSynthesizeAudio}
-                        onSaveRecordedVideo={onSaveRecordedVideo}
-                      />
-                    </ErrorBoundary>
-                  </div>
-                </details>
-              ) : (
-                <ErrorBoundary
-                  fallbackTitle="Interactive 3D Stage Fallback (AI MP4 Rendering Continues Normally)"
-                  resetKey={activeJob.job_id}
-                >
-                  <Stage3DPreview
-                    job={activeJob}
-                    onSynthesizeAudio={onSynthesizeAudio}
-                    onSaveRecordedVideo={onSaveRecordedVideo}
-                  />
-                </ErrorBoundary>
-              ))}
-
-            {/* Rendered 9:16 Video Preview (Cut Clip or AI 3D Short) */}
+            {/* Rendered 9:16 Video Preview (shown FIRST when finished so it never looks stuck in render) */}
             {activeJob.rendered_video_url && (
-              <div className="bg-white border border-slate-200 rounded-xl p-6">
+              <div className="bg-white border border-emerald-200 rounded-xl p-6 shadow-xs">
                 <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
                   <div>
-                    <h3 className="text-base font-semibold text-slate-900">
-                      {activeJob.render_engine_used === 'clip_cut_ci' || activeJob.clip_plan
-                        ? 'Cut & Remixed YouTube Clip (1080×1920 MP4)'
-                        : 'Rendered 9:16 3D Short MP4 (KikiMooTv)'}
-                    </h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-semibold text-slate-900">
+                        {activeJob.render_engine_used === 'clip_cut_ci' || activeJob.clip_plan
+                          ? 'Cut & Remixed YouTube Clip (1080×1920 MP4)'
+                          : 'Finished 9:16 Kids Short MP4 (KikiMooTv)'}
+                      </h3>
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
+                        Ready to Watch &amp; Publish
+                      </span>
+                    </div>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      1080×1920 H.264 MP4 + AAC audio
+                      1080×1920 H.264 MP4 + 48kHz stereo AAC audio
                       {activeJob.render_engine_used
                         ? ` · Engine: ${activeJob.render_engine_used.replace(/_/g, ' ')}`
                         : ''}
-                      {activeJob.upload_mode
-                        ? ` · Upload: ${activeJob.upload_mode.replace(/_/g, ' ')}`
+                      {activeJob.script?.language
+                        ? ` · Voice: ${activeJob.script.language.toUpperCase()}`
                         : ''}
                     </p>
                   </div>
@@ -775,11 +748,45 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     playsInline
                     preload="metadata"
                     src={activeJob.rendered_video_url}
-                    className="max-h-[460px] w-auto rounded-lg border border-slate-800"
+                    className="max-h-[500px] w-auto rounded-lg border border-slate-800"
                   />
                 </div>
               </div>
             )}
+
+            {activeJob.script &&
+              ((activeJob.render_engine_used === 'flow_hybrid' || activeJob.rendered_video_url) ? (
+                <details className="bg-white border border-slate-200 rounded-xl px-5 py-3">
+                  <summary className="cursor-pointer text-xs font-medium text-slate-600 hover:text-slate-900 select-none">
+                    {activeJob.rendered_video_url
+                      ? 'Optional Local 3D Layout Editor (Your finished MP4 is ready above)'
+                      : 'Optional Local 3D Layout Preview (Best quality comes from auto-render or Pixar Hybrid Prompt Pack below)'}
+                  </summary>
+                  <div className="pt-4">
+                    <ErrorBoundary
+                      fallbackTitle="Interactive 3D Stage Fallback (AI MP4 Rendering Continues Normally)"
+                      resetKey={activeJob.job_id}
+                    >
+                      <Stage3DPreview
+                        job={activeJob}
+                        onSynthesizeAudio={onSynthesizeAudio}
+                        onSaveRecordedVideo={onSaveRecordedVideo}
+                      />
+                    </ErrorBoundary>
+                  </div>
+                </details>
+              ) : (
+                <ErrorBoundary
+                  fallbackTitle="Interactive 3D Stage Fallback (AI MP4 Rendering Continues Normally)"
+                  resetKey={activeJob.job_id}
+                >
+                  <Stage3DPreview
+                    job={activeJob}
+                    onSynthesizeAudio={onSynthesizeAudio}
+                    onSaveRecordedVideo={onSaveRecordedVideo}
+                  />
+                </ErrorBoundary>
+              ))}
 
             {/* Google Flow Studio Storyboard & Prompt Pack */}
             {activeJob.script && (

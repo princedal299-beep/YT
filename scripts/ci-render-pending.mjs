@@ -30,7 +30,122 @@ const CHATTERBOX_SPACE = (process.env.CHATTERBOX_SPACE || 'ResembleAI/chatterbox
 const FLUX_IMAGE_SPACE = (process.env.FLUX_IMAGE_SPACE || 'black-forest-labs/FLUX.1-schnell').trim();
 const WAN_VIDEO_SPACE = (process.env.WAN_VIDEO_SPACE || 'MultimodalArt/wan2-1-fast').trim();
 const LTX_VIDEO_SPACE = (process.env.LTX_VIDEO_SPACE || 'Lightricks/LTX-Video-Distilled').trim();
+const VIDEO_QUALITY_MODE = (process.env.VIDEO_QUALITY_MODE || 'ultra').trim().toLowerCase();
 const FPS = 30;
+const MASTER_AUDIO_RATE = 48000;
+const DEFAULT_MAX_UPLOAD_BYTES = Math.round(11.4 * 1024 * 1024);
+// Strict budget so every 15-minute GitHub Actions cycle finishes cleanly with ~4.5 min headroom
+const MAX_RUN_MS = Math.max(240_000, Math.min(720_000, (Number(process.env.MAX_RUN_SECONDS) || 570) * 1000));
+const RUN_STARTED_AT = Date.now();
+const RUN_DEADLINE_MS = RUN_STARTED_AT + MAX_RUN_MS;
+
+function getQualityProfile(maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES) {
+  const isR2Large = Number(maxUploadBytes) > 20 * 1024 * 1024;
+  const isUltra = VIDEO_QUALITY_MODE !== 'fast';
+  if (isR2Large && isUltra) {
+    return {
+      isR2Large: true,
+      videoPreset: 'medium',
+      videoCrf: '17',
+      videoMaxrate: '7500k',
+      videoBufsize: '15000k',
+      audioBitrate: '256k',
+      compactCrf: '21',
+      compactAudioBitrate: '192k',
+      captureFps: 24,
+      targetMaxBytes: Math.min(Number(maxUploadBytes) - 1024 * 1024, 38 * 1024 * 1024),
+    };
+  }
+  return {
+    isR2Large: false,
+    videoPreset: 'medium',
+    videoCrf: isUltra ? '20' : '22',
+    // Sized cleanly so full 30-40s HD 1080x1920 Shorts fit inside 12 MB D1 without harsh re-encoding
+    videoMaxrate: '2200k',
+    videoBufsize: '4400k',
+    audioBitrate: '192k',
+    compactCrf: '23',
+    compactAudioBitrate: '160k',
+    captureFps: isUltra ? 20 : 15,
+    targetMaxBytes: Math.min(Number(maxUploadBytes) || DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES),
+  };
+}
+
+function resolveSubtitleFontArg() {
+  const candidates = [
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+  ];
+  const hit = candidates.find((p) => fs.existsSync(p));
+  return hit ? `fontfile='${hit}':` : '';
+}
+
+function buildMasterAudioFilter(usedSungTrack, totalDurSec) {
+  const fadeStart = Math.max(0, totalDurSec - 0.85).toFixed(3);
+  if (usedSungTrack) {
+    return `[2:a]aresample=${MASTER_AUDIO_RATE},aformat=channel_layouts=stereo,highpass=f=45,equalizer=f=3200:t=q:w=1.4:g=1.4,loudnorm=I=-14:TP=-1.5:LRA=11,afade=t=in:st=0:d=0.18,afade=t=out:st=${fadeStart}:d=0.8[aout]`;
+  }
+  return [
+    `[1:a]aresample=${MASTER_AUDIO_RATE},aformat=channel_layouts=stereo,highpass=f=75,equalizer=f=240:t=q:w=1.2:g=1.8,equalizer=f=3400:t=q:w=1.4:g=2.4,acompressor=threshold=-18dB:ratio=3:attack=8:release=120,dynaudnorm=f=150:g=7,asplit=2[v_mix][v_sc]`,
+    `[2:a]aresample=${MASTER_AUDIO_RATE},aformat=channel_layouts=stereo,volume=0.30[m_raw]`,
+    `[m_raw][v_sc]sidechaincompress=threshold=0.04:ratio=6:attack=15:release=260:makeup=1.0[m_duck]`,
+    `[v_mix][m_duck]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11,afade=t=out:st=${fadeStart}:d=0.8[aout]`,
+  ].join(';');
+}
+
+function buildSimpleAudioFilter(usedSungTrack) {
+  if (usedSungTrack) {
+    return `[2:a]aresample=${MASTER_AUDIO_RATE},aformat=channel_layouts=stereo,loudnorm=I=-14:TP=-1.5:LRA=11[aout]`;
+  }
+  return `[1:a]aresample=${MASTER_AUDIO_RATE},aformat=channel_layouts=stereo,highpass=f=75,dynaudnorm=f=150:g=7,volume=1.55[v];[2:a]aresample=${MASTER_AUDIO_RATE},aformat=channel_layouts=stereo,volume=0.18[m];[v][m]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[aout]`;
+}
+
+async function runMasterMuxFfmpeg(videoOnly, voiceFullWav, bgmWav, finalMp4, totalDur, usedSungTrack, qProfile, timeoutMs = 90_000) {
+  const attempts = [buildMasterAudioFilter(usedSungTrack, totalDur), buildSimpleAudioFilter(usedSungTrack)];
+  let lastErr;
+  for (const filterComplex of attempts) {
+    try {
+      await execFileAsync(
+        BIN_FFMPEG,
+        [
+          '-y', '-i', videoOnly, '-i', voiceFullWav, '-i', bgmWav,
+          '-filter_complex', filterComplex,
+          '-map', '0:v', '-map', '[aout]',
+          '-c:v', 'copy',
+          '-c:a', 'aac', '-b:a', qProfile.audioBitrate, '-ar', String(MASTER_AUDIO_RATE), '-ac', '2',
+          '-t', totalDur.toFixed(3), '-movflags', '+faststart', finalMp4,
+        ],
+        { timeout: timeoutMs },
+      );
+      return;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
+async function ensureUnderUploadLimit(mp4Path, outDir, label, qProfile) {
+  if (!fs.existsSync(mp4Path) || fs.statSync(mp4Path).size <= qProfile.targetMaxBytes) return;
+  const compact = path.join(outDir, `${label}_compact.mp4`);
+  await execFileAsync(
+    BIN_FFMPEG,
+    [
+      '-y', '-i', mp4Path,
+      '-c:v', 'libx264', '-profile:v', 'high', '-level', '4.1', '-pix_fmt', 'yuv420p',
+      '-preset', 'medium', '-crf', qProfile.compactCrf,
+      '-maxrate', qProfile.isR2Large ? '5500k' : '2700k',
+      '-bufsize', qProfile.isR2Large ? '11000k' : '5400k',
+      '-c:a', 'aac', '-b:a', qProfile.compactAudioBitrate, '-ar', String(MASTER_AUDIO_RATE), '-ac', '2',
+      '-movflags', '+faststart', compact,
+    ],
+    { timeout: 120_000 },
+  );
+  if (fs.existsSync(compact) && fs.statSync(compact).size > 1024) {
+    fs.renameSync(compact, mp4Path);
+  }
+}
 
 if (!WORKER_URL || !CRON_TOKEN) {
   console.error('Missing CLOUDFLARE_WORKER_URL or CRON_AUTH_TOKEN environment variables.');
@@ -217,9 +332,10 @@ function midiToFreq(midi) {
  * matching storybox-3d/src/engine/audioEngine.ts
  */
 function synthesizeMarimbaMelodyWav(wavPath, durationSec, preset = 'twinkle', bpm = 110, seedHint = 0) {
-  const sampleRate = 24000;
+  const sampleRate = 44100;
   const totalSamples = Math.max(sampleRate * 2, Math.floor(sampleRate * durationSec));
-  const samples = new Float32Array(totalSamples);
+  const left = new Float32Array(totalSamples);
+  const right = new Float32Array(totalSamples);
   const melodyKeys = Object.keys(NURSERY_MELODIES);
   const melody = NURSERY_MELODIES[preset] || NURSERY_MELODIES[melodyKeys[Math.abs(seedHint) % melodyKeys.length]];
   // Transpose key per video so videos NEVER sound like the same tune!
@@ -228,6 +344,14 @@ function synthesizeMarimbaMelodyWav(wavPath, durationSec, preset = 'twinkle', bp
   const secPerBeat = 60 / Math.max(84, Math.min(134, bpm));
   const isGentle = /lullaby|sleep|twinkle|starlight/.test(preset);
 
+  const addStereo = (idx, sample, pan = 0) => {
+    const p = Math.max(-1, Math.min(1, pan));
+    const lGain = Math.sqrt(0.5 * (1 - p));
+    const rGain = Math.sqrt(0.5 * (1 + p));
+    left[idx] += sample * lGain;
+    right[idx] += sample * rGain;
+  };
+
   let t = 0.04;
   let noteIdx = 0;
   let beatIdx = 0;
@@ -235,62 +359,64 @@ function synthesizeMarimbaMelodyWav(wavPath, durationSec, preset = 'twinkle', bp
     const note = melody[noteIdx % melody.length];
     const dur = note.beats * secPerBeat;
 
-    // 1. Melody: warm wooden marimba + bright glockenspiel chime harmonic
+    // 1. Melody: warm wooden marimba + bright glockenspiel chime harmonic (slight stereo spread)
     if (note.midi > 0) {
       const shifted = note.midi + semiShift;
       const freq = midiToFreq(shifted);
-      const maxDur = Math.min(dur * 1.25, isGentle ? 1.2 : 0.78);
+      const maxDur = Math.min(dur * 1.3, isGentle ? 1.35 : 0.85);
       const startSample = Math.floor(t * sampleRate);
       const endSample = Math.min(totalSamples, startSample + Math.floor(maxDur * sampleRate));
+      const pan = Math.sin(noteIdx * 0.7) * 0.25;
       for (let s = startSample; s < endSample; s += 1) {
         const dt = (s - startSample) / sampleRate;
-        const attack = Math.min(1, dt / 0.012);
-        const body = Math.sin(2 * Math.PI * freq * dt) * 0.24 * Math.exp((-dt * (isGentle ? 3.2 : 5.0)) / maxDur);
-        const bell = Math.sin(2 * Math.PI * freq * 2 * dt) * (isGentle ? 0.09 : 0.07) * Math.exp(-dt * 9.5);
-        const sparkle = Math.sin(2 * Math.PI * freq * 3 * dt) * 0.03 * Math.exp(-dt * 18);
-        samples[s] += attack * (body + bell + sparkle);
+        const attack = Math.min(1, dt / 0.01);
+        const body = Math.sin(2 * Math.PI * freq * dt) * 0.25 * Math.exp((-dt * (isGentle ? 3.0 : 4.8)) / maxDur);
+        const bell = Math.sin(2 * Math.PI * freq * 2 * dt) * (isGentle ? 0.10 : 0.08) * Math.exp(-dt * 9.0);
+        const sparkle = Math.sin(2 * Math.PI * freq * 3 * dt) * 0.035 * Math.exp(-dt * 16.5);
+        addStereo(s, attack * (body + bell + sparkle), pan);
       }
     }
 
-    // 2. Chord accompaniment: gentle ukulele / piano triad strum + warm triangle bass
+    // 2. Chord accompaniment: warm stereo ukulele / piano triad strum + triangle bass
     if (note.bass) {
       const rootMidi = note.bass + semiShift;
       const triad = [rootMidi + 12, rootMidi + 16, rootMidi + 19];
       for (let ti = 0; ti < triad.length; ti += 1) {
         const cFreq = midiToFreq(triad[ti]);
-        const cStart = Math.floor((t + ti * (isGentle ? 0.05 : 0.022)) * sampleRate);
-        const cMax = Math.min(dur * 1.4, isGentle ? 1.3 : 0.65);
+        const cStart = Math.floor((t + ti * (isGentle ? 0.048 : 0.02)) * sampleRate);
+        const cMax = Math.min(dur * 1.45, isGentle ? 1.4 : 0.72);
         const cEnd = Math.min(totalSamples, cStart + Math.floor(cMax * sampleRate));
+        const cPan = -0.35 + ti * 0.35;
         for (let s = cStart; s < cEnd; s += 1) {
           const dt = (s - cStart) / sampleRate;
-          const atk = Math.min(1, dt / 0.018);
-          const env = atk * Math.exp((-dt * (isGentle ? 2.8 : 6.0)) / cMax);
-          samples[s] += Math.sin(2 * Math.PI * cFreq * dt) * (isGentle ? 0.065 : 0.075) * env;
+          const atk = Math.min(1, dt / 0.015);
+          const env = atk * Math.exp((-dt * (isGentle ? 2.6 : 5.6)) / cMax);
+          addStereo(s, Math.sin(2 * Math.PI * cFreq * dt) * (isGentle ? 0.07 : 0.08) * env, cPan);
         }
       }
 
       const bFreq = midiToFreq(rootMidi);
-      const bMax = Math.min(dur * 1.45, 1.05);
+      const bMax = Math.min(dur * 1.5, 1.1);
       const startSample = Math.floor(t * sampleRate);
       const endSample = Math.min(totalSamples, startSample + Math.floor(bMax * sampleRate));
       for (let s = startSample; s < endSample; s += 1) {
         const dt = (s - startSample) / sampleRate;
-        const attack = Math.min(1, dt / 0.028);
-        const decay = Math.exp((-dt * 3.5) / bMax);
+        const attack = Math.min(1, dt / 0.025);
+        const decay = Math.exp((-dt * 3.2) / bMax);
         const triPhase = (dt * bFreq) % 1;
-        samples[s] += (4 * Math.abs(triPhase - 0.5) - 1) * 0.2 * attack * decay;
+        addStereo(s, (4 * Math.abs(triPhase - 0.5) - 1) * 0.22 * attack * decay, 0);
       }
     }
 
-    // 3. Soft shaker / clap groove for upbeat rhymes & quizzes
+    // 3. Soft shaker / clap groove panned subtly right for upbeat rhymes & quizzes
     if (!isGentle && (beatIdx % 2 === 1)) {
       const shStart = Math.floor(t * sampleRate);
-      const shLen = Math.floor(0.045 * sampleRate);
+      const shLen = Math.floor(0.05 * sampleRate);
       const shEnd = Math.min(totalSamples, shStart + shLen);
       for (let s = shStart; s < shEnd; s += 1) {
         const dt = (s - shStart) / sampleRate;
         const noise = ((Math.sin(s * 12.9898) * 43758.5453) % 1) * 2 - 1;
-        samples[s] += noise * 0.032 * Math.exp(-dt * 55);
+        addStereo(s, noise * 0.036 * Math.exp(-dt * 52), 0.32);
       }
     }
 
@@ -299,7 +425,16 @@ function synthesizeMarimbaMelodyWav(wavPath, durationSec, preset = 'twinkle', bp
     beatIdx += 1;
   }
 
-  const pcmBytes = totalSamples * 2;
+  // Gentle studio slapback warmth echo (125ms & 215ms crossed stereo)
+  const delay1 = Math.floor(0.125 * sampleRate);
+  const delay2 = Math.floor(0.215 * sampleRate);
+  for (let s = delay2; s < totalSamples; s += 1) {
+    left[s] += right[s - delay1] * 0.14 + left[s - delay2] * 0.06;
+    right[s] += left[s - delay1] * 0.14 + right[s - delay2] * 0.06;
+  }
+
+  const channels = 2;
+  const pcmBytes = totalSamples * channels * 2;
   const buf = Buffer.alloc(44 + pcmBytes);
   buf.write('RIFF', 0);
   buf.writeUInt32LE(36 + pcmBytes, 4);
@@ -307,17 +442,19 @@ function synthesizeMarimbaMelodyWav(wavPath, durationSec, preset = 'twinkle', bp
   buf.write('fmt ', 12);
   buf.writeUInt32LE(16, 16);
   buf.writeUInt16LE(1, 20);
-  buf.writeUInt16LE(1, 22);
+  buf.writeUInt16LE(channels, 22);
   buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(sampleRate * 2, 28);
-  buf.writeUInt16LE(2, 32);
+  buf.writeUInt32LE(sampleRate * channels * 2, 28);
+  buf.writeUInt16LE(channels * 2, 32);
   buf.writeUInt16LE(16, 34);
   buf.write('data', 36);
   buf.writeUInt32LE(pcmBytes, 40);
 
   for (let i = 0; i < totalSamples; i += 1) {
-    const clamped = Math.max(-0.92, Math.min(0.92, samples[i]));
-    buf.writeInt16LE(Math.round(clamped * 32767), 44 + i * 2);
+    const l = Math.max(-0.92, Math.min(0.92, left[i]));
+    const r = Math.max(-0.92, Math.min(0.92, right[i]));
+    buf.writeInt16LE(Math.round(l * 32767), 44 + i * 4);
+    buf.writeInt16LE(Math.round(r * 32767), 44 + i * 4 + 2);
   }
   fs.writeFileSync(wavPath, buf);
 }
@@ -362,7 +499,7 @@ async function loadGradioClient() {
 }
 
 const gradioConnCache = new Map();
-async function connectGradioSpace(spaceId, timeoutMs = 20_000) {
+async function connectGradioSpace(spaceId, timeoutMs = 15_000) {
   const key = `space:${spaceId}`;
   if (DEAD_MODELS.has(key)) return null;
   if (gradioConnCache.has(spaceId)) return gradioConnCache.get(spaceId);
@@ -421,7 +558,7 @@ async function extractAudioToWav(rawResult, outWavPath, maxSec = 35) {
     if (!fs.existsSync(tmpRaw) || fs.statSync(tmpRaw).size < 1000) return false;
     await execFileAsync(
       BIN_FFMPEG,
-      ['-y', '-i', tmpRaw, '-t', maxSec.toFixed(3), '-ar', '24000', '-ac', '1', outWavPath],
+      ['-y', '-i', tmpRaw, '-t', maxSec.toFixed(3), '-ar', String(MASTER_AUDIO_RATE), '-ac', '2', outWavPath],
       { timeout: 30_000 },
     );
     return fs.existsSync(outWavPath) && fs.statSync(outWavPath).size > 2000;
@@ -536,10 +673,16 @@ async function downloadGradioMediaItem(rawResult, destPath) {
 async function synthesizeViaGradioSongSpace(bgmWavPath, durationSec, project) {
   if (!ENABLE_HF_SPACES) return { ok: false, engine: 'disabled' };
   const isLullaby = project.contentFormat === 'bedtime_lullaby';
-  const stylePrompt = isLullaby
-    ? `soft warm human female singer, gentle bedtime nursery rhyme lullaby, clear English singing vocals, music box, acoustic guitar, calm ${project.tempoBpm || 88} bpm`
-    : `bright cheerful human singer, catchy kids nursery rhyme song, clear playful English singing vocals, ukulele, marimba, xylophone, hand claps, bouncy ${project.tempoBpm || 118} bpm, major key`;
-  const aceLyrics = formatRhymeLyricsForSong(project.verses, false);
+  const isHindiSong = isHindiOrHinglish(`${project.title || ''} ${project.sunoLyrics || ''}`, project.language);
+  const langVocals = isHindiSong ? 'clear cheerful Hindi/Hinglish singing vocals' : 'clear playful English singing vocals';
+  const stylePrompt =
+    (project.sunoStylePrompt && String(project.sunoStylePrompt).trim()) ||
+    (isLullaby
+      ? `soft warm human female singer, gentle bedtime nursery rhyme lullaby, ${langVocals}, music box, acoustic guitar, calm ${project.tempoBpm || 88} bpm, studio master`
+      : `bright cheerful pitched kid vocalist, catchy kids nursery rhyme song, ${langVocals}, ukulele, marimba, xylophone, hand claps, bouncy ${project.tempoBpm || 122} bpm, major key, studio master`);
+  const aceLyrics =
+    (project.sunoLyrics && String(project.sunoLyrics).trim()) ||
+    formatRhymeLyricsForSong(project.verses, false);
   const diffLrc = formatRhymeLyricsForSong(project.verses, true);
 
   const spaces = [
@@ -593,7 +736,7 @@ async function synthesizeViaGradioSongSpace(bgmWavPath, durationSec, project) {
       console.log(`[${project.id}] Generating sung nursery track via HF ZeroGPU Space ${sp.id} (${epName})...`);
       const res = await Promise.race([
         client.predict(epName, payload),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('Space song timeout (120s)')), 120_000)),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('Space song timeout (70s)')), 70_000)),
       ]);
       const ok = await extractAudioToWav(res, bgmWavPath, Math.min(32, Math.max(20, durationSec)));
       if (ok) {
@@ -610,7 +753,7 @@ async function synthesizeViaGradioSongSpace(bgmWavPath, durationSec, project) {
   return { ok: false, engine: 'none' };
 }
 
-async function synthesizeViaGradioTtsSpace(spoken, outWavPath, styleHint, seedHint = 0) {
+async function synthesizeViaGradioTtsSpace(spoken, outWavPath, styleHint, seedHint = 0, language = 'en') {
   if (!ENABLE_HF_SPACES) return { ok: false, engine: 'disabled' };
   const spaces = [
     { id: QWEN_TTS_SPACE, label: 'qwen3_tts' },
@@ -627,7 +770,7 @@ async function synthesizeViaGradioTtsSpace(spoken, outWavPath, styleHint, seedHi
         epName = '/generate_voice_design';
         payload = {
           text: spoken,
-          language: 'English',
+          language: isHindiOrHinglish(spoken, language) ? 'Hindi' : 'English',
           voice_description: styleHint,
         };
       } else if (sp.label === 'chatterbox') {
@@ -655,14 +798,14 @@ async function synthesizeViaGradioTtsSpace(spoken, outWavPath, styleHint, seedHi
         payload = buildGradioArgsFromSchema(ep.params, {
           text: spoken,
           style: styleHint,
-          language: 'English',
+          language: isHindiOrHinglish(spoken, language) ? 'Hindi' : 'English',
           exaggeration: 0.78,
           fallback: { text: spoken },
         });
       }
       const res = await Promise.race([
         client.predict(epName, payload),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('Space TTS timeout (45s)')), 45_000)),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('Space TTS timeout (25s)')), 25_000)),
       ]);
       const ok = await extractAudioToWav(res, outWavPath, 16);
       if (ok) {
@@ -679,10 +822,14 @@ async function synthesizeViaGradioTtsSpace(spoken, outWavPath, styleHint, seedHi
 
 async function synthesizeLyriaOrInstrumental(bgmWavPath, durationSec, project, includeVocals = false) {
   if (!GEMINI_KEY || DEAD_MODELS.has('lyria_all')) return false;
-  const formattedSongLyrics = formatRhymeLyricsForSong(project.verses).slice(0, 420);
+  const formattedSongLyrics = (
+    (project.sunoLyrics && String(project.sunoLyrics).trim()) ||
+    formatRhymeLyricsForSong(project.verses)
+  ).slice(0, 480);
+  const styleHint = project.sunoStylePrompt ? `${project.sunoStylePrompt}. ` : '';
   const musicPrompt = includeVocals
-    ? `Joyful, natural human kids nursery rhyme song WITH warm, clear sung English vocals, ${project.tempoBpm || 118} BPM, acoustic ukulele, marimba, xylophone, playful hand claps, bright major key matching "${project.title}". Sing these rhyming lines clearly with bouncy nursery melody:\n${formattedSongLyrics}`
-    : `Joyful colorful preschool nursery rhyme music bed, ${project.tempoBpm || 116} BPM, wooden marimba, glockenspiel, bright ukulele strum, soft shaker groove, warm upright bass matching "${project.title}", no vocals, instrumental only.`;
+    ? `${styleHint}Joyful, studio-quality human kids nursery rhyme song WITH warm, crystal-clear sung vocals, ${project.tempoBpm || 118} BPM, acoustic ukulele, marimba, xylophone, playful hand claps, bright major key matching "${project.title}". Sing these rhyming lines clearly with bouncy catchy melody:\n${formattedSongLyrics}`
+    : `${styleHint}Studio-quality colorful preschool nursery rhyme music bed, ${project.tempoBpm || 116} BPM, wooden marimba, glockenspiel, bright ukulele strum, soft shaker groove, warm upright bass matching "${project.title}", no vocals, instrumental only.`;
   for (const model of ['lyria-4', 'lyria-3.5', 'lyria-3-clip-preview']) {
     if (DEAD_MODELS.has(model)) continue;
     try {
@@ -714,7 +861,7 @@ async function synthesizeLyriaOrInstrumental(bgmWavPath, durationSec, project, i
       fs.writeFileSync(tmpRaw, Buffer.from(b64, 'base64'));
       await execFileAsync(
         BIN_FFMPEG,
-        ['-y', '-stream_loop', '-1', '-i', tmpRaw, '-t', durationSec.toFixed(3), '-ar', '24000', '-ac', '1', bgmWavPath],
+        ['-y', '-stream_loop', '-1', '-i', tmpRaw, '-t', durationSec.toFixed(3), '-ar', String(MASTER_AUDIO_RATE), '-ac', '2', bgmWavPath],
         { timeout: 30_000 },
       );
       if (fs.existsSync(tmpRaw)) fs.unlinkSync(tmpRaw);
@@ -889,14 +1036,14 @@ function mapJobToStageProject(job) {
     melodyPreset = 'good_habits';
   }
 
-  // Guarantee total video length stays within 20 to 30 seconds
+  // Guarantee total video length stays between 30 and 40 seconds
   const rawTotalSec = verses.reduce((sum, v) => sum + v.durationSec, 0);
-  if (verses.length > 0 && rawTotalSec < 20) {
-    const scale = 22.0 / Math.max(1, rawTotalSec);
+  if (verses.length > 0 && rawTotalSec < 30) {
+    const scale = 34.0 / Math.max(1, rawTotalSec);
     for (const v of verses) v.durationSec = Number((v.durationSec * scale).toFixed(2));
-  } else if (verses.length > 0 && rawTotalSec > 30) {
-    const scale = 29.0 / rawTotalSec;
-    for (const v of verses) v.durationSec = Math.max(3.5, Number((v.durationSec * scale).toFixed(2)));
+  } else if (verses.length > 0 && rawTotalSec > 40) {
+    const scale = 38.0 / rawTotalSec;
+    for (const v of verses) v.durationSec = Math.max(4.0, Number((v.durationSec * scale).toFixed(2)));
   }
 
   return {
@@ -904,6 +1051,12 @@ function mapJobToStageProject(job) {
     title: script.title_working || job.publish_metadata?.title || job.source_title || 'KikiMooTv 3D',
     subtitle: script.moral_or_learning_goal || 'KikiMooTv Kids',
     contentFormat: script.content_format || 'nursery_rhyme',
+    language: script.language || 'hi-en',
+    viralArchetype: script.viral_archetype || '',
+    heroCharacterAnchor: script.hero_character_anchor || '',
+    sunoStylePrompt: script.suno_style_prompt || '',
+    sunoLyrics: script.suno_lyrics || '',
+    negativePrompt: script.negative_prompt || '',
     seedHash,
     worldTheme,
     timeOfDay,
@@ -941,6 +1094,19 @@ const EDGE_VOICE_POOL = [
   { voice: 'en-US-SteffanNeural', rate: '+1%', pitch: '+1Hz' },
 ];
 
+const HINDI_EDGE_VOICE_POOL = [
+  { voice: 'hi-IN-SwaraNeural', rate: '+4%', pitch: '+4Hz' },
+  { voice: 'hi-IN-MadhurNeural', rate: '+3%', pitch: '+3Hz' },
+];
+
+function isHindiOrHinglish(text = '', lang = '') {
+  if (/^hi\b|hi-en|hinglish|hindi/i.test(String(lang || ''))) return true;
+  if (/[\u0900-\u097F]/.test(String(text || ''))) return true;
+  return /\b(golu|gajar|suno|yaar|karo|mera|meri|chintu|bittu|laga|dekho|bhai|arey|oye|kya|hai|hum|aao|chalo|bachho|dosto|namaste|khushi|masti|naccho|naach|gao|haath|paani|sabun|tara|piko|bhaiyya|didi|raja|rani|ji)\b/i.test(
+    String(text || ''),
+  );
+}
+
 function formatTextForRhymeCadence(spoken) {
   return String(spoken || '')
     .trim()
@@ -959,36 +1125,52 @@ function formatTextForEdgeRhyme(spoken) {
     .join(' ... ');
 }
 
-async function generateSceneVoice(text, voiceName, outWavPath, characterIds = [], seedHint = 0, contentFormat = 'nursery_rhyme') {
+async function generateSceneVoice(text, voiceName, outWavPath, characterIds = [], seedHint = 0, contentFormat = 'nursery_rhyme', viralArchetype = '', language = 'en') {
   const spoken = formatTextForRhymeCadence(text);
   if (!spoken) return { ok: false, engine: 'none' };
 
-  const roleText = (characterIds || []).join(' ').toLowerCase();
+  const isHindi = isHindiOrHinglish(spoken, language);
+  const roleText = `${(characterIds || []).join(' ')} ${viralArchetype}`.toLowerCase();
   const isLullaby = contentFormat === 'bedtime_lullaby';
   const isRhyme = contentFormat === 'nursery_rhyme';
+  const langPromptNote = isHindi ? ' in authentic joyful Hindi/Hinglish kids-show tone with clear pronunciation' : '';
   let preferredGeminiVoice = voiceName || 'Kore';
   let voiceStylePrompt = isLullaby
-    ? 'Sing-speak these bedtime rhyme lines in a soft, gentle, loving human parent voice with a slow swaying musical lullaby melody and warm pauses between lines—never like flat reading'
-    : /carrot|cucumber|spinach|mango|food|fruit|veggie/.test(roleText)
-      ? 'Playful, cheeky, high-energy animated cartoon character voice with funny human comedic swagger and punchy rhythm—never dry narration'
-      : /bear|teddy|barnaby/.test(roleText)
-        ? 'Cute, bouncy, slightly goofy plush teddy bear character voice with warm toddler cartoon charm'
-        : /elephant|hathi|monkey|dino|frog/.test(roleText)
-          ? 'Bubbly, expressive cartoon animal kid voice chanting playfully in a rhythmic sing-song loop—never flat reading'
-          : isRhyme
-            ? 'Sing-song and chant these nursery rhyme lines in a bright, warm, joyful human voice with a bouncy musical beat, playful pitch lifts on the rhyming words at the end of each line, and crisp rhythmic pauses between lines—sound like a real person singing a rhyme to a happy toddler, never like reading a book'
-            : 'Perform these playful rhyme lines like a warm, friendly human kids-show host playing a singing game—natural conversational warmth, bouncy musical rhythm on rhymes, happy pitch jumps, never stiff or robotic reading';
+    ? `Sing-speak these bedtime rhyme lines${langPromptNote} in a soft, gentle, loving human parent voice with a slow swaying musical lullaby melody and warm pauses between lines—never like flat reading`
+    : /talking_veggie|carrot|cucumber|spinach|mango|food|fruit|veggie/.test(roleText)
+      ? `Playful, cheeky, high-energy animated cartoon character voice${langPromptNote} with funny human comedic swagger and punchy sing-song rhythm—never dry narration`
+      : /oops_comedy|giggle|splash/.test(roleText)
+        ? `Bubbly, surprised, giggling toddler cartoon voice${langPromptNote} delivering rhythmic comedic beats with joyful pitch lifts—never flat reading`
+        : /slide_counting|count|123/.test(roleText)
+          ? `Bright, bouncy, high-energy kids rhyme singer${langPromptNote} excitedly counting along on the beat with playful musical rises—never flat narration`
+          : /good_habit|wash|brush|clean/.test(roleText)
+            ? `Warm, catchy, cheerful kids-show helper${langPromptNote} singing a bouncy good-habit chant with crisp joyful rhythm—never robotic reading`
+            : /bear|teddy|barnaby/.test(roleText)
+              ? `Cute, bouncy, slightly goofy plush teddy bear character voice${langPromptNote} with warm toddler cartoon charm`
+              : /animal_action|elephant|hathi|monkey|dino|frog|duck/.test(roleText)
+                ? `Bubbly, expressive cartoon animal kid voice${langPromptNote} chanting playfully in a rhythmic sing-song loop—never flat reading`
+                : isRhyme
+                  ? `Sing-song and chant these nursery rhyme lines${langPromptNote} in a bright, warm, joyful human voice with a bouncy musical beat, playful pitch lifts on the rhyming words at the end of each line, and crisp rhythmic pauses between lines—sound like a real person singing a rhyme to a happy toddler, never like reading a book`
+                  : `Perform these playful rhyme lines${langPromptNote} like a warm, friendly human kids-show host playing a singing game—natural conversational warmth, bouncy musical rhythm on rhymes, happy pitch jumps, never stiff or robotic reading`;
 
-  const basePick = EDGE_VOICE_POOL[Math.abs(seedHint) % EDGE_VOICE_POOL.length];
-  let edgeProfile = isLullaby
-    ? { voice: basePick.voice, rate: '-7%', pitch: '-2Hz' }
-    : /carrot|spinach|bear|teddy|dino/.test(roleText)
-      ? { voice: 'en-US-SteffanNeural', rate: '+4%', pitch: '+3Hz' }
-      : /helper|officer|parent|teacher|mom|dad/.test(roleText)
-        ? { voice: 'en-US-AriaNeural', rate: '+2%', pitch: '+3Hz' }
-        : /singer|star|sunny|quiz|chorus/.test(roleText)
-          ? { voice: EDGE_VOICE_POOL[Math.abs(seedHint + 2) % EDGE_VOICE_POOL.length].voice, rate: '+4%', pitch: '+5Hz' }
-          : basePick;
+  const basePick = isHindi
+    ? HINDI_EDGE_VOICE_POOL[Math.abs(seedHint) % HINDI_EDGE_VOICE_POOL.length]
+    : EDGE_VOICE_POOL[Math.abs(seedHint) % EDGE_VOICE_POOL.length];
+  let edgeProfile = isHindi
+    ? isLullaby
+      ? { voice: 'hi-IN-SwaraNeural', rate: '-5%', pitch: '-1Hz' }
+      : /veggie|carrot|bear|dino|oops|comedy/.test(roleText)
+        ? { voice: 'hi-IN-MadhurNeural', rate: '+5%', pitch: '+4Hz' }
+        : basePick
+    : isLullaby
+      ? { voice: basePick.voice, rate: '-7%', pitch: '-2Hz' }
+      : /carrot|spinach|bear|teddy|dino/.test(roleText)
+        ? { voice: 'en-US-SteffanNeural', rate: '+4%', pitch: '+3Hz' }
+        : /helper|officer|parent|teacher|mom|dad/.test(roleText)
+          ? { voice: 'en-US-AriaNeural', rate: '+2%', pitch: '+3Hz' }
+          : /singer|star|sunny|quiz|chorus/.test(roleText)
+            ? { voice: EDGE_VOICE_POOL[Math.abs(seedHint + 2) % EDGE_VOICE_POOL.length].voice, rate: '+4%', pitch: '+5Hz' }
+            : basePick;
 
   if (GEMINI_KEY && !DEAD_MODELS.has('gemini_tts_all')) {
     const primary25 = rotateModels(['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts'], seedHint);
@@ -996,13 +1178,17 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
     const ttsCandidates = [...primary25, ...extraModels].filter((m) => !DEAD_MODELS.has(m));
     for (const model of ttsCandidates) {
       try {
+        // Gemini 3.8 TTS reads inline direction prefixes aloud; send clean lyrics only there while keeping sing-song prompts on Gemini 2.5 TTS
+        const ttsText = /^gemini-2\.5-/.test(model)
+          ? `${voiceStylePrompt}:\n\n${spoken}`
+          : spoken.replace(/\s*\n+\s*/g, ' ... ');
         const r = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
             body: JSON.stringify({
-              contents: [{ role: 'user', parts: [{ text: `${voiceStylePrompt}:\n\n${spoken}` }] }],
+              contents: [{ role: 'user', parts: [{ text: ttsText }] }],
               generationConfig: {
                 responseModalities: ['AUDIO'],
                 speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: preferredGeminiVoice } } },
@@ -1036,7 +1222,7 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
   }
 
   // Expressive ZeroGPU TTS Spaces (Qwen3-TTS -> Chatterbox) before Edge TTS
-  const spaceTts = await synthesizeViaGradioTtsSpace(spoken, outWavPath, voiceStylePrompt, seedHint);
+  const spaceTts = await synthesizeViaGradioTtsSpace(spoken, outWavPath, voiceStylePrompt, seedHint, language);
   if (spaceTts.ok) {
     return spaceTts;
   }
@@ -1051,7 +1237,7 @@ async function generateSceneVoice(text, voiceName, outWavPath, characterIds = []
       { timeout: 30_000 },
     );
     if (fs.existsSync(mp3Tmp)) {
-      await execFileAsync(BIN_FFMPEG, ['-y', '-i', mp3Tmp, '-ar', '24000', '-ac', '1', outWavPath], { timeout: 30_000 });
+      await execFileAsync(BIN_FFMPEG, ['-y', '-i', mp3Tmp, '-ar', String(MASTER_AUDIO_RATE), '-ac', '2', outWavPath], { timeout: 30_000 });
       fs.unlinkSync(mp3Tmp);
       return { ok: fs.existsSync(outWavPath), engine: `edge:${edgeProfile.voice}` };
     }
@@ -1087,17 +1273,25 @@ function cleanSubtitle(str, maxLen = 58) {
 }
 
 function buildPhotorealPixarPrompt(verse, project) {
-  const isNursery3D = /123|one two three|slide|humpty|grocery|eeny meeny|safari|litter|clean|habits|playground|nursery|rhyme|song|wheels/.test(
-    `${project.title || ''} ${verse.visualPrompt || ''} ${verse.lyric || ''}`.toLowerCase(),
+  const isNursery3D = /123|one two three|slide|humpty|grocery|eeny meeny|safari|litter|clean|habits|playground|nursery|rhyme|song|wheels|slide_counting|good_habit/.test(
+    `${project.title || ''} ${project.viralArchetype || ''} ${verse.visualPrompt || ''} ${verse.lyric || ''}`.toLowerCase(),
   );
   const styleAnchor = isNursery3D
-    ? 'Vibrant CoComelon and Pixar 3D CGI animated kids nursery rhyme style, cute rounded toddler characters with large sparkling eyes and colorful outfits, bright sunlit playground / grocery store / safari / neighborhood setting, smooth subsurface animation look, soft global illumination, 9:16 vertical framing, NO text, NO captions, NO watermarks.'
-    : 'Ultra-detailed cinematic 9:16 vertical frame, photorealistic cute expressive toddler kids or Disney Pixar 3D CGI animated talking character/food with huge glossy eyes, natural hair/skin/plush textures, warm golden daylight, shallow bokeh background, vibrant kid-safe colors, NO text, NO captions, NO watermarks.';
+    ? 'Feature-film Pixar and Disney Junior 3D CGI animation still, ultra-crisp global illumination, soft subsurface scattering, rounded expressive toddler characters with huge glossy sparkling eyes, vibrant sunlit colors, shallow cinematic depth of field, 9:16 vertical composition, 4K render quality, NO text, NO captions, NO subtitles, NO watermarks.'
+    : 'Ultra-detailed feature-film Pixar 3D CGI vertical frame, adorable expressive animated character with huge glossy eyes, rich plush/skin/fabric micro-textures, warm golden cinematic rim lighting, dreamy bokeh background, vibrant joyful palette, 9:16 vertical framing, 4K render quality, NO text, NO captions, NO subtitles, NO watermarks.';
+  const heroAnchor = project.heroCharacterAnchor
+    ? `Consistent lead character (keep IDENTICAL face, proportions, eyes, and outfit in every shot): ${project.heroCharacterAnchor}.`
+    : '';
+  const negLine = project.negativePrompt ? `Avoid: ${project.negativePrompt}.` : '';
   return [
     styleAnchor,
+    heroAnchor,
     `Story: ${project.title}.`,
-    `Scene action: ${verse.visualPrompt || verse.lyric}.`,
-  ].join(' ');
+    `Shot action: ${verse.visualPrompt || verse.lyric}.`,
+    negLine,
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 let cachedHfClient = null;
@@ -1199,13 +1393,13 @@ async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx 
         const res = await Promise.race([
           client.predict('/infer', {
             prompt: fullPrompt,
-            seed: Math.abs(seedHint) % 2147483647,
-            randomize_seed: true,
-            width: 720,
-            height: 1280,
+            seed: Math.abs(hashJobSeed(project.id)) % 2147483647,
+            randomize_seed: false,
+            width: 768,
+            height: 1344,
             num_inference_steps: 4,
           }),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('FLUX Space timeout (60s)')), 60_000)),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('FLUX Space timeout (45s)')), 45_000)),
         ]);
         if (await downloadGradioMediaItem(res, outPath)) {
           return true;
@@ -1223,7 +1417,8 @@ async function generateSceneKeyframe(verse, project, outPath, hfState, sceneIdx 
 
 async function generateSceneSpaceVideo(verse, project, keyframePath, outMp4Path, sceneIdx = 0) {
   if (!ENABLE_HF_SPACES) return false;
-  const motionPrompt = `Smooth lively Pixar 3D CGI animation, ${verse.visualPrompt || verse.lyric}, expressive blinking eyes, happy mouth movement, cute bouncing gestures, bright warm daylight`;
+  const heroTag = project.heroCharacterAnchor ? `${project.heroCharacterAnchor.slice(0, 140)}, ` : '';
+  const motionPrompt = `Lively feature-film Pixar 3D CGI animation in continuous motion, consistent character face and outfit (${heroTag}), ${verse.visualPrompt || verse.lyric}, expressive head bobbing, joyful blinking eyes, animated lip-sync talking and laughing mouth, bouncy dancing arms and legs, floating sunlit sparkles and particles, dynamic smooth cinematic camera tracking push-in, bright warm daylight, crisp sharp focus`;
   if (keyframePath && fs.existsSync(keyframePath) && WAN_VIDEO_SPACE && !DEAD_MODELS.has(`space:${WAN_VIDEO_SPACE}`)) {
     const client = await connectGradioSpace(WAN_VIDEO_SPACE, 18_000);
     if (client) {
@@ -1236,13 +1431,13 @@ async function generateSceneSpaceVideo(verse, project, keyframePath, outMp4Path,
             prompt: motionPrompt,
             height: 896,
             width: 512,
-            duration_seconds: 3,
+            duration_seconds: 4,
             guidance_scale: 1,
-            steps: 4,
-            seed: 42,
-            randomize_seed: true,
+            steps: 6,
+            seed: Math.abs(hashJobSeed(`${project.id}:wan:${sceneIdx}`)) % 2147483647,
+            randomize_seed: false,
           }),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('Wan2.1 Space timeout (90s)')), 90_000)),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('Wan2.1 Space timeout (65s)')), 65_000)),
         ]);
         if (await downloadGradioMediaItem(res, outMp4Path)) {
           return WAN_VIDEO_SPACE;
@@ -1266,14 +1461,14 @@ async function generateSceneSpaceVideo(verse, project, keyframePath, outMp4Path,
             height_ui: 896,
             width_ui: 512,
             mode: 'image-to-video',
-            duration_ui: 3,
-            ui_frames_to_use: 9,
-            seed_ui: 42,
-            randomize_seed: true,
+            duration_ui: 4,
+            ui_frames_to_use: 17,
+            seed_ui: Math.abs(hashJobSeed(`${project.id}:ltx:${sceneIdx}`)) % 2147483647,
+            randomize_seed: false,
             ui_guidance_scale: 1,
             improve_texture_flag: true,
           }),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('LTX Space timeout (90s)')), 90_000)),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('LTX Space timeout (65s)')), 65_000)),
         ]);
         if (await downloadGradioMediaItem(res, outMp4Path)) {
           return LTX_VIDEO_SPACE;
@@ -1315,7 +1510,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
             inputs: imgBlob,
             parameters: { prompt: motionPrompt },
           },
-          { signal: AbortSignal.timeout(90_000) },
+          { signal: AbortSignal.timeout(55_000) },
         );
         const buf = Buffer.from(await vidBlob.arrayBuffer());
         if (buf.byteLength > 15_000) {
@@ -1345,7 +1540,7 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
           provider: 'hf-inference',
           inputs: buildPhotorealPixarPrompt(verse, project) + ' ' + motionPrompt,
         },
-        { signal: AbortSignal.timeout(90_000) },
+        { signal: AbortSignal.timeout(55_000) },
       );
       const buf = Buffer.from(await vidBlob.arrayBuffer());
       if (buf.byteLength > 15_000) {
@@ -1365,9 +1560,10 @@ async function generateSceneHfVideo(verse, project, keyframePath, outMp4Path, hf
   return false;
 }
 
-async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState) {
-  const { verseTimings, totalDur, voiceFullWav, bgmWav } = audioBundle;
+async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState, qProfile = getQualityProfile()) {
+  const { verseTimings, totalDur, voiceFullWav, bgmWav, usedSungLyria } = audioBundle;
   const segList = new Array(verseTimings.length);
+  const fontArg = resolveSubtitleFontArg();
   let hfCount = 0;
   let keyframeCount = 0;
   let aborted = false;
@@ -1378,6 +1574,10 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
     while (!aborted) {
       const i = cursor++;
       if (i >= verseTimings.length) return;
+      if (Date.now() > hfState.deadlineMs) {
+        aborted = true;
+        return;
+      }
       const v = verseTimings[i];
       const pngPath = path.join(outDir, `${project.id}_kf_${i}.png`);
       const rawVidPath = path.join(outDir, `${project.id}_hf_${i}.mp4`);
@@ -1386,7 +1586,8 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
       const hasKeyframe = await generateSceneKeyframe(v, project, pngPath, hfState, i);
       if (hasKeyframe) keyframeCount += 1;
 
-      const hfModel = await generateSceneHfVideo(v, project, hasKeyframe ? pngPath : null, rawVidPath, hfState, i);
+      const allowVideoAnim = Date.now() < hfState.deadlineMs - 15_000;
+      const hfModel = allowVideoAnim ? await generateSceneHfVideo(v, project, hasKeyframe ? pngPath : null, rawVidPath, hfState, i) : false;
       if (hfModel) hfCount += 1;
 
       if (!hfModel && !hasKeyframe) {
@@ -1394,44 +1595,62 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
         return;
       }
 
-      const subText = cleanSubtitle(v.lyric, 42).replace(/'/g, '');
-      const captionVf = `drawbox=x=54:y=1530:w=972:h=160:color=0x0f172a@0.72:t=fill,drawtext=text='${subText}':x=(w-text_w)/2:y=1590:fontsize=40:fontcolor=white`;
+      const subText = cleanSubtitle(v.lyric, 42).replace(/[':\\]/g, '');
+      const captionVf = `drawtext=${fontArg}text='${subText}':x=(w-text_w)/2:y=1420+sin(t*4)*8:fontsize=56:fontcolor=white:borderw=5:bordercolor=0x111827@0.92:shadowx=2:shadowy=4:shadowcolor=black@0.55:alpha='if(lt(t,0.22),t/0.22,1)'`;
+      const encArgs = [
+        '-an', '-c:v', 'libx264', '-profile:v', 'high', '-level', '4.1', '-pix_fmt', 'yuv420p',
+        '-preset', qProfile.videoPreset, '-crf', qProfile.videoCrf,
+        '-maxrate', qProfile.videoMaxrate, '-bufsize', qProfile.videoBufsize,
+      ];
 
       if (hfModel) {
-        const baseVf = `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=${FPS}`;
+        const baseVf = `scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,unsharp=3:3:0.35,setsar=1,fps=${FPS}`;
         try {
           await execFileAsync(
             BIN_FFMPEG,
-            ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', `${baseVf},${captionVf}`, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '22', segPath],
-            { timeout: 90_000 },
+            ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', `${baseVf},${captionVf}`, ...encArgs, segPath],
+            { timeout: 120_000 },
           );
         } catch {
           await execFileAsync(
             BIN_FFMPEG,
-            ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', baseVf, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '23', segPath],
-            { timeout: 90_000 },
+            ['-y', '-stream_loop', '-1', '-i', rawVidPath, '-t', v.actualDur.toFixed(3), '-vf', baseVf, ...encArgs, segPath],
+            { timeout: 120_000 },
           );
         }
       } else {
-        const frames = Math.round(v.actualDur * FPS);
-        const panExpr = i % 2 === 0 ? "iw/2-(iw/zoom/2)+on*0.35" : "iw/2-(iw/zoom/2)-on*0.35";
-        const baseVf = `scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='min(zoom+0.0012,1.14)':x='${panExpr}':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=${FPS}`;
+        const frames = Math.max(2, Math.round(v.actualDur * FPS));
+        // Dynamic lively motion: 2160x3840 lanczos supersampling + beat-synced zoom bounce + diagonal smooth sway + warm breathing glow
+        const zoomExpr =
+          i % 3 === 0
+            ? `min(1.02+on*0.0014+sin(on*0.18)*0.012,1.20)`
+            : i % 3 === 1
+              ? `max(1.18-on*0.0012+sin(on*0.20)*0.012,1.02)`
+              : `min(1.04+abs(sin(on*0.09))*0.12,1.18)`;
+        const panExpr =
+          i % 3 === 0
+            ? `iw/2-(iw/zoom/2)+sin(on*0.11)*46`
+            : i % 3 === 1
+              ? `iw/2-(iw/zoom/2)-on*0.55+sin(on*0.14)*24`
+              : `iw/2-(iw/zoom/2)+on*0.55-sin(on*0.14)*24`;
+        const tiltExpr = `ih/2-(ih/zoom/2)+sin(on*0.16)*26`;
+        const baseVf = `scale=2160:3840:force_original_aspect_ratio=increase:flags=lanczos,crop=2160:3840,zoompan=z='${zoomExpr}':x='${panExpr}':y='${tiltExpr}':d=${frames}:s=1080x1920:fps=${FPS},eq=brightness='0.015*sin(t*3.2)':saturation=1.06,unsharp=3:3:0.35,setsar=1`;
         try {
           await execFileAsync(
             BIN_FFMPEG,
-            ['-y', '-i', pngPath, '-vf', `${baseVf},${captionVf}`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '22', '-t', v.actualDur.toFixed(3), segPath],
-            { timeout: 90_000 },
+            ['-y', '-i', pngPath, '-vf', `${baseVf},${captionVf}`, ...encArgs, '-t', v.actualDur.toFixed(3), segPath],
+            { timeout: 120_000 },
           );
         } catch {
           await execFileAsync(
             BIN_FFMPEG,
-            ['-y', '-i', pngPath, '-vf', baseVf, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '23', '-t', v.actualDur.toFixed(3), segPath],
-            { timeout: 90_000 },
+            ['-y', '-i', pngPath, '-vf', baseVf, ...encArgs, '-t', v.actualDur.toFixed(3), segPath],
+            { timeout: 120_000 },
           );
         }
       }
 
-      segList[i] = `file '${segPath.replace(/'/g, "'\\''")}'`;
+      segList[i] = segPath;
     }
   }
   await Promise.all(Array.from({ length: CONCURRENCY }, () => workerTask()));
@@ -1439,35 +1658,57 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
     return null;
   }
 
-  const listTxt = path.join(outDir, `${project.id}_ailist.txt`);
   const videoOnly = path.join(outDir, `${project.id}_aiv.mp4`);
   const finalMp4 = path.join(outDir, `${project.id}_ai.mp4`);
-  fs.writeFileSync(listTxt, segList.join('\n'));
-  await execFileAsync(BIN_FFMPEG, ['-y', '-f', 'concat', '-safe', '0', '-i', listTxt, '-c', 'copy', videoOnly], { timeout: 60_000 });
-  await execFileAsync(
-    BIN_FFMPEG,
-    [
-      '-y', '-i', videoOnly, '-i', voiceFullWav, '-i', bgmWav,
-      '-filter_complex', '[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
-      '-map', '0:v', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-t', totalDur.toFixed(3), '-movflags', '+faststart', finalMp4,
-    ],
-    { timeout: 60_000 },
-  );
 
-  if (fs.existsSync(finalMp4) && fs.statSync(finalMp4).size > 11.5 * 1024 * 1024) {
-    const compact = path.join(outDir, `${project.id}_ai_compact.mp4`);
-    await execFileAsync(
-      BIN_FFMPEG,
-      ['-y', '-i', finalMp4, '-c:v', 'libx264', '-preset', 'fast', '-crf', '27', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', compact],
-      { timeout: 60_000 },
-    );
-    fs.renameSync(compact, finalMp4);
+  // Smooth cinematic xfade transitions between shots (with clean concat fallback)
+  let stitched = false;
+  if (segList.length >= 2) {
+    try {
+      const fadeDur = 0.35;
+      const transitions = ['fade', 'smoothleft', 'smoothup', 'circleopen'];
+      const inputs = segList.flatMap((p) => ['-i', p]);
+      const parts = [];
+      let runningDur = verseTimings[0].actualDur;
+      let prev = '0:v';
+      for (let i = 1; i < segList.length; i += 1) {
+        const outLabel = i === segList.length - 1 ? 'vxfade' : `vx${i}`;
+        const offset = Math.max(0.2, runningDur - fadeDur * i).toFixed(3);
+        const tr = transitions[(i - 1) % transitions.length];
+        parts.push(`[${prev}][${i}:v]xfade=transition=${tr}:duration=${fadeDur}:offset=${offset}[${outLabel}]`);
+        prev = outLabel;
+        runningDur += verseTimings[i].actualDur;
+      }
+      await execFileAsync(
+        BIN_FFMPEG,
+        [
+          '-y', ...inputs,
+          '-filter_complex', parts.join(';'),
+          '-map', '[vxfade]',
+          '-c:v', 'libx264', '-profile:v', 'high', '-level', '4.1', '-pix_fmt', 'yuv420p',
+          '-preset', qProfile.videoPreset, '-crf', qProfile.videoCrf,
+          '-maxrate', qProfile.videoMaxrate, '-bufsize', qProfile.videoBufsize,
+          videoOnly,
+        ],
+        { timeout: 120_000 },
+      );
+      stitched = fs.existsSync(videoOnly) && fs.statSync(videoOnly).size > 5000;
+    } catch {
+      stitched = false;
+    }
   }
+  if (!stitched) {
+    const listTxt = path.join(outDir, `${project.id}_ailist.txt`);
+    fs.writeFileSync(listTxt, segList.map((s) => `file '${s.replace(/'/g, "'\\''")}'`).join('\n'));
+    await execFileAsync(BIN_FFMPEG, ['-y', '-f', 'concat', '-safe', '0', '-i', listTxt, '-c', 'copy', videoOnly], { timeout: 60_000 });
+  }
+  await runMasterMuxFfmpeg(videoOnly, voiceFullWav, bgmWav, finalMp4, totalDur, Boolean(usedSungLyria), qProfile, 90_000);
+  await ensureUnderUploadLimit(finalMp4, outDir, `${project.id}_ai`, qProfile);
 
   return {
     mp4Path: finalMp4,
     engineKey: hfCount > 0 ? 'hf_wan22_i2v' : 'gemini_pixar_motion',
-    summary: hfCount > 0 ? `HF Diffusion Video (${hfCount}/${verseTimings.length} scenes) + Gemini/FLUX Pixar (${keyframeCount})` : `Gemini/FLUX Photoreal Pixar Motion (${keyframeCount}/${verseTimings.length} scenes)`,
+    summary: hfCount > 0 ? `HQ AI Diffusion (${hfCount}/${verseTimings.length} scenes) + Pixar (${keyframeCount}) + 48kHz Stereo Master` : `HQ Pixar Motion (${keyframeCount}/${verseTimings.length} scenes) + 48kHz Stereo Master`,
   };
 }
 
@@ -1505,10 +1746,11 @@ async function prepareSyncedAudio(project, outDir) {
   const voiceFullWav = path.join(outDir, `${project.id}_voice_full.wav`);
   const bgmWav = path.join(outDir, `${project.id}_bgm.wav`);
   const lyricBlob = `${project.title || ''} ${project.verses.map((v) => `${v.spokenText} ${(v.characterIds || []).join(' ')}`).join(' ')}`.toLowerCase();
-  const isDialogueComedySkit = /\b(carrot|cucumber|spinach|mango|litter|trash|bin|sorry|skit)\b/.test(lyricBlob) && !/\b(lullaby|sing along|melody)\b/.test(lyricBlob);
+  const isDialogueComedySkit = /\b(litter|trash|bin|sorry|skit)\b/.test(lyricBlob) && !project.sunoLyrics && !/\b(lullaby|sing along|melody|rhyme)\b/.test(lyricBlob);
   const wantsSong =
     !isDialogueComedySkit &&
-    (project.contentFormat === 'nursery_rhyme' ||
+    (Boolean(project.sunoLyrics && String(project.sunoLyrics).trim()) ||
+      project.contentFormat === 'nursery_rhyme' ||
       project.contentFormat === 'bedtime_lullaby' ||
       (project.contentFormat === 'moral_story' && /\b(song|rhyme|sing|wash|clean|brush|lullaby)\b/.test(lyricBlob)));
 
@@ -1516,19 +1758,19 @@ async function prepareSyncedAudio(project, outDir) {
   // so we skip robotic speech TTS completely when a real sung track succeeds!
   if (wantsSong) {
     const rawTotal = project.verses.reduce((sum, v) => sum + (Number(v.durationSec) || 5), 0);
-    const estTotal = Math.min(30, Math.max(20.5, rawTotal));
+    const estTotal = Math.min(40, Math.max(32.0, rawTotal));
     const lyriaOk = await synthesizeLyriaOrInstrumental(bgmWav, estTotal + 0.4, project, true);
     const songRes = lyriaOk
       ? { ok: true, engine: 'lyria' }
       : await synthesizeViaGradioSongSpace(bgmWav, estTotal + 0.4, project);
     if (songRes.ok) {
-      const sungDur = Math.min(30.5, Math.max(20.0, await probeDurationSec(bgmWav, estTotal)));
+      const sungDur = Math.min(40.0, Math.max(30.0, await probeDurationSec(bgmWav, estTotal)));
       const weightSum = Math.max(1, project.verses.reduce((s, v) => s + Math.max(1, v.durationSec), 0));
       let cursor = 0;
       const verseTimings = project.verses.map((v, idx) => {
         const share =
           idx === project.verses.length - 1
-            ? Math.max(2.5, sungDur - cursor)
+            ? Math.max(3.5, sungDur - cursor)
             : (Math.max(1, v.durationSec) / weightSum) * sungDur;
         const startSec = cursor;
         cursor += share;
@@ -1557,13 +1799,15 @@ async function prepareSyncedAudio(project, outDir) {
       v.characterIds,
       project.seedHash + i,
       project.contentFormat,
+      project.viralArchetype,
+      project.language,
     );
     const hasVoice = Boolean(voiceRes.ok);
     if (i < project.verses.length - 1) {
       await new Promise((r) => setTimeout(r, 350));
     }
     const voiceDur = hasVoice ? await probeDurationSec(rawWav, 3.8) : 0;
-    const minShare = Math.max(4.0, 20.5 / Math.max(1, project.verses.length));
+    const minShare = Math.max(4.5, 32.0 / Math.max(1, project.verses.length));
     const dur = Math.max(v.durationSec, voiceDur + 0.55, minShare);
 
     console.log(`Verse ${i + 1}: engine=${voiceRes.engine}, spoken_dur=${voiceDur.toFixed(2)}s, verse_dur=${dur.toFixed(2)}s`);
@@ -1571,7 +1815,7 @@ async function prepareSyncedAudio(project, outDir) {
     if (hasVoice) {
       await execFileAsync(
         BIN_FFMPEG,
-        ['-y', '-i', rawWav, '-af', `apad=whole_dur=${dur.toFixed(3)}`, '-ar', '24000', '-ac', '1', '-t', dur.toFixed(3), padWav],
+        ['-y', '-i', rawWav, '-af', `apad=whole_dur=${dur.toFixed(3)}`, '-ar', String(MASTER_AUDIO_RATE), '-ac', '2', '-t', dur.toFixed(3), padWav],
         { timeout: 30_000 },
       );
     } else {
@@ -1600,14 +1844,14 @@ async function prepareSyncedAudio(project, outDir) {
   return { verseTimings, totalDur, voiceFullWav, bgmWav, usedSungLyria: false };
 }
 
-async function renderJobReal3D(page, project, audioBundle, outDir) {
+async function renderJobReal3D(page, project, audioBundle, outDir, qProfile = getQualityProfile()) {
   const { verseTimings, totalDur, voiceFullWav, bgmWav } = audioBundle;
   const finalMp4 = path.join(outDir, `${project.id}_3d.mp4`);
-  const CAPTURE_FPS = 12;
+  const CAPTURE_FPS = qProfile.captureFps;
   const totalFrames = Math.ceil(totalDur * CAPTURE_FPS);
 
   const loadInfo = await page.evaluate((proj) => window.__KIKIMOOTV_STAGE__.loadProject(proj), project);
-  console.log(`Loaded Three.js 3D Stage [${project.worldTheme}/${project.timeOfDay}] Cast: ${loadInfo.characters.join(', ')}`);
+  console.log(`Loaded Three.js 3D Stage [${project.worldTheme}/${project.timeOfDay}] Cast: ${loadInfo.characters.join(', ')} (${CAPTURE_FPS}fps)`);
 
   const ff = spawn(BIN_FFMPEG, [
     '-y',
@@ -1617,17 +1861,22 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
     '-i', 'pipe:0',
     '-i', voiceFullWav,
     '-i', bgmWav,
-    '-filter_complex', audioBundle.usedSungLyria
-      ? `[0:v]scale=1080:1920:flags=bilinear,fps=${FPS},format=yuv420p,setsar=1[vout];[2:a]volume=1.35[aout]`
-      : `[0:v]scale=1080:1920:flags=bilinear,fps=${FPS},format=yuv420p,setsar=1[vout];[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.6[v];[2:a]volume=0.22[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]`,
+    '-filter_complex',
+    `[0:v]scale=1080:1920:flags=lanczos,unsharp=3:3:0.25,fps=${FPS},format=yuv420p,setsar=1[vout];${buildSimpleAudioFilter(Boolean(audioBundle.usedSungLyria))}`,
     '-map', '[vout]',
     '-map', '[aout]',
     '-c:v', 'libx264',
+    '-profile:v', 'high',
+    '-level', '4.1',
     '-pix_fmt', 'yuv420p',
-    '-preset', 'ultrafast',
-    '-crf', '23',
+    '-preset', 'medium',
+    '-crf', qProfile.videoCrf,
+    '-maxrate', qProfile.videoMaxrate,
+    '-bufsize', qProfile.videoBufsize,
     '-c:a', 'aac',
-    '-b:a', '128k',
+    '-b:a', qProfile.audioBitrate,
+    '-ar', String(MASTER_AUDIO_RATE),
+    '-ac', '2',
     '-t', totalDur.toFixed(3),
     '-movflags', '+faststart',
     finalMp4,
@@ -1648,16 +1897,16 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
   });
   ffDone.catch(() => {});
 
-  const render3dDeadlineMs = Date.now() + 12 * 60_000;
+  const render3dDeadlineMs = Math.min(Date.now() + 3.5 * 60_000, (audioBundle.runDeadlineMs || RUN_DEADLINE_MS) - 90_000);
   const dt = 1 / CAPTURE_FPS;
   for (let f = 0; f < totalFrames; f += 1) {
     if (Date.now() > render3dDeadlineMs) {
-      if (f >= Math.floor(totalFrames * 0.7)) {
-        console.warn(`[${project.id}] Reached 12m at ${f}/${totalFrames} frames — finalizing captured 3D clip cleanly.`);
+      if (f >= Math.floor(totalFrames * 0.55)) {
+        console.warn(`[${project.id}] Reached 15m cycle budget at ${f}/${totalFrames} frames — finalizing captured 3D clip cleanly.`);
         break;
       }
       ff.kill('SIGKILL');
-      throw new Error(`Three.js 3D frame loop exceeded 12m at frame ${f}/${totalFrames}`);
+      throw new Error(`Three.js 3D frame loop reached cycle budget at frame ${f}/${totalFrames}`);
     }
     const elapsedSec = f * dt;
     const activeVerse =
@@ -1698,20 +1947,12 @@ async function renderJobReal3D(page, project, audioBundle, outDir) {
   ff.stdin.end();
   await ffDone;
 
-  if (fs.existsSync(finalMp4) && fs.statSync(finalMp4).size > 11.5 * 1024 * 1024) {
-    const compact = path.join(outDir, `${project.id}_3d_compact.mp4`);
-    await execFileAsync(
-      BIN_FFMPEG,
-      ['-y', '-i', finalMp4, '-c:v', 'libx264', '-preset', 'fast', '-crf', '27', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', compact],
-      { timeout: 60_000 },
-    );
-    fs.renameSync(compact, finalMp4);
-  }
+  await ensureUnderUploadLimit(finalMp4, outDir, `${project.id}_3d`, qProfile);
   return finalMp4;
 }
 
-async function renderJobImageFallback(project, audioBundle, outDir) {
-  const { verseTimings, totalDur, voiceFullWav, bgmWav } = audioBundle;
+async function renderJobImageFallback(project, audioBundle, outDir, qProfile = getQualityProfile()) {
+  const { verseTimings, totalDur, voiceFullWav, bgmWav, usedSungLyria } = audioBundle;
   const segList = [];
   const bgPalette = ['#93C5FD', '#FDE68A', '#F9A8D4', '#A7F3D0'];
 
@@ -1731,25 +1972,17 @@ async function renderJobImageFallback(project, audioBundle, outDir) {
   const finalMp4 = path.join(outDir, `${project.id}_fb.mp4`);
   fs.writeFileSync(listTxt, segList.join('\n'));
   await execFileAsync(BIN_FFMPEG, ['-y', '-f', 'concat', '-safe', '0', '-i', listTxt, '-c', 'copy', videoOnly], { timeout: 60_000 });
-  await execFileAsync(
-    BIN_FFMPEG,
-    [
-      '-y', '-i', videoOnly, '-i', voiceFullWav, '-i', bgmWav,
-      '-filter_complex', '[1:a]highpass=f=80,equalizer=f=240:t=q:w=1.2:g=2,dynaudnorm=f=150:g=7,volume=1.65[v];[2:a]volume=0.14[m];[v][m]amix=inputs=2:duration=first:normalize=0[aout]',
-      '-map', '0:v', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-t', totalDur.toFixed(3), '-movflags', '+faststart', finalMp4,
-    ],
-    { timeout: 60_000 },
-  );
+  await runMasterMuxFfmpeg(videoOnly, voiceFullWav, bgmWav, finalMp4, totalDur, Boolean(usedSungLyria), qProfile, 60_000);
   return finalMp4;
 }
 
-async function renderJobSafeClipCut(job, outDir) {
+async function renderJobSafeClipCut(job, outDir, qProfile = getQualityProfile()) {
   const plan = job.clip_plan;
   const win = plan?.recommended_clips?.[0] || { start_sec: 2, end_sec: 26, duration_sec: 24 };
   const rawMp4 = path.join(outDir, `${job.job_id}_yt_raw.mp4`);
   const outMp4 = path.join(outDir, `${job.job_id}_clipcut.mp4`);
   const startSec = Math.max(0, Number(win.start_sec) || 2);
-  const clipDur = Math.max(20, Math.min(30, Number(win.duration_sec) || 24));
+  const clipDur = Math.max(30, Math.min(40, Number(win.duration_sec) || 34));
 
   const ytUrls = [
     `https://www.youtube.com/shorts/${job.source_video_id}`,
@@ -1787,7 +2020,7 @@ async function renderJobSafeClipCut(job, outDir) {
             ...(cookiePath && fs.existsSync(cookiePath) ? ['--cookies', cookiePath] : []),
             ...(clientArg ? ['--extractor-args', clientArg] : []),
             '-f',
-            'bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*+ba/b',
+            'bv*[height<=1920][ext=mp4]+ba[ext=m4a]/bv*+ba/b',
             '--merge-output-format',
             'mp4',
             '-o',
@@ -1814,7 +2047,7 @@ async function renderJobSafeClipCut(job, outDir) {
   const rawDur = await probeDurationSec(rawMp4, clipDur);
   const safeStartSec = rawDur > clipDur + 1 ? Math.min(startSec, Math.max(0, rawDur - clipDur)) : rawDur > startSec + 3 ? startSec : 0;
 
-  // Crop directly to YouTube Shorts 9:16 1080x1920 (center 84% watermark-free crop) and KEEP the clip's own audio directly!
+  // Crop directly to YouTube Shorts 9:16 1080x1920 (center 84% watermark-free crop) with broadcast-loudness stereo audio!
   await execFileAsync(
     BIN_FFMPEG,
     [
@@ -1824,45 +2057,31 @@ async function renderJobSafeClipCut(job, outDir) {
       '-t', String(clipDur),
       '-i', rawMp4,
       '-vf',
-      'setsar=1,crop=trunc(iw*0.84/2)*2:trunc(ih*0.84/2)*2:trunc(iw*0.08/2)*2:trunc(ih*0.08/2)*2,scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920:(iw-1080)/2:(ih-1920)/2,fps=30,format=yuv420p,setsar=1',
+      'setsar=1,crop=trunc(iw*0.84/2)*2:trunc(ih*0.84/2)*2:trunc(iw*0.08/2)*2:trunc(ih*0.08/2)*2,scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920:(iw-1080)/2:(ih-1920)/2,unsharp=3:3:0.25,fps=30,format=yuv420p,setsar=1',
       '-map', '0:v:0',
       '-map', '0:a:0?',
+      '-af', `aresample=${MASTER_AUDIO_RATE},loudnorm=I=-14:TP=-1.5:LRA=11`,
       '-aspect', '9:16',
       '-c:v', 'libx264',
+      '-profile:v', 'high',
+      '-level', '4.1',
       '-pix_fmt', 'yuv420p',
-      '-preset', 'fast',
-      '-crf', '23',
+      '-preset', qProfile.videoPreset,
+      '-crf', qProfile.videoCrf,
+      '-maxrate', qProfile.videoMaxrate,
+      '-bufsize', qProfile.videoBufsize,
       '-c:a', 'aac',
-      '-b:a', '128k',
+      '-b:a', qProfile.audioBitrate,
+      '-ar', String(MASTER_AUDIO_RATE),
+      '-ac', '2',
       '-t', String(clipDur),
       '-movflags', '+faststart',
       outMp4,
     ],
-    { timeout: 120_000 },
+    { timeout: 150_000 },
   );
 
-  if (fs.existsSync(outMp4) && fs.statSync(outMp4).size > 11.5 * 1024 * 1024) {
-    const compact = path.join(outDir, `${job.job_id}_clip_compact.mp4`);
-    await execFileAsync(
-      BIN_FFMPEG,
-      [
-        '-y',
-        '-i', outMp4,
-        '-vf', 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1',
-        '-aspect', '9:16',
-        '-c:v', 'libx264',
-        '-pix_fmt', 'yuv420p',
-        '-preset', 'fast',
-        '-crf', '28',
-        '-c:a', 'aac',
-        '-b:a', '96k',
-        '-movflags', '+faststart',
-        compact,
-      ],
-      { timeout: 60_000 },
-    );
-    fs.renameSync(compact, outMp4);
-  }
+  await ensureUnderUploadLimit(outMp4, outDir, `${job.job_id}_clip`, qProfile);
   return outMp4;
 }
 
@@ -1903,12 +2122,16 @@ async function openPlaywrightStage() {
   };
 }
 
-async function processSingleJobInWorker(job, commonHeaders) {
+async function processSingleJobInWorker(job, commonHeaders, maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES, runDeadlineMs = RUN_DEADLINE_MS) {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), `kikimootv-${job.job_id}-`));
+  const qProfile = getQualityProfile(maxUploadBytes);
   let stageCtx = null;
-  // Give slow Hugging Face video/image models up to 16m budget, leaving clean headroom before the 35m thread cap
-  const hfState = { exhausted: false, deadlineMs: Date.now() + 16 * 60_000 };
-  const softJobDeadlineMs = Date.now() + 26 * 60_000;
+  // Cap AI generation strictly inside our 15-minute workflow cycle (leaves >= 3m for fallback + master + upload)
+  const hfState = {
+    exhausted: false,
+    deadlineMs: Math.min(Date.now() + 4.5 * 60_000, runDeadlineMs - 3 * 60_000),
+  };
+  const softJobDeadlineMs = Math.min(Date.now() + 7.5 * 60_000, runDeadlineMs - 90_000);
   try {
     let mp4Path = null;
     let engineKey = 'threejs_3d';
@@ -1917,9 +2140,9 @@ async function processSingleJobInWorker(job, commonHeaders) {
     // Direct Cut Clips: try cutting the YouTube clip first; if YouTube blocks datacenter IP, fall back seamlessly to AI Pixar-3D / 3D Stage!
     if (job.render_engine_used === 'clip_cut_ci' && job.clip_plan) {
       try {
-        mp4Path = await renderJobSafeClipCut(job, outDir);
+        mp4Path = await renderJobSafeClipCut(job, outDir, qProfile);
         engineKey = 'clip_cut_ci';
-        usedEngine = 'Direct YouTube Cut Clip (1080x1920 Shorts)';
+        usedEngine = 'Direct YouTube Cut Clip (1080x1920 Shorts, 48kHz Stereo Master)';
       } catch (clipErr) {
         console.warn(`[${job.job_id}] Direct cut clip unavailable on runner, falling back to AI Pixar-3D / 3D Stage: ${(clipErr?.message || String(clipErr)).slice(0, 220)}`);
         mp4Path = null;
@@ -1929,10 +2152,11 @@ async function processSingleJobInWorker(job, commonHeaders) {
     if (!mp4Path) {
       const project = mapJobToStageProject(job);
       const audioBundle = await prepareSyncedAudio(project, outDir);
+      audioBundle.runDeadlineMs = runDeadlineMs;
 
       // Run Pixar-3D / AI Diffusion when paid HF Inference is opted in OR free ZeroGPU Spaces / Gemini Image are enabled!
       if (process.env.ENABLE_HF_INFERENCE === 'true' || ENABLE_HF_SPACES || GEMINI_KEY) {
-        const aiRes = await renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState).catch((err) => {
+        const aiRes = await renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState, qProfile).catch((err) => {
           console.warn(`[${job.job_id}] AI diffusion/Pixar step fallback:`, err?.message || err);
           return null;
         });
@@ -1950,20 +2174,20 @@ async function processSingleJobInWorker(job, commonHeaders) {
             return null;
           });
           if (stageCtx?.page) {
-            mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir).catch((err) => {
+            mp4Path = await renderJobReal3D(stageCtx.page, project, audioBundle, outDir, qProfile).catch((err) => {
               console.warn(`[${job.job_id}] Three.js 3D render fallback:`, err?.message || err);
               return null;
             });
             if (mp4Path) {
               engineKey = 'threejs_3d';
-              usedEngine = 'Three.js 3D';
+              usedEngine = `Three.js 3D (${qProfile.captureFps}fps, 48kHz Stereo)`;
             }
           }
         }
         if (!mp4Path) {
-          mp4Path = await renderJobImageFallback(project, audioBundle, outDir);
+          mp4Path = await renderJobImageFallback(project, audioBundle, outDir, qProfile);
           engineKey = 'threejs_3d';
-          usedEngine = 'Pastel Fallback';
+          usedEngine = 'Pastel Fallback (48kHz Stereo)';
         }
       }
     }
@@ -1995,17 +2219,18 @@ async function processSingleJobInWorker(job, commonHeaders) {
   }
 }
 
-function runJobOnDedicatedThread(job, commonHeaders) {
+function runJobOnDedicatedThread(job, commonHeaders, maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES, runDeadlineMs = RUN_DEADLINE_MS) {
   return new Promise((resolve) => {
     const selfPath = fileURLToPath(import.meta.url);
     const w = new Worker(selfPath, {
-      workerData: { job, commonHeaders },
+      workerData: { job, commonHeaders, maxUploadBytes, runDeadlineMs },
     });
+    const threadTimeoutMs = Math.max(60_000, Math.min(9.5 * 60_000, runDeadlineMs - Date.now() - 15_000));
     const timer = setTimeout(() => {
-      console.error(`[${job.job_id}] Thread exceeded 35m safety timeout — terminating so other videos continue.`);
+      console.warn(`[${job.job_id}] Thread hit cycle safety budget (${Math.round(threadTimeoutMs / 1000)}s) — stopping cleanly for next 15m run.`);
       void w.terminate();
-      resolve({ ok: false, job_id: job.job_id, error: 'Thread timeout (35m)' });
-    }, 35 * 60_000);
+      resolve({ ok: false, timedOut: true, job_id: job.job_id, error: `Cycle budget reached (${Math.round(threadTimeoutMs / 1000)}s)` });
+    }, threadTimeoutMs);
 
     let settled = false;
     w.on('message', (msg) => {
@@ -2082,20 +2307,26 @@ async function main() {
     return null;
   }
 
-  const MAX_JOBS_PER_RUN = 6;
+  // 1 video per 15-minute run by default so every cycle completes cleanly with margin
+  const MAX_JOBS_PER_RUN = Math.max(1, Math.min(3, Number(process.env.MAX_JOBS_PER_RUN) || 1));
   const seenJobIds = new Set();
   const results = [];
   console.log(
-    `Runner Env -> gemini=${Boolean(GEMINI_KEY)}, hf=${Boolean(HF_TOKEN)}, mode=sequential (1 video at a time)`,
+    `Runner Env -> gemini=${Boolean(GEMINI_KEY)}, hf=${Boolean(HF_TOKEN)}, mode=sequential (1 video at a time), max_jobs=${MAX_JOBS_PER_RUN}, cycle_budget=${Math.round(MAX_RUN_MS / 1000)}s`,
   );
   if (!HF_TOKEN) {
     console.warn('Notice: HF_TOKEN secret is not set in GitHub Actions Secrets — using Gemini/Three.js 3D renderer directly.');
   }
 
   for (let slot = 1; slot <= MAX_JOBS_PER_RUN; slot += 1) {
+    const remainingMs = RUN_DEADLINE_MS - Date.now();
+    if (remainingMs < 150_000) {
+      console.log(`Cycle budget almost spent (${Math.round(remainingMs / 1000)}s left) — handing remaining queue to next 15m run cleanly.`);
+      break;
+    }
     const payload = await fetchNextPendingJob();
     if (!payload) break;
-    const { jobs = [], warning } = payload;
+    const { jobs = [], warning, max_upload_bytes: maxUploadBytes, storage_backend: storageBackend } = payload;
     if (warning) {
       console.warn(`[pending-jobs] Worker warning: ${warning}`);
     }
@@ -2110,22 +2341,27 @@ async function main() {
     }
 
     seenJobIds.add(nextJob.job_id);
+    const effectiveMaxBytes = Number(maxUploadBytes) > 1024 * 1024 ? Number(maxUploadBytes) : DEFAULT_MAX_UPLOAD_BYTES;
     console.log(
-      `[Sequential ${slot}/${MAX_JOBS_PER_RUN}] Starting ${nextJob.job_id} (${nextJob.script?.title_working ?? nextJob.source_title}) — exclusive resources allocated.`,
+      `[Sequential ${slot}/${MAX_JOBS_PER_RUN}] Starting ${nextJob.job_id} (${nextJob.script?.title_working ?? nextJob.source_title}) — quality=${VIDEO_QUALITY_MODE}, storage=${storageBackend || 'd1'}, budget_left=${Math.round(remainingMs / 1000)}s.`,
     );
-    const res = await runJobOnDedicatedThread(nextJob, commonHeaders);
+    const res = await runJobOnDedicatedThread(nextJob, commonHeaders, effectiveMaxBytes, RUN_DEADLINE_MS);
     results.push(res);
     console.log(
-      `[Sequential ${slot}/${MAX_JOBS_PER_RUN}] Finished ${nextJob.job_id}: ok=${Boolean(res?.ok)}${res?.error ? ` (${res.error})` : ''}. Releasing resources for next video.`,
+      `[Sequential ${slot}/${MAX_JOBS_PER_RUN}] Finished ${nextJob.job_id}: ok=${Boolean(res?.ok)}${res?.error ? ` (${res.error})` : ''}. Elapsed=${Math.round((Date.now() - RUN_STARTED_AT) / 1000)}s.`,
     );
     if (!res?.ok) {
-      // Stop immediately so a stuck job doesn't spin or block resources; next cron cycle retries cleanly
       break;
     }
   }
 
   const succeeded = results.filter((r) => r?.ok).length;
-  console.log(`Sequential queue finished: ${succeeded}/${results.length} rendered & uploaded.`);
+  const onlyTimedOut = results.length > 0 && succeeded === 0 && results.every((r) => r?.timedOut);
+  console.log(`Cycle finished in ${Math.round((Date.now() - RUN_STARTED_AT) / 1000)}s: ${succeeded}/${results.length} rendered & uploaded.`);
+  if (onlyTimedOut) {
+    console.warn('Cycle stopped cleanly at its 15-minute safety budget — next scheduled run will retry.');
+    return;
+  }
   if (results.length > 0 && succeeded === 0) {
     throw new Error(`0/${results.length} jobs succeeded rendering. Errors: ${results.map((r) => `${r?.job_id}:${r?.error}`).join('; ')}`);
   }
@@ -2137,8 +2373,8 @@ if (isMainThread) {
     process.exit(1);
   });
 } else {
-  const { job, commonHeaders } = workerData;
-  processSingleJobInWorker(job, commonHeaders)
+  const { job, commonHeaders, maxUploadBytes, runDeadlineMs } = workerData;
+  processSingleJobInWorker(job, commonHeaders, maxUploadBytes, runDeadlineMs)
     .then((res) => {
       parentPort?.postMessage(res);
     })

@@ -5,7 +5,12 @@ on:
     branches: [main]
   schedule:
     - cron: '*/15 * * * *'
+  repository_dispatch:
+    types: [kikimoo-render]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: kikimoo-render
@@ -14,7 +19,7 @@ concurrency:
 jobs:
   render-and-schedule:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 14
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,6 +29,12 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('package.json') }}
+
       - name: Install dependencies and build 3D stage bundle
         run: |
           npm install --no-audit --no-fund
@@ -32,13 +43,13 @@ jobs:
       - name: Install FFmpeg, neural kids TTS, latest yt-dlp, Hugging Face SDK, and headless Chromium
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pip
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-noto-color-emoji python3-pip
           pip3 install --break-system-packages -U -q edge-tts yt-dlp || true
           npm install --no-save --no-audit --no-fund @gradio/client @huggingface/inference playwright
           npx playwright install chromium
           npx playwright install-deps chromium || true
 
-      - name: Render High-Quality AI Diffusion Video / Pixar Keyframes + Expressive Voice & Schedule
+      - name: Render High-Quality AI Diffusion Video / Pixar Keyframes + Expressive Sung Audio & Schedule
         env:
           CLOUDFLARE_WORKER_URL: ${{ secrets.CLOUDFLARE_WORKER_URL }}
           CRON_AUTH_TOKEN: ${{ secrets.CRON_AUTH_TOKEN }}
@@ -48,8 +59,14 @@ jobs:
           HF_READ_TOKEN: ${{ secrets.HF_READ_TOKEN }}
           YT_COOKIES_B64: ${{ secrets.YT_COOKIES_B64 }}
           ENABLE_HF_SPACES: ${{ vars.ENABLE_HF_SPACES || 'true' }}
+          ENABLE_HF_INFERENCE: ${{ vars.ENABLE_HF_INFERENCE || 'false' }}
+          FLUX_IMAGE_SPACE: ${{ vars.FLUX_IMAGE_SPACE || 'black-forest-labs/FLUX.1-schnell' }}
+          WAN_VIDEO_SPACE: ${{ vars.WAN_VIDEO_SPACE || 'MultimodalArt/wan2-1-fast' }}
+          LTX_VIDEO_SPACE: ${{ vars.LTX_VIDEO_SPACE || 'Lightricks/LTX-Video-Distilled' }}
           ACE_MUSIC_SPACE: ${{ vars.ACE_MUSIC_SPACE || 'ACE-Music/ACE-Music-V1-Flash' }}
           DIFFRHYTHM_SPACE: ${{ vars.DIFFRHYTHM_SPACE || 'ASLP-lab/DiffRhythm2' }}
           QWEN_TTS_SPACE: ${{ vars.QWEN_TTS_SPACE || 'Qwen/Qwen3-TTS' }}
           CHATTERBOX_SPACE: ${{ vars.CHATTERBOX_SPACE || 'ResembleAI/chatterbox' }}
+          VIDEO_QUALITY_MODE: ${{ vars.VIDEO_QUALITY_MODE || 'ultra' }}
+          MAX_RUN_SECONDS: ${{ vars.MAX_RUN_SECONDS || '570' }}
         run: node scripts/ci-render-pending.mjs
