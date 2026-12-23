@@ -999,21 +999,23 @@ export function pruneDatabaseAndMedia(): {
     const pruneLimit = Math.max(1, totalJobs - 500);
     const oldJobs = db
       .prepare(
-        `SELECT job_id, rendered_video_path FROM production_jobs
+        `SELECT job_id, payload_json FROM production_jobs
          WHERE job_id NOT IN (SELECT job_id FROM production_jobs ORDER BY created_at DESC LIMIT 500)
          ORDER BY CASE WHEN status IN ('published', 'rejected', 'qa_failed') THEN 0 ELSE 1 END ASC, created_at ASC
          LIMIT ?`,
       )
-      .all(pruneLimit) as Array<{ job_id: string; rendered_video_path: string | null }>;
+      .all(pruneLimit) as Array<{ job_id: string; payload_json: string }>;
     const delJob = db.prepare('DELETE FROM production_jobs WHERE job_id = ?');
     for (const row of oldJobs) {
       delJob.run(row.job_id);
-      if (row.rendered_video_path && fs.existsSync(row.rendered_video_path)) {
-        try {
-          fs.unlinkSync(row.rendered_video_path);
-        } catch {
-          // ignore
+      try {
+        const parsed = JSON.parse(row.payload_json) as { rendered_video_path?: string | null };
+        const renderedPath = parsed?.rendered_video_path;
+        if (renderedPath && fs.existsSync(renderedPath)) {
+          fs.unlinkSync(renderedPath);
         }
+      } catch {
+        // ignore invalid json or unlink error
       }
     }
     db.prepare('DELETE FROM posted_history WHERE job_id NOT IN (SELECT job_id FROM production_jobs)').run();

@@ -90,8 +90,14 @@ function addGlossyEyes(
   const eyeGeo = new THREE.SphereGeometry(0.088 * scale, 16, 16);
   const pupilGeo = new THREE.SphereGeometry(0.055 * scale, 12, 12);
   const catchGeo = new THREE.SphereGeometry(0.028 * scale, 10, 10);
+  const catchGeo2 = new THREE.SphereGeometry(0.014 * scale, 8, 8);
   const cheekGeo = new THREE.SphereGeometry(0.095 * scale, 12, 12);
   const eyelidGeo = new THREE.SphereGeometry(0.094 * scale, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55);
+  const browGeo = new THREE.CapsuleGeometry(0.016 * scale, 0.075 * scale, 4, 8);
+  const browMat = new THREE.MeshStandardMaterial({
+    color: options.eyelidColor ?? 0x334155,
+    roughness: 0.65,
+  });
 
   const eyelids: THREE.Object3D[] = [];
 
@@ -107,12 +113,21 @@ function addGlossyEyes(
     }
 
     const catchlight = new THREE.Mesh(catchGeo, catchlightMat);
-    catchlight.position.set(side * spacing + 0.025 * scale, y + 0.03 * scale, z + 0.072 * scale);
+    catchlight.position.set(side * spacing + 0.028 * scale, y + 0.032 * scale, z + 0.072 * scale);
     parent.add(catchlight);
 
+    const catchlight2 = new THREE.Mesh(catchGeo2, catchlightMat);
+    catchlight2.position.set(side * spacing - 0.022 * scale, y - 0.022 * scale, z + 0.072 * scale);
+    parent.add(catchlight2);
+
+    const brow = new THREE.Mesh(browGeo, browMat);
+    brow.rotation.z = Math.PI / 2 - side * 0.14;
+    brow.position.set(side * spacing, y + 0.135 * scale, z + 0.02 * scale);
+    parent.add(brow);
+
     const cheek = new THREE.Mesh(cheekGeo, cheekMat);
-    cheek.scale.set(1.2, 0.7, 0.45);
-    cheek.position.set(side * (spacing + 0.12 * scale), y - 0.1 * scale, z - 0.02 * scale);
+    cheek.scale.set(1.25, 0.72, 0.45);
+    cheek.position.set(side * (spacing + 0.125 * scale), y - 0.095 * scale, z - 0.02 * scale);
     parent.add(cheek);
 
     if (options.withEyelids !== false) {
@@ -125,14 +140,17 @@ function addGlossyEyes(
     }
   }
 
+  parent.userData.autoEyelids = eyelids;
+
   if (options.withSmile !== false) {
     const smile = new THREE.Mesh(
       new THREE.TorusGeometry(0.09 * scale, 0.022 * scale, 8, 16, Math.PI * 0.85),
       smileMat
     );
     smile.rotation.z = Math.PI * 1.075;
-    smile.position.set(0, y - 0.12 * scale, z + 0.04 * scale);
+    smile.position.set(0, y - 0.12 * scale, z + 0.042 * scale);
     parent.add(smile);
+    parent.userData.autoMouth = smile;
   }
 
   return eyelids;
@@ -1476,6 +1494,18 @@ export function createCharacterRig(
   const shadowRadius = kind === 'bus' || kind === 'submarine' ? 1.85 : kind === 'boat' ? 1.7 : 0.85;
   const contactShadow = addContactShadow(root, shadowTexture, shadowRadius);
 
+  // Ensure every character built with addGlossyEyes receives live blinking & singing lip-sync
+  if (!parts.mouth) {
+    parts.mouth =
+      (parts.head?.userData?.autoMouth as THREE.Object3D | undefined) ||
+      (parts.body.userData?.autoMouth as THREE.Object3D | undefined);
+  }
+  if (!parts.eyelids || parts.eyelids.length === 0) {
+    parts.eyelids =
+      (parts.head?.userData?.autoEyelids as THREE.Object3D[] | undefined) ||
+      (parts.body.userData?.autoEyelids as THREE.Object3D[] | undefined);
+  }
+
   return {
     id,
     name,
@@ -1500,10 +1530,13 @@ export function animateCharacterRig(
   beatHz: number,
   index: number,
   isPlaying: boolean,
-  dt = 0.0333
+  dt = 0.0333,
+  speechEnergy = -1
 ) {
   const phase = elapsed * beatHz * Math.PI * 2 + index * 1.15;
   const amp = isPlaying ? 1 : 0.3;
+  const hasRealSpeech = speechEnergy >= 0;
+  const clampedSpeech = hasRealSpeech ? Math.min(1, Math.max(0, speechEnergy)) : 0;
 
   if (rig.reactionTimer > 0) {
     rig.reactionTimer = Math.max(0, rig.reactionTimer - dt);
@@ -1522,15 +1555,15 @@ export function animateCharacterRig(
 
   if (move === 'bounce') {
     const hop = Math.abs(Math.sin(phase * 0.5));
-    targetY = rig.baseFloatY + hop * (rig.kind === 'bus' ? 0.18 : 0.65) * amp;
-    squashY = 1 + (hop - 0.3) * 0.14 * amp;
+    targetY = rig.baseFloatY + hop * (rig.kind === 'bus' ? 0.18 : 0.62) * amp;
+    squashY = 1 + (hop - 0.3) * 0.16 * amp;
     squashXZ = 1 / Math.sqrt(squashY);
     targetRotZ = Math.sin(phase * 0.5) * 0.12 * amp;
   } else if (move === 'spin') {
     targetY = rig.baseFloatY + Math.abs(Math.sin(phase * 0.5)) * 0.35 * amp;
-    targetRotY = rig.homeRotY + elapsed * (isPlaying ? 1.9 : 0.35);
+    targetRotY = rig.homeRotY + elapsed * (isPlaying ? 1.85 : 0.35);
   } else if (move === 'wave') {
-    targetY = rig.baseFloatY + Math.sin(phase * 0.5) * 0.12 * amp;
+    targetY = rig.baseFloatY + Math.sin(phase * 0.5) * 0.14 * amp;
     targetRotZ = Math.sin(phase * 0.5) * 0.16 * amp;
   } else if (move === 'parade') {
     const march = Math.sin(phase * 0.45);
@@ -1555,7 +1588,13 @@ export function animateCharacterRig(
   } else if (move === 'sleep') {
     targetY = rig.baseFloatY + Math.sin(elapsed * 1.4 + index) * 0.06 * amp;
     targetRotZ = Math.sin(elapsed * 1.2 + index) * 0.08 * amp;
-    squashY = 1 + Math.sin(elapsed * 1.8) * 0.035;
+    squashY = 1 + Math.sin(elapsed * 1.8) * 0.04;
+  }
+
+  // Gentle organic singing pulse when real voice energy peaks
+  if (hasRealSpeech && isPlaying && clampedSpeech > 0.12) {
+    squashY *= 1 + clampedSpeech * 0.045;
+    squashXZ = 1 / Math.sqrt(squashY);
   }
 
   // Interactive click reaction overlay!
@@ -1591,12 +1630,22 @@ export function animateCharacterRig(
   rig.contactShadow.scale.setScalar(shadowScale);
 
   if (rig.head) {
-    rig.head.rotation.z = Math.sin(phase * 0.5) * 0.16 * amp + (rig.reactionTimer > 0 ? Math.sin(reactProgress * Math.PI * 4) * 0.18 : 0);
-    rig.head.rotation.x = move === 'sleep' ? 0.18 : Math.sin(phase * 0.25) * 0.1 * amp;
+    const vocalNod = hasRealSpeech && isPlaying ? clampedSpeech * 0.09 * Math.sin(elapsed * 8.5 + index) : 0;
+    rig.head.rotation.z =
+      Math.sin(phase * 0.5) * 0.15 * amp +
+      vocalNod +
+      (rig.reactionTimer > 0 ? Math.sin(reactProgress * Math.PI * 4) * 0.18 : 0);
+    rig.head.rotation.x =
+      move === 'sleep' ? 0.18 : Math.sin(phase * 0.25) * 0.1 * amp + (hasRealSpeech && isPlaying ? clampedSpeech * 0.08 : 0);
   }
   if (rig.mouth) {
-    const talkScale = isPlaying ? 0.75 + Math.abs(Math.sin(elapsed * 9.2 + index * 2.1)) * 1.2 : 0.7;
-    rig.mouth.scale.set(1, talkScale, 1);
+    const talkScaleY = hasRealSpeech && isPlaying
+      ? 0.7 + clampedSpeech * 1.65
+      : isPlaying
+        ? 0.75 + Math.abs(Math.sin(elapsed * 8.8 + index * 2.1)) * 1.05
+        : 0.72;
+    const talkScaleX = hasRealSpeech && isPlaying ? 0.96 + clampedSpeech * 0.18 : 1.0;
+    rig.mouth.scale.set(talkScaleX, talkScaleY, 1);
   }
   if (rig.leftLeg && rig.rightLeg) {
     const stride = isPlaying ? (move === 'parade' ? 0.68 : 0.42) : 0.08;

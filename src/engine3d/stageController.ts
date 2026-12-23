@@ -28,6 +28,7 @@ export interface StageSyncState {
   cameraPreset: CameraPreset | 'auto';
   verseCameraPreset: CameraPreset;
   tempoBpm: number;
+  speechEnergy?: number;
 }
 
 export interface StageInteractEvent {
@@ -121,6 +122,7 @@ export class NurseryStageController {
   private onAfterRenderCallback: ((canvas: HTMLCanvasElement) => void) | null = null;
   private onContextLostCallback: ((lost: boolean) => void) | null = null;
   private onInteractCallback: ((event: StageInteractEvent) => void) | null = null;
+  private speechEnergyProvider: (() => number) | null = null;
 
   constructor(
     container: HTMLElement,
@@ -165,11 +167,10 @@ export class NurseryStageController {
     this.renderer.domElement.style.height = '100%';
     container.appendChild(this.renderer.domElement);
 
-    if (!this.isSoftwareGl) {
-      const pmrem = new THREE.PMREMGenerator(this.renderer);
-      this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-      pmrem.dispose();
-    }
+    // Keep RoomEnvironment active on both GPU and software WebGL so renders look consistently plush and warm
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
 
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createProceduralTextures(maxAniso);
@@ -178,10 +179,10 @@ export class NurseryStageController {
     this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(120, 24, 16), this.skyMat);
     this.scene.add(this.skyDome);
 
-    this.hemiLight = new THREE.HemisphereLight(0x93c5fd, 0x4b5563, 1.0);
+    this.hemiLight = new THREE.HemisphereLight(0xa5d8ff, 0x6b7f55, 1.15);
     this.scene.add(this.hemiLight);
 
-    this.keyLight = new THREE.DirectionalLight(0xfff5dc, 2.2);
+    this.keyLight = new THREE.DirectionalLight(0xfff8ea, 2.45);
     this.keyLight.position.set(9, 14, 9);
     this.keyLight.castShadow = !this.isSoftwareGl;
     this.keyLight.shadow.mapSize.width = 1024;
@@ -197,7 +198,12 @@ export class NurseryStageController {
     this.keyLight.shadow.normalBias = 0.02;
     this.scene.add(this.keyLight);
 
-    this.rimLight = new THREE.DirectionalLight(0xfef08a, 0.85);
+    // Warm soft fill light opposite the key light for cinematic StoryBox 3D rounding
+    const fillLight = new THREE.DirectionalLight(0xffe4e6, 0.72);
+    fillLight.position.set(-9, 6, 8);
+    this.scene.add(fillLight);
+
+    this.rimLight = new THREE.DirectionalLight(0xfef3c7, 0.95);
     this.rimLight.position.set(-8, 7, -10);
     this.scene.add(this.rimLight);
 
@@ -384,9 +390,14 @@ export class NurseryStageController {
     _worldPosTmp.y += rig.baseFloatY + 1.35;
     this.spawnBurst(_worldPosTmp);
     const greetings: Record<string, string> = {
-      boy: 'Leo Explorer: "Woohoo! Let\'s explore & learn together!"',
+      boy: 'Leo Explorer: "Woohoo! Let\'s explore & sing together!"',
       girl: 'Maya Sunshine: "Yay! Dance and sing along with us!"',
       dino: 'Rex Baby Dino: "Roar-giggle! Look at that!"',
+      bunny: 'Clover Bunny: "Hop, hop, hooray! What a sunny day!"',
+      fox: 'Rusty Fox: "Yippee! Let\'s discover something new!"',
+      duck: 'Sunny Duck: "Quack, quack! Splash along with the song!"',
+      bear: 'Honey Bear: "Big warm hug and a happy rhyme!"',
+      sheep: 'Woolly Lamb: "Baa-la-la! Cozy singing time!"',
       robot: 'Bleep Buddy: "Beep-boop! Smart puzzle activated!"',
       rocket: 'Zoom Rocket: "Blast off to the stars! 3, 2, 1!"',
       panda: 'Pip Panda: "Yay! Let\'s count & play together!"',
@@ -461,53 +472,43 @@ export class NurseryStageController {
 
     this.clearCharacters();
     const isPortrait = this.camera.aspect < 1;
-    const spreadScale = isPortrait ? 0.72 : 1.0;
+    const spreadScale = isPortrait ? 0.68 : 1.0;
     const count = characters.length;
+    const isCenterKind = (kind: string) =>
+      kind === 'bus' || kind === 'boat' || kind === 'star' || kind === 'submarine' || kind === 'rocket';
+    const hasVehicleOrStar = characters.some((c) => isCenterKind(c.kind));
+    let centerpiecesPlaced = 0;
+    let sidePlaced = 0;
 
     characters.forEach((char, idx) => {
       let x = 0;
       let z = 0;
       let rotY = 0;
 
-      if (char.kind === 'bus' || char.kind === 'submarine') {
-        x = 0;
-        z = -0.35;
-        rotY = 0.25;
-      } else if (char.kind === 'boat') {
-        x = 0;
-        z = 0.1;
-        rotY = 0.32;
-      } else if (char.kind === 'star') {
-        x = 0;
-        z = -0.3;
-        rotY = 0;
+      if (isCenterKind(char.kind)) {
+        // Defensive guard: if two centerpieces ever appear together, offset them apart instead of stacking at x=0
+        x = centerpiecesPlaced === 0 ? 0 : (centerpiecesPlaced % 2 === 1 ? -2.6 : 2.6) * spreadScale;
+        z = char.kind === 'boat' ? 0.1 : -0.35;
+        rotY = centerpiecesPlaced === 0 ? 0.22 : -0.22;
+        centerpiecesPlaced += 1;
       } else if (count === 1) {
         x = 0;
         z = 0.3;
         rotY = 0;
       } else if (count === 2) {
-        x = (idx === 0 ? -1.85 : 1.85) * spreadScale;
+        x = (idx === 0 ? -1.75 : 1.75) * spreadScale;
         z = 0.4;
-        rotY = idx === 0 ? 0.25 : -0.25;
+        rotY = idx === 0 ? 0.24 : -0.24;
+      } else if (hasVehicleOrStar) {
+        x = (sidePlaced === 0 ? -2.3 : 2.3) * spreadScale;
+        z = 0.85;
+        rotY = sidePlaced === 0 ? 0.32 : -0.32;
+        sidePlaced += 1;
       } else {
-        const hasVehicleOrStar = characters.some(
-          (c) => c.kind === 'bus' || c.kind === 'boat' || c.kind === 'star' || c.kind === 'submarine'
-        );
-        if (hasVehicleOrStar) {
-          const nonVehicleIdx = characters
-            .slice(0, idx)
-            .filter(
-              (c) => c.kind !== 'bus' && c.kind !== 'boat' && c.kind !== 'star' && c.kind !== 'submarine'
-            ).length;
-          x = (nonVehicleIdx === 0 ? -2.75 : 2.75) * spreadScale;
-          z = 0.75;
-          rotY = nonVehicleIdx === 0 ? 0.38 : -0.38;
-        } else {
-          const spread = (idx - 1) * 2.25 * spreadScale;
-          x = spread;
-          z = idx === 1 ? 0.15 : 0.75;
-          rotY = -spread * 0.12;
-        }
+        const spread = (idx - 1) * 2.15 * spreadScale;
+        x = spread;
+        z = idx === 1 ? 0.15 : 0.72;
+        rotY = -spread * 0.12;
       }
 
       const rig = createCharacterRig(
@@ -524,6 +525,10 @@ export class NurseryStageController {
     });
 
     this.manualOrbitActive = false;
+  }
+
+  public setSpeechEnergyProvider(provider: (() => number) | null) {
+    this.speechEnergyProvider = provider;
   }
 
   public syncState(next: Partial<StageSyncState>, resumeDirectorCamera = false) {
@@ -552,31 +557,32 @@ export class NurseryStageController {
   }
 
   private computeDirectorCamera(preset: CameraPreset, elapsed: number) {
-    const zMul = this.camera.aspect < 1 ? 1.24 : 1.0;
+    const zMul = this.camera.aspect < 1 ? 1.42 : 1.0;
     switch (preset) {
       case 'hero':
-        _camTargetPos.set(Math.sin(elapsed * 0.3) * 1.4, 2.8, 7.6 * zMul);
-        _camTargetLook.set(0, 1.55, 0);
+        _camTargetPos.set(Math.sin(elapsed * 0.3) * 1.15, 2.7, 8.2 * zMul);
+        _camTargetLook.set(0, 1.5, 0);
         break;
       case 'orbit': {
-        const angle = elapsed * 0.36;
-        const r = 9.5 * zMul;
-        _camTargetPos.set(Math.sin(angle) * r, 4.1 + Math.sin(elapsed * 0.6) * 0.45, Math.cos(angle) * r);
-        _camTargetLook.set(0, 1.4, 0);
+        // Gentle front-facing arc (±35°) so characters always face the camera smiling
+        const angle = Math.sin(elapsed * 0.34) * 0.62;
+        const r = 9.4 * zMul;
+        _camTargetPos.set(Math.sin(angle) * r, 3.6 + Math.sin(elapsed * 0.55) * 0.38, Math.cos(angle) * r);
+        _camTargetLook.set(0, 1.45, 0);
         break;
       }
       case 'closeup':
-        _camTargetPos.set(Math.sin(elapsed * 0.4) * 1.1, 2.2, 5.8 * zMul);
+        _camTargetPos.set(Math.sin(elapsed * 0.4) * 0.9, 2.35, 6.8 * zMul);
         _camTargetLook.set(0, 1.5, 0.2);
         break;
       case 'low':
-        _camTargetPos.set(Math.sin(elapsed * 0.25) * 2.2, 1.55, 8.6 * zMul);
-        _camTargetLook.set(0, 2.1, 0);
+        _camTargetPos.set(Math.sin(elapsed * 0.25) * 1.8, 1.65, 8.8 * zMul);
+        _camTargetLook.set(0, 2.0, 0);
         break;
       case 'wide':
       default:
-        _camTargetPos.set(Math.sin(elapsed * 0.22) * 2.0, 4.3, 10.8 * zMul);
-        _camTargetLook.set(0, 1.45, -0.4);
+        _camTargetPos.set(Math.sin(elapsed * 0.22) * 1.6, 4.1, 10.6 * zMul);
+        _camTargetLook.set(0, 1.45, -0.2);
         break;
     }
   }
@@ -590,6 +596,12 @@ export class NurseryStageController {
     this.worldHandles?.update(this.elapsed, this.state.isPlaying);
 
     const beatHz = this.state.tempoBpm / 60;
+    const liveSpeechEnergy =
+      typeof this.state.speechEnergy === 'number'
+        ? this.state.speechEnergy
+        : this.speechEnergyProvider
+          ? this.speechEnergyProvider()
+          : -1;
     for (let i = 0; i < this.characterRigs.length; i++) {
       const rig = this.characterRigs[i];
       const targetHover = this.hoveredCharacterId === rig.id ? 1 : 0;
@@ -601,7 +613,8 @@ export class NurseryStageController {
         beatHz,
         i,
         this.state.isPlaying,
-        dt
+        dt,
+        liveSpeechEnergy
       );
     }
 

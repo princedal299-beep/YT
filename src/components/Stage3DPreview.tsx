@@ -32,7 +32,13 @@ import { StudioVideoRecorder } from '../engine3d/videoRecorder';
 
 interface Stage3DPreviewProps {
   job: ProductionJob;
-  onSynthesizeAudio: (jobId: string) => Promise<{ audioBase64: string; mimeType: string } | null>;
+  onSynthesizeAudio: (
+    jobId: string,
+    options?: {
+      voice?: 'Kore' | 'Puck' | 'Zephyr' | 'Charon' | 'Fenrir';
+      style?: 'rhyme' | 'lullaby' | 'story' | 'quiz';
+    },
+  ) => Promise<{ audioBase64: string; mimeType: string; voiceUsed?: string; styleUsed?: string } | null>;
   onSaveRecordedVideo?: (jobId: string, blob: Blob) => Promise<void>;
 }
 
@@ -99,6 +105,14 @@ export const Stage3DPreview: React.FC<Stage3DPreviewProps> = ({
   const [speechBubble, setSpeechBubble] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [webglLost, setWebglLost] = useState(false);
+  const [voiceChoice, setVoiceChoice] = useState<'Kore' | 'Puck' | 'Zephyr' | 'Charon' | 'Fenrir'>(project.voice);
+  const [styleChoice, setStyleChoice] = useState<'rhyme' | 'lullaby' | 'story' | 'quiz'>(() => {
+    const fmt = job.script?.content_format;
+    if (fmt === 'bedtime_lullaby') return 'lullaby';
+    if (fmt === 'interactive_quiz') return 'quiz';
+    if (fmt === 'moral_story') return 'story';
+    return 'rhyme';
+  });
   const speechTimeoutRef = useRef<number | null>(null);
 
   const activeRange = useMemo(() => {
@@ -111,6 +125,9 @@ export const Stage3DPreview: React.FC<Stage3DPreviewProps> = ({
 
   const activeVerse: RhymeVerse | undefined = activeRange?.verse ?? project.verses[0];
   const activeSceneIdx = activeRange?.index ?? 0;
+  const activeVerseProgress = activeRange
+    ? Math.min(1, Math.max(0, (elapsedSec - activeRange.startSec) / activeRange.verse.durationSec))
+    : 0;
 
   const overlayRef = useRef({
     title: project.title,
@@ -118,20 +135,19 @@ export const Stage3DPreview: React.FC<Stage3DPreviewProps> = ({
     showSubtitles: true,
     elapsedSec: 0,
     verseProgress: 0,
+    totalDurSec: totalSec,
   });
 
   useEffect(() => {
-    const prog = activeRange
-      ? Math.min(1, Math.max(0, (elapsedSec - activeRange.startSec) / activeRange.verse.durationSec))
-      : 0;
     overlayRef.current = {
       title: project.title,
       lyric: activeVerse?.lyric || '',
       showSubtitles,
       elapsedSec,
-      verseProgress: prog,
+      verseProgress: activeVerseProgress,
+      totalDurSec: totalSec,
     };
-  }, [project.title, activeVerse?.lyric, showSubtitles, elapsedSec, activeRange]);
+  }, [project.title, activeVerse?.lyric, showSubtitles, elapsedSec, activeVerseProgress, totalSec]);
 
   const showBubble = (msg: string) => {
     setSpeechBubble(msg);
@@ -172,6 +188,7 @@ export const Stage3DPreview: React.FC<Stage3DPreviewProps> = ({
         (lost) => setWebglLost(lost),
         { onInteract: handleInteract },
       );
+      stage.setSpeechEnergyProvider(() => audio.getSpeechEnergy());
       stageRef.current = stage;
 
       return () => {
@@ -207,6 +224,7 @@ export const Stage3DPreview: React.FC<Stage3DPreviewProps> = ({
     setCameraOverride('auto');
     setChoreoOverride('auto');
     setAtmosphere(project.timeOfDay);
+    setVoiceChoice(project.voice);
     setInteractCount(0);
     setSpeechBubble(null);
     setStatusMsg(null);
@@ -328,14 +346,19 @@ export const Stage3DPreview: React.FC<Stage3DPreviewProps> = ({
   };
 
   const handleLoadAiVoice = async () => {
-    setStatusMsg('Generating Gemini TTS kids voiceover...');
-    const res = await onSynthesizeAudio(job.job_id);
+    setStatusMsg(`Generating melodious ${voiceChoice} (${styleChoice}) voiceover...`);
+    const res = await onSynthesizeAudio(job.job_id, {
+      voice: voiceChoice,
+      style: styleChoice,
+    });
     if (res?.audioBase64) {
       await audioRef.current?.loadVoiceBase64(res.audioBase64);
-      setStatusMsg('AI kids storyteller voice synced to 3D stage.');
+      setStatusMsg(
+        `Synced ${res.voiceUsed ?? voiceChoice} (${res.styleUsed ?? styleChoice}) voice with live lip-sync & ducked music bed.`,
+      );
       if (isPlaying) audioRef.current?.start(elapsedValRef.current);
     } else {
-      setStatusMsg('AI voice unavailable; interactive marimba & SFX remain active.');
+      setStatusMsg('AI voice could not be generated (check GEMINI_API_KEY). Music-box bed remains active.');
     }
   };
 
@@ -404,15 +427,40 @@ export const Stage3DPreview: React.FC<Stage3DPreviewProps> = ({
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             {musicOn ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
-            Marimba
+            Music Bed
           </button>
+          <select
+            aria-label="Voice persona"
+            value={voiceChoice}
+            onChange={(e) =>
+              setVoiceChoice(e.target.value as 'Kore' | 'Puck' | 'Zephyr' | 'Charon' | 'Fenrir')
+            }
+            className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-medium text-slate-700"
+          >
+            <option value="Kore">Kore · Warm</option>
+            <option value="Puck">Puck · Cheerful</option>
+            <option value="Zephyr">Zephyr · Lullaby</option>
+            <option value="Charon">Charon · Gentle</option>
+            <option value="Fenrir">Fenrir · Cozy</option>
+          </select>
+          <select
+            aria-label="Poem delivery style"
+            value={styleChoice}
+            onChange={(e) => setStyleChoice(e.target.value as 'rhyme' | 'lullaby' | 'story' | 'quiz')}
+            className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-medium text-slate-700"
+          >
+            <option value="rhyme">Nursery Rhyme</option>
+            <option value="lullaby">Lullaby Poem</option>
+            <option value="story">Storybook Tale</option>
+            <option value="quiz">Interactive Quiz</option>
+          </select>
           <button
             type="button"
             onClick={handleLoadAiVoice}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700"
           >
             <Volume2 className="w-3.5 h-3.5" />
-            Sync AI Voice
+            Sync Melodic Voice
           </button>
         </div>
       </div>
@@ -455,14 +503,34 @@ export const Stage3DPreview: React.FC<Stage3DPreviewProps> = ({
               </div>
             )}
 
-            {/* Live Storybook Captions */}
-            {showSubtitles && activeVerse && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-3 px-3 text-center">
-                <span className="inline-block rounded-xl bg-slate-950/75 backdrop-blur-xs px-3 py-1.5 text-xs font-semibold text-white leading-snug">
-                  {activeVerse.lyric}
-                </span>
-              </div>
-            )}
+            {/* Live Storybook Karaoke Sing-Along Captions */}
+            {showSubtitles && activeVerse && (() => {
+              const words = activeVerse.lyric.split(/\s+/).filter(Boolean);
+              const activeIdx = Math.min(
+                Math.max(0, words.length - 1),
+                Math.floor(Math.max(0, Math.min(0.999, activeVerseProgress)) * Math.max(1, words.length)),
+              );
+              return (
+                <div className="pointer-events-none absolute inset-x-0 bottom-3 px-3 text-center">
+                  <div className="inline-block rounded-xl bg-slate-950/78 px-3 py-1.5 text-xs font-bold leading-snug shadow-lg">
+                    {words.map((w, idx) => (
+                      <span
+                        key={`${idx}-${w}`}
+                        className={`inline-block mx-[2px] transition-transform duration-100 ${
+                          idx === activeIdx
+                            ? 'text-amber-300 scale-105'
+                            : idx < activeIdx
+                              ? 'text-amber-100'
+                              : 'text-white'
+                        }`}
+                      >
+                        {w}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           {/* Playback + Scrubber Bar */}

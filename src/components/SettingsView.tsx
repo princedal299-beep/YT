@@ -31,6 +31,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     data.settings.autonomous_scraper_enabled ?? true,
   );
   const [autoProduce, setAutoProduce] = useState(data.settings.auto_produce_enabled ?? false);
+  const [publishLoop, setPublishLoop] = useState(
+    data.settings.publish_triggered_loop_enabled ?? true,
+  );
+  const [dailyOriginal, setDailyOriginal] = useState(data.settings.daily_original_count ?? 4);
+  const [dailyClip, setDailyClip] = useState(data.settings.daily_clip_count ?? 2);
+  const [freeTierMode, setFreeTierMode] = useState(data.settings.free_tier_mode ?? true);
   const [targetBuffer, setTargetBuffer] = useState(data.settings.target_buffer_size);
   const [videoEngine, setVideoEngine] = useState<'gemini_omni' | 'flow_hybrid'>(
     data.settings.video_engine,
@@ -46,6 +52,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setScoutInterval(data.settings.scout_interval_minutes ?? 30);
     setAutonomousScraper(data.settings.autonomous_scraper_enabled ?? true);
     setAutoProduce(data.settings.auto_produce_enabled ?? false);
+    setPublishLoop(data.settings.publish_triggered_loop_enabled ?? true);
+    setDailyOriginal(data.settings.daily_original_count ?? 4);
+    setDailyClip(data.settings.daily_clip_count ?? 2);
+    setFreeTierMode(data.settings.free_tier_mode ?? true);
     setTargetBuffer(data.settings.target_buffer_size);
     setVideoEngine(data.settings.video_engine);
     setHumanApproval(data.settings.human_approval_required);
@@ -61,6 +71,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       scout_interval_minutes: scoutInterval,
       autonomous_scraper_enabled: autonomousScraper,
       auto_produce_enabled: autoProduce,
+      publish_triggered_loop_enabled: publishLoop,
+      daily_original_count: dailyOriginal,
+      daily_clip_count: dailyClip,
+      free_tier_mode: freeTierMode,
       target_buffer_size: targetBuffer,
       video_engine: videoEngine,
       human_approval_required: humanApproval,
@@ -275,7 +289,69 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             />
           </div>
 
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5">
+              Daily Original Shorts (Our Videos)
+            </label>
+            <input
+              type="number"
+              min={0}
+              max={24}
+              value={dailyOriginal}
+              onChange={(e) => setDailyOriginal(Number(e.target.value))}
+              className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm font-mono tabular-nums focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5">
+              Daily Top-Trend Best-Clip Slots
+            </label>
+            <input
+              type="number"
+              min={0}
+              max={24}
+              value={dailyClip}
+              onChange={(e) => setDailyClip(Number(e.target.value))}
+              className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm font-mono tabular-nums focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div className="md:col-span-2 rounded-lg bg-slate-50 border border-slate-200 px-4 py-3 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-3">
+            <span>
+              <span className="font-semibold text-slate-900">Today&apos;s Mix:</span>{' '}
+              {data.daily_mix
+                ? `${data.daily_mix.original_count_today}/${data.daily_mix.original_target} Original · ${data.daily_mix.clip_count_today}/${data.daily_mix.clip_target} Top-Trend Clip Slots · Next: ${data.daily_mix.next_slot_kind === 'complete' ? 'Daily goal met' : data.daily_mix.next_slot_kind === 'clip_trend' ? 'Top-Trend Best-Clip' : 'Original Short'}`
+                : `${dailyOriginal} Original + ${dailyClip} Top-Trend Clip Slots / day (${publishInterval}h gap)`}
+            </span>
+            <span className="font-mono text-[11px] text-slate-600">
+              Providers: Gemini {data.provider_status?.gemini ? 'ON' : 'OFF'} · OpenRouter{' '}
+              {data.provider_status?.openrouter ? 'ON' : 'OFF'} · HuggingFace{' '}
+              {data.provider_status?.huggingface ? 'ON' : 'OFF'}
+            </span>
+          </div>
+
           <div className="md:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+            <label className="inline-flex items-center gap-2.5 text-sm text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={publishLoop}
+                onChange={(e) => setPublishLoop(e.target.checked)}
+                className="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+              />
+              Publish-triggered loop: start next video right after each publish (4h gap)
+            </label>
+
+            <label className="inline-flex items-center gap-2.5 text-sm text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={freeTierMode}
+                onChange={(e) => setFreeTierMode(e.target.checked)}
+                className="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+              />
+              Free-tier mode (1-call scripts + free fallbacks, skip paid Omni video)
+            </label>
+
             <label className="inline-flex items-center gap-2.5 text-sm text-slate-800 cursor-pointer">
               <input
                 type="checkbox"
@@ -293,7 +369,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) => setAutoProduce(e.target.checked)}
                 className="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
               />
-              Auto-generate next 6-video batch from DB on 24/7 ticks
+              Bulk auto-generate 6-video batch on daemon ticks (off to save quota)
             </label>
 
             <label className="inline-flex items-center gap-2.5 text-sm text-slate-800 cursor-pointer">

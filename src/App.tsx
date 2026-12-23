@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CalendarClock,
+  FileVideo2,
   Film,
   History,
   Instagram,
@@ -51,6 +52,7 @@ import { AdminLoginView } from './components/AdminLoginView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HistoryView } from './components/HistoryView';
 import { InstagramView } from './components/InstagramView';
+import { MediaInspectorView } from './components/MediaInspectorView';
 import { OverviewView } from './components/OverviewView';
 import { ScheduleView } from './components/ScheduleView';
 import { ScoutView } from './components/ScoutView';
@@ -64,12 +66,21 @@ import type {
   PipelineSnapshot,
 } from './types';
 
-type TabKey = 'overview' | 'scout' | 'studio' | 'schedule' | 'instagram' | 'history' | 'settings';
+type TabKey =
+  | 'overview'
+  | 'scout'
+  | 'studio'
+  | 'inspector'
+  | 'schedule'
+  | 'instagram'
+  | 'history'
+  | 'settings';
 
 const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { key: 'overview', label: 'Pipeline Overview', icon: LayoutDashboard },
   { key: 'scout', label: '24/7 Trend DB & Clips', icon: Radio },
   { key: 'studio', label: 'KikiMooTv Studio', icon: Film },
+  { key: 'inspector', label: 'Video & Sound QA', icon: FileVideo2 },
   { key: 'schedule', label: '4-Hour Schedule', icon: CalendarClock },
   { key: 'instagram', label: 'Instagram Reels', icon: Instagram },
   { key: 'history', label: 'Posted History & Audit', icon: History },
@@ -308,11 +319,20 @@ export default function App() {
     }
   };
 
-  const handleSynthesizeAudio = async (jobId: string) => {
+  const handleSynthesizeAudio = async (
+    jobId: string,
+    options?: {
+      voice?: 'Kore' | 'Puck' | 'Zephyr' | 'Charon' | 'Fenrir';
+      style?: 'rhyme' | 'lullaby' | 'story' | 'quiz';
+    },
+  ) => {
     setBusyAction(`audio-${jobId}`);
     try {
-      const audio = await synthesizeVoicePreview(jobId);
-      showNotice('success', 'Kids narration voice preview synthesized.');
+      const audio = await synthesizeVoicePreview(jobId, options);
+      showNotice(
+        'success',
+        `Melodious voice ready (${audio.voiceUsed ?? options?.voice ?? 'Kore'} · ${audio.styleUsed ?? options?.style ?? 'rhyme'}).`,
+      );
       return audio;
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Voice synthesis failed.');
@@ -947,6 +967,18 @@ export default function App() {
                   onReject={handleReject}
                   onPublishJob={(jobId, options) => handlePublishNext(jobId, options)}
                   onPublishInstagram={(jobId) => handlePublishToInstagram(jobId)}
+                  onInspectQuality={(jobId) => handleNavigate('inspector', jobId)}
+                />
+              )}
+              {activeTab === 'inspector' && (
+                <MediaInspectorView
+                  data={data}
+                  selectedJobId={selectedJobId}
+                  busyAction={busyAction}
+                  onSelectJob={setSelectedJobId}
+                  onRenderVideo={handleRenderVideo}
+                  onOpenStudio={(jobId) => handleNavigate('studio', jobId)}
+                  onSynthesizeAudio={handleSynthesizeAudio}
                 />
               )}
               {activeTab === 'schedule' && (

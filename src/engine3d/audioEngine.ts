@@ -69,11 +69,35 @@ function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
 }
 
+const CHORD_VOICINGS: Record<number, number[]> = {
+  48: [60, 64, 67], // C
+  50: [62, 66, 69], // D
+  53: [60, 65, 69], // F
+  55: [59, 62, 67], // G
+};
+
+function createSoftReverbImpulse(ctx: AudioContext, seconds = 1.6): AudioBuffer {
+  const rate = ctx.sampleRate;
+  const len = Math.floor(rate * seconds);
+  const impulse = ctx.createBuffer(2, len, rate);
+  for (let ch = 0; ch < 2; ch += 1) {
+    const data = impulse.getChannelData(ch);
+    for (let i = 0; i < len; i += 1) {
+      const decay = Math.pow(1 - i / len, 2.8);
+      data[i] = (Math.random() * 2 - 1) * decay * 0.45;
+    }
+  }
+  return impulse;
+}
+
 export class NurseryAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private musicGain: GainNode | null = null;
+  private reverbSend: GainNode | null = null;
   private voiceGain: GainNode | null = null;
+  private voiceAnalyser: AnalyserNode | null = null;
+  private analyserBuf = new Uint8Array(256);
   private mediaDest: MediaStreamAudioDestinationNode | null = null;
 
   private schedulerTimer: number | null = null;
@@ -86,19 +110,34 @@ export class NurseryAudioEngine {
 
   private voiceBuffer: AudioBuffer | null = null;
   private voiceSource: AudioBufferSourceNode | null = null;
+  private voicePlaying = false;
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = 0.85;
+      this.masterGain.gain.value = 0.88;
 
       this.musicGain = this.ctx.createGain();
-      this.musicGain.gain.value = this.musicEnabled ? 0.45 : 0;
+      this.musicGain.gain.value = this.musicEnabled ? 0.42 : 0;
+
+      // Soft warm room reverb bus for StoryBox music-box richness
+      const convolver = this.ctx.createConvolver();
+      convolver.buffer = createSoftReverbImpulse(this.ctx, 1.5);
+      this.reverbSend = this.ctx.createGain();
+      this.reverbSend.gain.value = 0.28;
+      this.musicGain.connect(this.reverbSend);
+      this.reverbSend.connect(convolver);
+      convolver.connect(this.masterGain);
 
       this.voiceGain = this.ctx.createGain();
-      this.voiceGain.gain.value = 1.0;
+      this.voiceGain.gain.value = 1.05;
+
+      this.voiceAnalyser = this.ctx.createAnalyser();
+      this.voiceAnalyser.fftSize = 256;
+      this.voiceAnalyser.smoothingTimeConstant = 0.55;
+      this.voiceGain.connect(this.voiceAnalyser);
 
       this.musicGain.connect(this.masterGain);
       this.voiceGain.connect(this.masterGain);
@@ -113,6 +152,18 @@ export class NurseryAudioEngine {
     return this.ctx;
   }
 
+  public getSpeechEnergy(): number {
+    if (!this.voicePlaying || !this.voiceAnalyser) return -1;
+    this.voiceAnalyser.getByteTimeDomainData(this.analyserBuf);
+    let sum = 0;
+    for (let i = 0; i < this.analyserBuf.length; i += 1) {
+      const v = (this.analyserBuf[i] - 128) / 128;
+      sum += v * v;
+    }
+    const rms = Math.sqrt(sum / this.analyserBuf.length);
+    return Math.min(1, Math.max(0, rms * 5.2));
+  }
+
   public getRecordingStream(): MediaStream {
     this.ensureContext();
     return this.mediaDest!.stream;
@@ -122,8 +173,13 @@ export class NurseryAudioEngine {
     this.preset = preset;
     this.tempoBpm = tempoBpm;
     this.musicEnabled = musicEnabled;
+    this.updateMusicGainTarget();
+  }
+
+  private updateMusicGainTarget() {
     if (this.musicGain && this.ctx) {
-      this.musicGain.gain.setTargetAtTime(musicEnabled ? 0.45 : 0, this.ctx.currentTime, 0.05);
+      const target = !this.musicEnabled ? 0 : this.voicePlaying ? 0.16 : 0.42;
+      this.musicGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.12);
     }
   }
 
@@ -160,7 +216,8 @@ export class NurseryAudioEngine {
           this.triggerMarimbaNote(note.midi, this.nextNoteTime, note.beats * secPerBeat);
         }
         if (note.bass) {
-          this.triggerBassNote(note.bass, this.nextNoteTime, note.beats * secPerBeat * 1.4);
+          this.triggerBassNote(note.bass, this.nextNoteTime, note.beats * secPerBeat * 1.5);
+          this.triggerChordArpeggioAndPad(note.bass, this.nextNoteTime, note.beats * secPerBeat * 2.1);
         }
         this.nextNoteTime += note.beats * secPerBeat;
         this.noteIndex = (this.noteIndex + 1) % melody.length;
@@ -173,15 +230,26 @@ export class NurseryAudioEngine {
         const src = ctx.createBufferSource();
         src.buffer = this.voiceBuffer;
         src.connect(this.voiceGain);
+        src.onended = () => {
+          if (this.voiceSource === src) {
+            this.voicePlaying = false;
+            this.voiceSource = null;
+            this.updateMusicGainTarget();
+          }
+        };
         src.start(0, clampedOffset);
         this.voiceSource = src;
+        this.voicePlaying = true;
+        this.updateMusicGainTarget();
       }
     }
   }
 
   private stopVoiceOnly() {
+    this.voicePlaying = false;
     if (this.voiceSource) {
       try {
+        this.voiceSource.onended = null;
         this.voiceSource.stop();
         this.voiceSource.disconnect();
       } catch {
@@ -189,6 +257,7 @@ export class NurseryAudioEngine {
       }
       this.voiceSource = null;
     }
+    this.updateMusicGainTarget();
   }
 
   public stop() {
@@ -249,6 +318,46 @@ export class NurseryAudioEngine {
     osc.connect(filter).connect(gain).connect(this.musicGain);
     osc.start(time);
     osc.stop(time + Math.min(duration + 0.05, 1.2));
+  }
+
+  private triggerChordArpeggioAndPad(bassMidi: number, time: number, duration: number) {
+    if (!this.ctx || !this.musicGain) return;
+    const chord = CHORD_VOICINGS[bassMidi] || CHORD_VOICINGS[48];
+    const isCalm = this.preset === 'twinkle' || this.tempoBpm <= 94;
+
+    // Gentle warm string pad
+    chord.forEach((cm) => {
+      if (!this.ctx || !this.musicGain) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(midiToFreq(cm), time);
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, time);
+      gain.gain.linearRampToValueAtTime(isCalm ? 0.045 : 0.032, time + 0.18);
+      gain.gain.exponentialRampToValueAtTime(0.0008, time + Math.min(duration * 1.1, 1.8));
+      osc.connect(gain).connect(this.musicGain);
+      osc.start(time);
+      osc.stop(time + Math.min(duration * 1.15, 1.85));
+    });
+
+    // Soft plucked ukulele/harp arpeggio
+    chord.forEach((cm, idx) => {
+      if (!this.ctx || !this.musicGain) return;
+      const start = time + idx * 0.085;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(midiToFreq(cm), start);
+      const filt = this.ctx.createBiquadFilter();
+      filt.type = 'lowpass';
+      filt.frequency.value = 1850;
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(0.075, start + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0008, start + 0.55);
+      osc.connect(filt).connect(gain).connect(this.musicGain);
+      osc.start(start);
+      osc.stop(start + 0.6);
+    });
   }
 
   public playInteractSfx(kind: 'character' | 'pop' | 'sparkle' | 'celebrate' = 'character') {

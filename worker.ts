@@ -22,6 +22,7 @@ import type {
 } from './server/types.ts';
 import {
   evaluateConceptUniqueness,
+  pickHeroForLiveArchetype,
   STORYBOOK_WORLDS,
   VIRAL_ARCHETYPES,
 } from './server/uniqueness.ts';
@@ -371,6 +372,11 @@ function getDefaultSettings(env: Env): PipelineRuntimeSettings {
     scout_interval_minutes: envInt(env.SCOUT_INTERVAL_MINUTES, 30, 5, 240),
     autonomous_scraper_enabled: envBool(env.AUTONOMOUS_SCRAPER_ENABLED, true),
     auto_produce_enabled: envBool(env.AUTO_PRODUCE_ENABLED, true),
+    publish_triggered_loop_enabled: true,
+    daily_original_count: 4,
+    daily_clip_count: 2,
+    free_tier_mode: true,
+    last_loop_triggered_at: null,
     video_engine: engine === 'flow_hybrid' ? 'flow_hybrid' : 'gemini_omni',
     human_approval_required: envBool(env.HUMAN_APPROVAL_REQUIRED, false),
     use_pre_scheduled_publish_at: envBool(env.USE_PRE_SCHEDULED_PUBLISH_AT, true),
@@ -1007,27 +1013,34 @@ async function callOpenRouterJson<T>(
   );
   let lastErr = 'OpenRouter request failed';
   for (const model of models) {
-    const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${openRouterKey}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://kikimootv.workers.dev',
-        'X-Title': 'KikiMooTv Studio',
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 8192,
-        response_format: { type: 'json_object' },
-        messages: [
-          {
-            role: 'system',
-            content: `Return ONLY valid JSON with these required keys: ${requiredKeys.join(', ')}. No markdown.`,
-          },
-          { role: 'user', content: prompt },
-        ],
-      }),
-    });
+    let resp: Response;
+    try {
+      resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${openRouterKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': 'https://kikimootv.workers.dev',
+          'X-Title': 'KikiMooTv Studio',
+        },
+        signal: AbortSignal.timeout(25_000),
+        body: JSON.stringify({
+          model,
+          max_tokens: 8192,
+          response_format: { type: 'json_object' },
+          messages: [
+            {
+              role: 'system',
+              content: `Return ONLY valid JSON with these required keys: ${requiredKeys.join(', ')}. No markdown.`,
+            },
+            { role: 'user', content: prompt },
+          ],
+        }),
+      });
+    } catch (fetchErr) {
+      lastErr = `OpenRouter ${model} timeout/network error: ${fetchErr instanceof Error ? fetchErr.message : 'network error'}`;
+      continue;
+    }
     if (!resp.ok) {
       lastErr = `OpenRouter ${model} HTTP ${resp.status}`;
       continue;
@@ -1075,24 +1088,31 @@ async function callGeminiJson<T>(
     if (tried.has(activeModel)) continue;
     tried.add(activeModel);
 
-    const resp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            responseSchema: schema,
-            maxOutputTokens: 8192,
+    let resp: Response;
+    try {
+      resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
           },
-        }),
-      },
-    );
+          signal: AbortSignal.timeout(25_000),
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              responseSchema: schema,
+              maxOutputTokens: 8192,
+            },
+          }),
+        },
+      );
+    } catch (fetchErr) {
+      lastErrMsg = `${activeModel} timeout/network error: ${fetchErr instanceof Error ? fetchErr.message : 'network error'}`;
+      continue;
+    }
     if (resp.status === 429 || resp.status === 503) {
       sawRateLimit = true;
       const retryHdr = Number.parseInt(resp.headers.get('retry-after') ?? '', 10);
@@ -1100,6 +1120,17 @@ async function callGeminiJson<T>(
         retryAfterHint = retryHdr;
       }
       lastErrMsg = `Model ${activeModel} returned HTTP ${resp.status}`;
+    } else if (
+      resp.status === 408 ||
+      resp.status === 500 ||
+      resp.status === 502 ||
+      resp.status === 504 ||
+      resp.status === 520 ||
+      resp.status === 522 ||
+      resp.status === 524
+    ) {
+      const errTxt = (await resp.text().catch(() => '')).slice(0, 180);
+      lastErrMsg = `${activeModel} upstream HTTP ${resp.status}: ${errTxt || 'timeout/error'}`;
     } else if (resp.status === 404 || resp.status === 400) {
       const errTxt = (await resp.text().catch(() => '')).slice(0, 220);
       lastErrMsg = `${activeModel} HTTP ${resp.status}: ${errTxt || 'unavailable'}`;
@@ -2656,6 +2687,7 @@ async function produceJobD1(
   );
   const archPool = freshArchPool.length > 0 ? freshArchPool : (formatArchetypes.length > 0 ? formatArchetypes : VIRAL_ARCHETYPES);
   const assignedArchetype = archPool[existingJobs.length % archPool.length];
+  const assignedHero = pickHeroForLiveArchetype(existingJobs, assignedArchetype.id);
   const unusedWorlds = STORYBOOK_WORLDS.filter((w) => !recentWorlds.has(w.toLowerCase()));
   const assignedWorld = (unusedWorlds.length > 0 ? unusedWorlds : STORYBOOK_WORLDS)[existingJobs.length % (unusedWorlds.length > 0 ? unusedWorlds.length : STORYBOOK_WORLDS.length)];
   const assignedCast = assignedArchetype.sample_characters.join(', ');
@@ -2886,6 +2918,7 @@ async function produceJobD1(
     'For comedic skits or action counting (e.g. talking food, manners oopsie, playground slide), use ultra-punchy, expressive human character reactions & rhythmic chants (e.g. "1, 2, 3, 4, 5! Ready, steady, GO!", "Yummy! Oh no!", "Hey, I\'m cool Carrot!").',
     'Write in warm, natural everyday human language with contractions (let\'s, we\'re, it\'s, you\'re, don\'t) and joyful song sounds (la-la-la!, yay!, wheee!, clap, clap!) so it sounds like real humans—NEVER like stiff reading prose.',
     'FORBIDDEN AI prose words: embark, discover, vibrant, delightful, enchanted, marvelous, journey, explore, whimsical, observe.',
+    `HERO CHARACTER ANCHOR (${assignedHero.name} — ${assignedHero.species}): ${assignedHero.anchor} Include hero_character_anchor, suno_style_prompt (playful pitched kid vocalist + BPM + instruments), suno_lyrics (tightly rhyming [Verse]/[Hook] lines matching this Short), and negative_prompt.`,
   ].join(' ');
 
   const chosenPrompt =
@@ -2906,6 +2939,10 @@ async function produceJobD1(
         moral_or_learning_goal: { type: 'STRING' },
         music_prompt: { type: 'STRING' },
         bpm: { type: 'INTEGER' },
+        hero_character_anchor: { type: 'STRING' },
+        suno_style_prompt: { type: 'STRING' },
+        suno_lyrics: { type: 'STRING' },
+        negative_prompt: { type: 'STRING' },
         scenes: {
           type: 'ARRAY',
           items: {
@@ -2962,6 +2999,15 @@ async function produceJobD1(
     }
   }
 
+  const resolvedBpm = Number(scriptData.bpm) || brief.bpm_suggestion || 118;
+  const fallbackSunoLyrics = [
+    '[Hook]',
+    ...scenes.map((s) => s.narration_or_lyric.trim()).filter(Boolean),
+  ].join('\n');
+  const fallbackSunoStyle = `Playful bouncy preschool nursery rhyme pop, ${resolvedBpm} BPM, bright cheerful young kid vocalist with real melodic pitch, ukulele, marimba, glockenspiel, soft handclaps, crisp clean kids studio mix`;
+  const defaultNegativePrompt =
+    'text, captions, subtitles, watermark, logo, blurry, distorted hands, extra fingers, flickering face, changing outfit, scary expression, dark horror lighting, static slideshow, still image, low fps, ugly, deformed anatomy';
+
   const script: NonNullable<ProductionJob['script']> = sanitizeScriptPublicFields({
     script_id: `scr_${randomHex(5)}`,
     brief_id: brief.brief_id,
@@ -2972,13 +3018,18 @@ async function produceJobD1(
     hook_line: String(scriptData.hook_line ?? bestIdea.hook_line ?? scenes[0]?.narration_or_lyric ?? ''),
     moral_or_learning_goal: String(scriptData.moral_or_learning_goal ?? bestIdea.learning_angle ?? brief.core_educational_theme),
     music_prompt: String(scriptData.music_prompt ?? ''),
-    bpm: Number(scriptData.bpm) || brief.bpm_suggestion || 118,
+    bpm: resolvedBpm,
     total_target_seconds: Math.max(20, Math.min(30, scenes.reduce((a, b) => a + b.duration_seconds, 0) || 24)),
     scenes,
     full_narration_text: scenes.map((s) => s.narration_or_lyric).join(' '),
     unique_world: bestIdea.world_setting,
     learning_angle: bestIdea.learning_angle,
     visual_mood: bestIdea.visual_style,
+    viral_archetype: assignedArchetype.id,
+    hero_character_anchor: String(scriptData.hero_character_anchor ?? assignedHero.anchor).trim() || undefined,
+    suno_style_prompt: String(scriptData.suno_style_prompt ?? fallbackSunoStyle).trim() || undefined,
+    suno_lyrics: String(scriptData.suno_lyrics ?? fallbackSunoLyrics).trim() || undefined,
+    negative_prompt: String(scriptData.negative_prompt ?? defaultNegativePrompt).trim() || undefined,
     concept_fingerprint: randomHex(8),
     created_at: new Date().toISOString(),
   });
@@ -3175,15 +3226,24 @@ async function runAutonomousCycleD1(
       if (queued.results.length > 0) {
         const canCut = Boolean(env.CRON_AUTH_TOKEN?.trim());
         const planned = planSixVideoMix(queued.results, canCut);
-        const settled = await Promise.allSettled(
-          planned.map((item) =>
-            produceJobD1(env, item.cand, item.targetFormat, {
+        // Generate strictly one video at a time so each job gets full model quota and resources
+        for (const item of planned) {
+          try {
+            await produceJobD1(env, item.cand, item.targetFormat, {
               skipRebalance: true,
               forceMode: item.forceMode,
-            }),
-          ),
-        );
-        batchProduced = settled.filter((r) => r.status === 'fulfilled').length;
+            });
+            batchProduced += 1;
+          } catch (prodErr) {
+            console.warn(
+              JSON.stringify({
+                message: 'Sequential auto-produce item failed; continuing to next queued item',
+                video_id: item.cand.video_id,
+                error: prodErr instanceof Error ? prodErr.message : String(prodErr),
+              }),
+            );
+          }
+        }
         if (batchProduced > 0) {
           await rebalanceBatchesD1(env.DB, Math.max(1, settings.videos_per_day || 6));
         }
@@ -3423,18 +3483,26 @@ export default {
       if (reqPath === '/api/cron/pending-jobs' && request.method === 'GET') {
         const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
         let pendingRows = await env.DB.prepare(
-          "SELECT payload_json FROM production_jobs WHERE status = 'awaiting_flow_render' ORDER BY created_at ASC LIMIT 6",
+          "SELECT payload_json FROM production_jobs WHERE status = 'awaiting_flow_render' ORDER BY created_at ASC LIMIT 1",
         ).all<{ payload_json: string }>();
 
+        let autoProduceWarning: string | null = null;
         if (pendingRows.results.length === 0 && settings.auto_produce_enabled && (env.GEMINI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim())) {
-          const cand = await resolveNextTrendCandidateD1(env);
-          const created = await produceJobD1(env, cand);
-          if (created.status === 'awaiting_flow_render') {
-            pendingRows = { results: [{ payload_json: JSON.stringify(created) }] };
+          try {
+            const cand = await resolveNextTrendCandidateD1(env);
+            const created = await produceJobD1(env, cand);
+            if (created.status === 'awaiting_flow_render') {
+              pendingRows = { results: [{ payload_json: JSON.stringify(created) }] };
+            }
+          } catch (autoErr) {
+            autoProduceWarning =
+              autoErr instanceof Error ? autoErr.message : 'On-demand auto-produce temporarily unavailable.';
+            console.warn('[cron/pending-jobs] auto-produce skipped:', autoProduceWarning);
           }
         }
         return jsonResponse({
           jobs: pendingRows.results.map((r) => JSON.parse(r.payload_json) as ProductionJob),
+          ...(autoProduceWarning ? { warning: autoProduceWarning } : {}),
         });
       }
 
@@ -3514,7 +3582,19 @@ export default {
           }
         }
         await pruneD1(env);
-        return jsonResponse({ job });
+        const remainingRow = await env.DB.prepare(
+          "SELECT COUNT(*) AS n FROM production_jobs WHERE status = 'awaiting_flow_render'",
+        ).first<{ n: number }>();
+        const remainingPending = Number(remainingRow?.n ?? 0);
+        // Only dispatch next runner if caller is not already looping sequentially
+        if (
+          remainingPending > 0 &&
+          url.searchParams.get('continue_loop') !== '1' &&
+          ctx?.waitUntil
+        ) {
+          ctx.waitUntil(triggerCiRenderDispatch(env));
+        }
+        return jsonResponse({ job, remaining_pending_count: remainingPending });
       }
       return jsonResponse({ error: 'Cron route not found' }, 404);
     }
@@ -3955,21 +4035,24 @@ export default {
       const rows = await env.DB.prepare('SELECT * FROM trending_items WHERE processed = 0 ORDER BY engagement_score DESC LIMIT ?').bind(count).all<TrendCandidate>();
       const settings = await kvGet(env.DB, 'settings', getDefaultSettings(env));
       const planned = planSixVideoMix(rows.results, Boolean(env.CRON_AUTH_TOKEN?.trim()));
-      const settled = await Promise.allSettled(
-        planned.map((item) =>
-          produceJobD1(env, item.cand, item.targetFormat, {
-            skipRebalance: true,
-            forceMode: item.forceMode,
-          }),
-        ),
-      );
       const produced: ProductionJob[] = [];
       const failed: Array<{ video_id: string; title: string; error: string }> = [];
-      settled.forEach((r, idx) => {
-        const c = planned[idx].cand;
-        if (r.status === 'fulfilled') produced.push(r.value);
-        else failed.push({ video_id: c.video_id, title: c.title, error: r.reason instanceof Error ? r.reason.message : 'failed' });
-      });
+      // Generate strictly one video at a time so jobs never contend for the same AI model
+      for (const item of planned) {
+        try {
+          const job = await produceJobD1(env, item.cand, item.targetFormat, {
+            skipRebalance: true,
+            forceMode: item.forceMode,
+          });
+          produced.push(job);
+        } catch (err) {
+          failed.push({
+            video_id: item.cand.video_id,
+            title: item.cand.title,
+            error: err instanceof Error ? err.message : 'failed',
+          });
+        }
+      }
       if (produced.length > 0) {
         await rebalanceBatchesD1(env.DB, Math.max(1, settings.videos_per_day || 6));
         if (produced.some((p) => p.status === 'awaiting_flow_render') && ctx?.waitUntil) {

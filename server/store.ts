@@ -115,8 +115,11 @@ function envBool(name: string, fallback: boolean): boolean {
 }
 
 function createInitialState(): StudioState {
-  const engineRaw = (process.env.VIDEO_ENGINE ?? 'gemini_omni').trim().toLowerCase();
-  const videoEngine = engineRaw === 'flow_hybrid' ? 'flow_hybrid' : 'gemini_omni';
+  const freeTierDefault = envBool('FREE_TIER_MODE', true);
+  const engineRaw = (process.env.VIDEO_ENGINE ?? (freeTierDefault ? 'flow_hybrid' : 'gemini_omni'))
+    .trim()
+    .toLowerCase();
+  const videoEngine = engineRaw === 'gemini_omni' ? 'gemini_omni' : 'flow_hybrid';
 
   return {
     settings: {
@@ -126,7 +129,12 @@ function createInitialState(): StudioState {
       min_buffer_alert: envInt('MIN_BUFFER_ALERT', 6, 1, 48),
       scout_interval_minutes: envInt('SCOUT_INTERVAL_MINUTES', 30, 5, 240),
       autonomous_scraper_enabled: envBool('AUTONOMOUS_SCRAPER_ENABLED', true),
-      auto_produce_enabled: envBool('AUTO_PRODUCE_ENABLED', true),
+      auto_produce_enabled: envBool('AUTO_PRODUCE_ENABLED', false),
+      publish_triggered_loop_enabled: envBool('PUBLISH_TRIGGERED_LOOP_ENABLED', true),
+      daily_original_count: envInt('DAILY_ORIGINAL_COUNT', 4, 0, 24),
+      daily_clip_count: envInt('DAILY_CLIP_COUNT', 2, 0, 24),
+      free_tier_mode: envBool('FREE_TIER_MODE', true),
+      last_loop_triggered_at: null,
       video_engine: videoEngine,
       human_approval_required: envBool('HUMAN_APPROVAL_REQUIRED', false),
       use_pre_scheduled_publish_at: envBool('USE_PRE_SCHEDULED_PUBLISH_AT', true),
@@ -303,8 +311,15 @@ export function writeGoogleFlowPack(
     job_id: safeId,
     title: script.title_working,
     content_format: script.content_format,
+    viral_archetype: script.viral_archetype ?? null,
+    language: script.language,
+    total_target_seconds: script.total_target_seconds,
     unique_world: script.unique_world,
     visual_mood: script.visual_mood,
+    hero_character_anchor: script.hero_character_anchor ?? null,
+    suno_style_prompt: script.suno_style_prompt ?? null,
+    suno_lyrics: script.suno_lyrics ?? null,
+    negative_prompt: script.negative_prompt ?? null,
     concept_fingerprint: script.concept_fingerprint,
     no_cached_assets: true,
     aspect_ratio: '9:16',
@@ -328,27 +343,50 @@ export function writeGoogleFlowPack(
   };
 
   const mdLines = [
-    `# Google Flow Studio Job Pack — ${script.title_working} (${safeId})`,
+    `# Viral Pixar Hybrid Prompt Pack — ${script.title_working} (${safeId})`,
     '',
-    `- **Format:** ${script.content_format}`,
-    `- **Unique Storybook World:** ${script.unique_world}`,
+    `- **Format / Archetype:** ${script.viral_archetype ?? script.content_format}`,
+    `- **Language:** ${script.language}`,
+    `- **Target Length:** ${script.total_target_seconds}s · 9:16 Vertical (1080x1920)`,
+    `- **Unique World:** ${script.unique_world}`,
     `- **Visual Mood & Lighting:** ${script.visual_mood}`,
-    `- **Concept Fingerprint:** \`${script.concept_fingerprint}\` (fresh per-scene generation — zero cached images reused)`,
-    `- **Aspect Ratio:** 9:16 Vertical (1080x1920)`,
-    `- **Music Bed (${script.bpm} BPM):** ${script.music_prompt}`,
-    `- **Drop Rendered MP4s Into:** \`${path.relative(ROOT_DIR, renderDir)}\``,
+    `- **Concept Fingerprint:** \`${script.concept_fingerprint}\``,
+    `- **Tools:** Google Flow (Veo) · Kling AI · Hailuo / MiniMax · PixVerse (free daily credits)`,
+    `- **Upload Final Clip:** Studio → Upload MP4 (or drop into \`${path.relative(ROOT_DIR, renderDir)}\`)`,
     '',
   ];
+
+  if (script.hero_character_anchor) {
+    mdLines.push(
+      '## Master Pixar Character Anchor (Paste Into Every Shot)',
+      script.hero_character_anchor,
+      '',
+    );
+  }
+  if (script.suno_style_prompt || script.suno_lyrics) {
+    mdLines.push('## Suno / Udio Real Sung Melody Pack');
+    if (script.suno_style_prompt) {
+      mdLines.push(`- **Style Prompt (${script.bpm} BPM):** ${script.suno_style_prompt}`);
+    }
+    if (script.suno_lyrics) {
+      mdLines.push('', '**Sung Lyrics:**', script.suno_lyrics);
+    }
+    mdLines.push('');
+  }
+  if (script.negative_prompt) {
+    mdLines.push('## Negative Prompt', script.negative_prompt, '');
+  }
 
   for (const scene of script.scenes) {
     const fileLabel = `scene_${String(scene.scene_index).padStart(2, '0')}_${scene.scene_seed}.mp4`;
     mdLines.push(
-      `## Scene ${scene.scene_index} (${fileLabel} · ${scene.duration_seconds}s · Seed ${scene.scene_seed})`,
-      `- **Fresh Visual Focus:** ${scene.fresh_visual_focus}`,
+      `## Shot ${scene.scene_index} (${fileLabel} · ${scene.duration_seconds}s · Seed ${scene.scene_seed})`,
+      `- **Action Focus:** ${scene.fresh_visual_focus}`,
       `- **Camera Motion:** ${scene.camera_motion}`,
-      `- **Google Flow Visual Prompt:** ${scene.visual_prompt}`,
-      `- **Narration / Lyric:** ${scene.narration_or_lyric}`,
+      `- **Copy-Ready 9:16 Video Prompt:** ${scene.visual_prompt}`,
+      `- **Sung Line / Dialogue:** ${scene.narration_or_lyric}`,
       `- **On-Screen Caption:** ${scene.caption_text}`,
+      ...(scene.sfx_cue ? [`- **SFX Cue:** ${scene.sfx_cue}`] : []),
       '',
     );
   }

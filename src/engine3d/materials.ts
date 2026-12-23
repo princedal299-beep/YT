@@ -10,20 +10,46 @@ export interface ProceduralTextureSet {
 }
 
 export function createProceduralTextures(maxAnisotropy: number): ProceduralTextureSet {
-  // 1. Soft painterly storybook meadow grass
+  // 1. Soft painterly storybook meadow grass with clover & tiny pastel blossoms
   const grassCanvas = document.createElement('canvas');
   grassCanvas.width = 512;
   grassCanvas.height = 512;
   const gCtx = grassCanvas.getContext('2d')!;
-  gCtx.fillStyle = '#5da44e';
+  gCtx.fillStyle = '#68b454';
   gCtx.fillRect(0, 0, 512, 512);
-  for (let i = 0; i < 1600; i++) {
-    const x = (i * 73) % 512;
-    const y = (i * 137) % 512;
-    const r = 6 + (i % 18);
-    gCtx.fillStyle = i % 3 === 0 ? 'rgba(134, 197, 94, 0.22)' : 'rgba(67, 130, 56, 0.22)';
+  for (let i = 0; i < 2000; i++) {
+    const x = (i * 73 + (i % 11) * 19) % 512;
+    const y = (i * 137 + (i % 7) * 23) % 512;
+    const r = 5 + (i % 16);
+    gCtx.fillStyle =
+      i % 4 === 0
+        ? 'rgba(154, 214, 106, 0.25)'
+        : i % 4 === 1
+          ? 'rgba(72, 140, 58, 0.22)'
+          : 'rgba(122, 190, 82, 0.2)';
     gCtx.beginPath();
     gCtx.arc(x, y, r, 0, Math.PI * 2);
+    gCtx.fill();
+  }
+  // Tiny painterly grass blade strokes
+  for (let i = 0; i < 600; i++) {
+    const x = (i * 97) % 512;
+    const y = (i * 193) % 512;
+    gCtx.strokeStyle = i % 2 === 0 ? 'rgba(190, 235, 130, 0.28)' : 'rgba(54, 110, 44, 0.22)';
+    gCtx.lineWidth = 1.6;
+    gCtx.beginPath();
+    gCtx.moveTo(x, y);
+    gCtx.lineTo(x + ((i % 5) - 2) * 1.4, y - 5 - (i % 4));
+    gCtx.stroke();
+  }
+  // Subtle wildflower specks for storybook richness
+  const speckColors = ['#fef9c3', '#fbcfe8', '#ffffff', '#fde68a'];
+  for (let i = 0; i < 42; i++) {
+    const x = (i * 113 + 31) % 512;
+    const y = (i * 179 + 17) % 512;
+    gCtx.fillStyle = speckColors[i % speckColors.length];
+    gCtx.beginPath();
+    gCtx.arc(x, y, 2.2, 0, Math.PI * 2);
     gCtx.fill();
   }
   const grass = new THREE.CanvasTexture(grassCanvas);
@@ -33,17 +59,25 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   grass.repeat.set(14, 14);
   grass.anisotropy = maxAnisotropy;
 
-  // 2. Warm storybook timber plank grain
+  // 2. Warm storybook timber plank grain with soft highlights
   const woodCanvas = document.createElement('canvas');
   woodCanvas.width = 256;
   woodCanvas.height = 256;
   const wCtx = woodCanvas.getContext('2d')!;
-  wCtx.fillStyle = '#a46a3f';
+  wCtx.fillStyle = '#ad7144';
   wCtx.fillRect(0, 0, 256, 256);
   for (let row = 0; row < 8; row++) {
     const y = row * 32;
-    wCtx.fillStyle = row % 2 === 0 ? 'rgba(255,235,205,0.08)' : 'rgba(60,30,10,0.09)';
+    wCtx.fillStyle = row % 2 === 0 ? 'rgba(255,235,205,0.1)' : 'rgba(60,30,10,0.08)';
     wCtx.fillRect(0, y, 256, 30);
+    wCtx.strokeStyle = 'rgba(72,36,16,0.14)';
+    wCtx.lineWidth = 1.2;
+    for (let g = 0; g < 3; g++) {
+      wCtx.beginPath();
+      wCtx.moveTo(0, y + 6 + g * 8);
+      wCtx.bezierCurveTo(85, y + 4 + g * 8 + (row % 2) * 3, 170, y + 9 + g * 8, 256, y + 6 + g * 8);
+      wCtx.stroke();
+    }
     wCtx.fillStyle = 'rgba(55,28,12,0.28)';
     wCtx.fillRect(0, y + 30, 256, 2);
   }
@@ -210,28 +244,28 @@ export function getAtmospherePalette(timeOfDay: TimeOfDay, worldTheme?: WorldThe
   }
   if (timeOfDay === 'sunset') {
     return {
-      fogColor: 0xf2b585,
-      fogDensity: 0.015,
-      keyColor: 0xffd08a,
-      keyIntensity: 2.35,
-      hemiSky: 0xfca5a5,
-      hemiGround: 0x5c4738,
-      hemiIntensity: 0.95,
+      fogColor: 0xf7be91,
+      fogDensity: 0.011,
+      keyColor: 0xffd79a,
+      keyIntensity: 2.55,
+      hemiSky: 0xfdb4a8,
+      hemiGround: 0x6e523f,
+      hemiIntensity: 1.05,
       rimColor: 0xfef08a,
-      rimIntensity: 1.05,
-      groundTint: 0x7cb057,
+      rimIntensity: 1.25,
+      groundTint: 0x8cc261,
     };
   }
   return {
-    fogColor: 0xc2e7ff,
-    fogDensity: 0.012,
-    keyColor: 0xfff7e6,
-    keyIntensity: 2.25,
-    hemiSky: 0x93c5fd,
-    hemiGround: 0x5b6b4c,
-    hemiIntensity: 1.05,
-    rimColor: 0xfef08a,
-    rimIntensity: 0.85,
-    groundTint: 0x8ad06f,
+    fogColor: 0xd0eeff,
+    fogDensity: 0.009,
+    keyColor: 0xfff8ea,
+    keyIntensity: 2.45,
+    hemiSky: 0xa5d8ff,
+    hemiGround: 0x6b7f55,
+    hemiIntensity: 1.15,
+    rimColor: 0xfef3c7,
+    rimIntensity: 0.95,
+    groundTint: 0x92d674,
   };
 }

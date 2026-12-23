@@ -2,15 +2,31 @@ import type {
   AuthSessionState,
   ChannelSource,
   ContentFormat,
+  MediaInspectReport,
   PipelineRuntimeSettings,
   PipelineSnapshot,
   ProductionJob,
   SafeClipPlan,
 } from './types';
 
+const SESSION_TOKEN_KEY = 'kikimoo_admin_bearer';
+
 let activeCsrfToken: string | null = null;
+let activeSessionToken: string | null =
+  typeof window !== 'undefined' ? window.sessionStorage.getItem(SESSION_TOKEN_KEY) : null;
 let unauthorizedHandler: (() => void) | null = null;
 let cooldownHandler: ((info: { remainingSeconds: number; message: string } | null) => void) | null = null;
+
+function setActiveSessionToken(token: string | null): void {
+  activeSessionToken = token;
+  if (typeof window !== 'undefined') {
+    if (token) {
+      window.sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    }
+  }
+}
 
 export function setApiCsrfToken(token: string | null): void {
   activeCsrfToken = token;
@@ -49,6 +65,9 @@ async function requestJson<T>(url: string, init?: RequestInit, retriedAfterCoold
     'Content-Type': 'application/json',
     ...((init?.headers as Record<string, string> | undefined) ?? {}),
   };
+  if (activeSessionToken) {
+    headers['Authorization'] = `Bearer ${activeSessionToken}`;
+  }
   if (activeCsrfToken && method !== 'GET' && method !== 'HEAD') {
     headers['X-CSRF-Token'] = activeCsrfToken;
   }
@@ -66,6 +85,7 @@ async function requestJson<T>(url: string, init?: RequestInit, retriedAfterCoold
   if (res.status === 401 || res.status === 403) {
     if (!url.startsWith('/api/auth/')) {
       activeCsrfToken = null;
+      setActiveSessionToken(null);
       unauthorizedHandler?.();
     }
   }
@@ -78,6 +98,9 @@ async function requestJson<T>(url: string, init?: RequestInit, retriedAfterCoold
 export async function fetchAuthSession(): Promise<AuthSessionState> {
   const session = await requestJson<AuthSessionState>('/api/auth/session');
   activeCsrfToken = session.csrf_token;
+  if (!session.authenticated) {
+    setActiveSessionToken(null);
+  }
   return session;
 }
 
@@ -87,6 +110,9 @@ export async function loginAdmin(emailOrUser: string, password: string): Promise
     body: JSON.stringify({ email: emailOrUser, username: emailOrUser, password }),
   });
   activeCsrfToken = session.csrf_token;
+  if (session.session_token) {
+    setActiveSessionToken(session.session_token);
+  }
   return session;
 }
 
@@ -98,8 +124,12 @@ export async function unblockSecurityTarget(targetKey: string): Promise<void> {
 }
 
 export async function logoutAdmin(): Promise<void> {
-  await requestJson('/api/auth/logout', { method: 'POST' });
-  activeCsrfToken = null;
+  try {
+    await requestJson('/api/auth/logout', { method: 'POST' });
+  } finally {
+    activeCsrfToken = null;
+    setActiveSessionToken(null);
+  }
 }
 
 export function fetchPipelineState(): Promise<PipelineSnapshot> {
@@ -187,6 +217,9 @@ export async function uploadRecorded3DRender(
   const headers: Record<string, string> = {
     'Content-Type': blob.type || 'video/webm',
   };
+  if (activeSessionToken) {
+    headers['Authorization'] = `Bearer ${activeSessionToken}`;
+  }
   if (activeCsrfToken) {
     headers['X-CSRF-Token'] = activeCsrfToken;
   }
@@ -203,6 +236,7 @@ export async function uploadRecorded3DRender(
   }
   if (res.status === 401 || res.status === 403) {
     activeCsrfToken = null;
+    setActiveSessionToken(null);
     unauthorizedHandler?.();
   }
   if (!res.ok) {
@@ -213,10 +247,24 @@ export async function uploadRecorded3DRender(
 
 export function synthesizeVoicePreview(
   jobId: string,
-): Promise<{ audioBase64: string; mimeType: string }> {
+  options?: {
+    voice?: 'Kore' | 'Puck' | 'Zephyr' | 'Charon' | 'Fenrir';
+    style?: 'rhyme' | 'lullaby' | 'story' | 'quiz';
+  },
+): Promise<{ audioBase64: string; mimeType: string; voiceUsed?: string; styleUsed?: string; modelUsed?: string }> {
   return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/audio`, {
     method: 'POST',
+    body: JSON.stringify(options ?? {}),
   });
+}
+
+export function fetchMediaInspect(jobId: string): Promise<MediaInspectReport> {
+  return requestJson<MediaInspectReport>(`/api/jobs/${encodeURIComponent(jobId)}/media-inspect`);
+}
+
+export function getMusicBedUrl(jobId: string, timbre?: 'marimba' | 'musicbox' | 'kalimba'): string {
+  const base = `/api/jobs/${encodeURIComponent(jobId)}/music-bed`;
+  return timbre ? `${base}?timbre=${encodeURIComponent(timbre)}` : base;
 }
 
 export function rerunJobQA(jobId: string): Promise<{ job: ProductionJob }> {
@@ -278,6 +326,9 @@ export async function uploadCustomVideo(
   const headers: Record<string, string> = {
     'Content-Type': 'video/mp4',
   };
+  if (activeSessionToken) {
+    headers['Authorization'] = `Bearer ${activeSessionToken}`;
+  }
   if (activeCsrfToken) {
     headers['X-CSRF-Token'] = activeCsrfToken;
   }
@@ -294,6 +345,7 @@ export async function uploadCustomVideo(
   }
   if (res.status === 401 || res.status === 403) {
     activeCsrfToken = null;
+    setActiveSessionToken(null);
     unauthorizedHandler?.();
   }
   if (!res.ok) {

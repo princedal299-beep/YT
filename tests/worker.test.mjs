@@ -1190,7 +1190,7 @@ test('pending-jobs clears up to 6 waiting jobs, DB auto-cleans at 1000 videos, a
   });
   assert.equal(pendRes.status, 200);
   const pendJson = await pendRes.json();
-  assert.equal(pendJson.jobs.length, 6);
+  assert.equal(pendJson.jobs.length, 1);
 
   // Clicking Render 3D MP4 when HF API times out queues cleanly for HF cloud CI instead of hard 502 crash
   globalThis.fetch = async () => new Response('model loading', { status: 503 });
@@ -1638,7 +1638,7 @@ test('produce-batch processes multiple queued videos in parallel without freezin
   const batchJson = await batchRes.json();
   assert.equal(batchJson.produced.length, 3);
   assert.equal(batchJson.failed.length, 0);
-  assert.ok(peakConcurrency >= 2, `Expected parallel execution (>=2 concurrent), saw ${peakConcurrency}`);
+  assert.equal(peakConcurrency, 1, `Expected strict sequential execution (1 at a time), saw ${peakConcurrency}`);
 });
 
 test('creating an interactive_quiz preserves interactive_quiz format and displays in state and history', async () => {

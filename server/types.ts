@@ -188,6 +188,13 @@ export interface StoryboardScene {
   fresh_visual_focus: string;
 }
 
+export type ViralArchetype =
+  | 'talking_veggie'
+  | 'slide_counting'
+  | 'good_habit'
+  | 'oops_comedy'
+  | 'animal_action';
+
 export interface KidsScript {
   script_id: string;
   brief_id: string;
@@ -206,6 +213,11 @@ export interface KidsScript {
   learning_angle: string;
   visual_mood: string;
   concept_fingerprint: string;
+  viral_archetype?: string;
+  hero_character_anchor?: string;
+  suno_style_prompt?: string;
+  suno_lyrics?: string;
+  negative_prompt?: string;
   created_at: string;
 }
 
@@ -268,6 +280,7 @@ export interface ProductionJob {
     | 'hf_wan22_i2v'
     | 'gemini_pixar_motion'
     | 'threejs_3d'
+    | 'storybox_motion'
     | 'local_storybook'
     | 'flow_hybrid'
     | 'clip_cut_ci'
@@ -289,6 +302,11 @@ export interface PipelineRuntimeSettings {
   scout_interval_minutes: number;
   autonomous_scraper_enabled: boolean;
   auto_produce_enabled: boolean;
+  publish_triggered_loop_enabled: boolean;
+  daily_original_count: number;
+  daily_clip_count: number;
+  free_tier_mode: boolean;
+  last_loop_triggered_at?: string | null;
   video_engine: 'gemini_omni' | 'flow_hybrid';
   human_approval_required: boolean;
   use_pre_scheduled_publish_at: boolean;
@@ -300,6 +318,23 @@ export interface PipelineRuntimeSettings {
   instagram_account_id?: string;
   instagram_handle?: string;
   instagram_auto_post?: boolean;
+}
+
+export interface DailyMixStatus {
+  date_utc: string;
+  videos_per_day: number;
+  publish_interval_hours: number;
+  original_target: number;
+  clip_target: number;
+  original_count_today: number;
+  clip_count_today: number;
+  total_count_today: number;
+  remaining_original_today: number;
+  remaining_clip_today: number;
+  next_slot_kind: 'original' | 'clip_trend' | 'complete';
+  next_slot_utc: string;
+  loop_enabled: boolean;
+  last_loop_triggered_at: string | null;
 }
 
 export interface QuotaStatus {

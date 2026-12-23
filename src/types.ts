@@ -94,6 +94,13 @@ export interface StoryboardScene {
   fresh_visual_focus?: string;
 }
 
+export type ViralArchetype =
+  | 'talking_veggie'
+  | 'slide_counting'
+  | 'good_habit'
+  | 'oops_comedy'
+  | 'animal_action';
+
 export interface KidsScript {
   script_id: string;
   brief_id: string;
@@ -113,6 +120,11 @@ export interface KidsScript {
   learning_angle?: string;
   visual_mood?: string;
   concept_fingerprint?: string;
+  viral_archetype?: string;
+  hero_character_anchor?: string;
+  suno_style_prompt?: string;
+  suno_lyrics?: string;
+  negative_prompt?: string;
 }
 
 export interface QAReport {
@@ -219,6 +231,7 @@ export interface ProductionJob {
     | 'hf_wan22_i2v'
     | 'gemini_pixar_motion'
     | 'threejs_3d'
+    | 'storybox_motion'
     | 'local_storybook'
     | 'flow_hybrid'
     | 'clip_cut_ci'
@@ -239,6 +252,7 @@ export interface AuthSessionState {
   username: string | null;
   email?: string | null;
   csrf_token: string | null;
+  session_token?: string | null;
   expires_at?: string;
   auth_configured: boolean;
 }
@@ -270,6 +284,11 @@ export interface PipelineRuntimeSettings {
   scout_interval_minutes: number;
   autonomous_scraper_enabled: boolean;
   auto_produce_enabled: boolean;
+  publish_triggered_loop_enabled?: boolean;
+  daily_original_count?: number;
+  daily_clip_count?: number;
+  free_tier_mode?: boolean;
+  last_loop_triggered_at?: string | null;
   video_engine: 'gemini_omni' | 'flow_hybrid';
   human_approval_required: boolean;
   use_pre_scheduled_publish_at: boolean;
@@ -281,6 +300,23 @@ export interface PipelineRuntimeSettings {
   instagram_account_id?: string;
   instagram_handle?: string;
   instagram_auto_post?: boolean;
+}
+
+export interface DailyMixStatus {
+  date_utc: string;
+  videos_per_day: number;
+  publish_interval_hours: number;
+  original_target: number;
+  clip_target: number;
+  original_count_today: number;
+  clip_count_today: number;
+  total_count_today: number;
+  remaining_original_today: number;
+  remaining_clip_today: number;
+  next_slot_kind: 'original' | 'clip_trend' | 'complete';
+  next_slot_utc: string;
+  loop_enabled: boolean;
+  last_loop_triggered_at: string | null;
 }
 
 export interface QuotaStatus {
@@ -430,6 +466,13 @@ export interface PipelineSnapshot {
   clip_plans?: SafeClipPlan[];
   clip_tools?: { ffmpeg: boolean; ytdlp: boolean };
   ai_models?: AiModelsInventory;
+  daily_mix?: DailyMixStatus;
+  provider_status?: {
+    gemini: boolean;
+    openrouter: boolean;
+    huggingface: boolean;
+    youtube: boolean;
+  };
   daemon?: DaemonStatus;
   instagram?: {
     enabled: boolean;
@@ -471,3 +514,59 @@ export const STATUS_LABELS: Record<JobStatus, string> = {
   published: 'Published',
   rejected: 'Rejected',
 };
+
+export interface MediaQualityCheck {
+  id: string;
+  label: string;
+  status: 'pass' | 'warn' | 'fail' | 'pending';
+  measured: string;
+  detail: string;
+}
+
+export interface MediaVideoStreamInfo {
+  has_video: boolean;
+  codec: string | null;
+  profile: string | null;
+  width: number | null;
+  height: number | null;
+  aspect_ratio: string | null;
+  fps: number | null;
+  pixel_format: string | null;
+  bitrate_bps: number | null;
+}
+
+export interface MediaAudioStreamInfo {
+  has_audio: boolean;
+  codec: string | null;
+  sample_rate_hz: number | null;
+  channels: number | null;
+  channel_layout: string | null;
+  bitrate_bps: number | null;
+}
+
+export interface MediaInspectReport {
+  job_id: string;
+  exists: boolean;
+  file_name: string | null;
+  file_size_bytes: number | null;
+  container_format: string | null;
+  duration_sec: number | null;
+  overall_bitrate_bps: number | null;
+  quality_grade: string;
+  quality_level: 'pass' | 'warn' | 'fail' | 'pending';
+  video: MediaVideoStreamInfo;
+  audio: MediaAudioStreamInfo;
+  checks: MediaQualityCheck[];
+  engine_used: ProductionJob['render_engine_used'] | null;
+  render_warning: string | null;
+  srt_exists: boolean;
+  srt_url: string | null;
+  video_url: string | null;
+  music_bed_url: string;
+  music_bed_preset: string;
+  music_bed_bpm: number;
+  gemini_key_configured: boolean;
+  ffmpeg_available: boolean;
+  ffprobe_available: boolean;
+  probed_at: string;
+}

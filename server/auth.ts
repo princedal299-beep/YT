@@ -99,17 +99,19 @@ function getAdminUsername(): string {
 }
 
 function getOrBuildScryptVerifierHash(): string | null {
-  const envHash = process.env.ADMIN_PASSWORD_HASH?.trim();
-  if (envHash && envHash.startsWith('scrypt$')) {
-    return envHash;
-  }
   if (cachedRuntimeScryptHash) return cachedRuntimeScryptHash;
 
   const plainEnv = process.env.ADMIN_PASSWORD?.trim();
   if (plainEnv) {
-    // Convert plain env secret once into an scrypt verifier hash so raw string comparisons are never used
+    // Convert plain env secret once into an scrypt verifier hash so raw string comparisons are never used.
+    // Prioritized over ADMIN_PASSWORD_HASH so a stale cached hash never shadows an updated ADMIN_PASSWORD secret.
     cachedRuntimeScryptHash = hashPasswordScrypt(plainEnv);
     return cachedRuntimeScryptHash;
+  }
+
+  const envHash = process.env.ADMIN_PASSWORD_HASH?.trim();
+  if (envHash && envHash.startsWith('scrypt$')) {
+    return envHash;
   }
 
   if (process.env.NODE_ENV === 'production') {
@@ -218,21 +220,33 @@ function parseCookies(req: Request): Record<string, string> {
 export function getAuthenticatedAdminSession(req: Request): AdminSession | null {
   const cookies = parseCookies(req);
   const rawToken = cookies[COOKIE_NAME];
-  if (!rawToken) return null;
-  return verifySessionToken(rawToken);
+  if (rawToken) {
+    const fromCookie = verifySessionToken(rawToken);
+    if (fromCookie) return fromCookie;
+  }
+  const authHeader = String(req.headers.authorization ?? '');
+  if (authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) {
+      return verifySessionToken(bearer);
+    }
+  }
+  return null;
 }
 
-function setSessionCookie(res: Response, token: string, maxAgeSeconds: number): void {
+function setSessionCookie(req: Request, res: Response, token: string, maxAgeSeconds: number): void {
   const isProd = process.env.NODE_ENV === 'production';
+  const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '').toLowerCase();
+  const isHttps = req.secure || forwardedProto.includes('https');
   const parts = [
     `${COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Strict',
+    isHttps || isProd ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${maxAgeSeconds}`,
   ];
-  if (isProd) {
-    parts.push('Secure');
+  if (isHttps || isProd) {
+    parts.push('Secure', 'Partitioned');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
@@ -280,6 +294,18 @@ export function enforceAdminRequestShield(
   next: NextFunction,
 ): void {
   if (req.path === '/api/health') {
+    next();
+    return;
+  }
+
+  const isDevAsset =
+    process.env.NODE_ENV !== 'production' &&
+    !req.path.startsWith('/api') &&
+    (req.path.startsWith('/@') ||
+      req.path.startsWith('/src/') ||
+      req.path.startsWith('/node_modules/') ||
+      req.path === '/favicon.ico');
+  if (isDevAsset) {
     next();
     return;
   }
@@ -374,7 +400,12 @@ export function enforceAdminRequestShield(
     return;
   }
 
-  if (!session && !isApiOrAuth && current.count > NON_API_FLOOD_LIMIT_PER_MIN) {
+  if (
+    process.env.NODE_ENV === 'production' &&
+    !session &&
+    !isApiOrAuth &&
+    current.count > NON_API_FLOOD_LIMIT_PER_MIN
+  ) {
     blockIpAndEmail(
       ip,
       candidateEmail,
@@ -547,13 +578,14 @@ export function handleAdminLogin(req: Request, res: Response): void {
   };
 
   const token = signSessionToken(session);
-  setSessionCookie(res, token, SESSION_TTL_SECONDS);
+  setSessionCookie(req, res, token, SESSION_TTL_SECONDS);
   res.json({
     authenticated: true,
     role: session.role,
     username: session.sub,
     email: session.email,
     csrf_token: session.csrf,
+    session_token: token,
     expires_at: new Date(session.exp * 1000).toISOString(),
     auth_configured: true,
   });
@@ -564,7 +596,7 @@ export function handleAdminLogout(req: Request, res: Response): void {
   if (session) {
     revokedJtis.add(session.jti);
   }
-  setSessionCookie(res, '', 0);
+  setSessionCookie(req, res, '', 0);
   res.json({ ok: true });
 }
 

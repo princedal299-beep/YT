@@ -1372,7 +1372,7 @@ async function renderJobAiDiffusionOrPixar(project, audioBundle, outDir, hfState
   let keyframeCount = 0;
   let aborted = false;
 
-  const CONCURRENCY = Math.min(3, Math.max(1, verseTimings.length));
+  const CONCURRENCY = 1;
   let cursor = 0;
   async function workerTask() {
     while (!aborted) {
@@ -1973,7 +1973,7 @@ async function processSingleJobInWorker(job, commonHeaders) {
     console.log(`[${job.job_id}] Rendered ${sizeMb} MB (${usedEngine})`);
 
     const upRes = await fetch(
-      `${WORKER_URL}/api/cron/upload-render?job_id=${encodeURIComponent(job.job_id)}&engine=${encodeURIComponent(engineKey)}`,
+      `${WORKER_URL}/api/cron/upload-render?job_id=${encodeURIComponent(job.job_id)}&engine=${encodeURIComponent(engineKey)}&continue_loop=1`,
       {
         method: 'POST',
         headers: { ...commonHeaders, 'Content-Type': 'video/mp4' },
@@ -2042,40 +2042,92 @@ async function main() {
     'X-Cron-Token': CRON_TOKEN,
     'User-Agent': 'KikiMooTv-CI-Renderer/3.0',
   };
-  const pendingRes = await fetch(`${WORKER_URL}/api/cron/pending-jobs`, { headers: commonHeaders });
-  if (!pendingRes.ok) {
-    throw new Error(`pending-jobs HTTP ${pendingRes.status}: ${await pendingRes.text()}`);
+  async function fetchNextPendingJob() {
+    const transientStatuses = new Set([408, 429, 500, 502, 503, 504, 520, 522, 524]);
+    let lastPendingErr = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const pendingRes = await fetch(`${WORKER_URL}/api/cron/pending-jobs`, {
+          headers: commonHeaders,
+          signal: AbortSignal.timeout(45_000),
+        });
+        if (pendingRes.ok) {
+          return await pendingRes.json();
+        }
+        const errText = await pendingRes.text().catch(() => '');
+        lastPendingErr = { status: pendingRes.status, body: errText };
+        if (!transientStatuses.has(pendingRes.status)) {
+          throw new Error(`pending-jobs HTTP ${pendingRes.status}: ${errText}`);
+        }
+        console.warn(
+          `[pending-jobs] attempt ${attempt}/3 hit transient HTTP ${pendingRes.status}: ${errText.slice(0, 180)}`,
+        );
+      } catch (fetchErr) {
+        if (fetchErr instanceof Error && /^pending-jobs HTTP \d+:/.test(fetchErr.message)) {
+          throw fetchErr;
+        }
+        lastPendingErr = {
+          status: 524,
+          body: fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
+        };
+        console.warn(`[pending-jobs] attempt ${attempt}/3 network/timeout error: ${lastPendingErr.body}`);
+      }
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, attempt * 4_000));
+      }
+    }
+    console.warn(
+      `[pending-jobs] Worker/upstream timed out after 3 retries (HTTP ${lastPendingErr?.status}): ${String(lastPendingErr?.body || '').slice(0, 220)}. Stopping cleanly.`,
+    );
+    return null;
   }
-  const { jobs = [] } = await pendingRes.json();
-  console.log(`Found ${jobs.length} pending job(s). Dispatching across parallel Worker threads...`);
-  if (jobs.length === 0) return;
 
-  const maxThreads = Math.min(jobs.length, 2);
+  const MAX_JOBS_PER_RUN = 6;
+  const seenJobIds = new Set();
+  const results = [];
   console.log(
-    `Runner Env -> gemini=${Boolean(GEMINI_KEY)}, hf=${Boolean(HF_TOKEN)}, threads=${maxThreads}`,
+    `Runner Env -> gemini=${Boolean(GEMINI_KEY)}, hf=${Boolean(HF_TOKEN)}, mode=sequential (1 video at a time)`,
   );
   if (!HF_TOKEN) {
     console.warn('Notice: HF_TOKEN secret is not set in GitHub Actions Secrets — using Gemini/Three.js 3D renderer directly.');
   }
-  let nextIdx = 0;
-  const results = [];
 
-  async function threadDispatcher() {
-    while (true) {
-      const idx = nextIdx++;
-      if (idx >= jobs.length) return;
-      const job = jobs[idx];
-      console.log(`Spawning dedicated thread for ${job.job_id} (${job.script?.title_working ?? job.source_title})`);
-      const res = await runJobOnDedicatedThread(job, commonHeaders);
-      results.push(res);
+  for (let slot = 1; slot <= MAX_JOBS_PER_RUN; slot += 1) {
+    const payload = await fetchNextPendingJob();
+    if (!payload) break;
+    const { jobs = [], warning } = payload;
+    if (warning) {
+      console.warn(`[pending-jobs] Worker warning: ${warning}`);
+    }
+    const nextJob = jobs.find((j) => j && j.job_id && !seenJobIds.has(j.job_id));
+    if (!nextJob) {
+      if (slot === 1) {
+        console.log('No new pending jobs waiting to render.');
+      } else {
+        console.log(`Sequential queue complete — ${results.filter((r) => r?.ok).length}/${results.length} finished.`);
+      }
+      break;
+    }
+
+    seenJobIds.add(nextJob.job_id);
+    console.log(
+      `[Sequential ${slot}/${MAX_JOBS_PER_RUN}] Starting ${nextJob.job_id} (${nextJob.script?.title_working ?? nextJob.source_title}) — exclusive resources allocated.`,
+    );
+    const res = await runJobOnDedicatedThread(nextJob, commonHeaders);
+    results.push(res);
+    console.log(
+      `[Sequential ${slot}/${MAX_JOBS_PER_RUN}] Finished ${nextJob.job_id}: ok=${Boolean(res?.ok)}${res?.error ? ` (${res.error})` : ''}. Releasing resources for next video.`,
+    );
+    if (!res?.ok) {
+      // Stop immediately so a stuck job doesn't spin or block resources; next cron cycle retries cleanly
+      break;
     }
   }
 
-  await Promise.all(Array.from({ length: maxThreads }, () => threadDispatcher()));
   const succeeded = results.filter((r) => r?.ok).length;
-  console.log(`Parallel Worker Threads finished: ${succeeded}/${jobs.length} rendered & uploaded.`);
-  if (jobs.length > 0 && succeeded === 0) {
-    throw new Error(`0/${jobs.length} jobs succeeded rendering. Errors: ${results.map((r) => `${r?.job_id}:${r?.error}`).join('; ')}`);
+  console.log(`Sequential queue finished: ${succeeded}/${results.length} rendered & uploaded.`);
+  if (results.length > 0 && succeeded === 0) {
+    throw new Error(`0/${results.length} jobs succeeded rendering. Errors: ${results.map((r) => `${r?.job_id}:${r?.error}`).join('; ')}`);
   }
 }
 

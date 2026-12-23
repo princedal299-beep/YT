@@ -5,6 +5,7 @@ import {
   ClipboardCopy,
   Cpu,
   Download,
+  FileVideo2,
   Film,
   Loader2,
   RefreshCw,
@@ -29,7 +30,13 @@ interface StudioViewProps {
   onMarkFlowComplete: (jobId: string) => void;
   onRenderVideo: (jobId: string) => void;
   onSaveRecordedVideo?: (jobId: string, blob: Blob) => Promise<void>;
-  onSynthesizeAudio: (jobId: string) => Promise<{ audioBase64: string; mimeType: string } | null>;
+  onSynthesizeAudio: (
+    jobId: string,
+    options?: {
+      voice?: 'Kore' | 'Puck' | 'Zephyr' | 'Charon' | 'Fenrir';
+      style?: 'rhyme' | 'lullaby' | 'story' | 'quiz';
+    },
+  ) => Promise<{ audioBase64: string; mimeType: string; voiceUsed?: string; styleUsed?: string } | null>;
   onRerunQA: (jobId: string) => void;
   onRefreshSeo: (jobId: string) => void;
   onApprove: (jobId: string) => void;
@@ -39,6 +46,7 @@ interface StudioViewProps {
     options?: { mode?: 'schedule' | 'publish_now'; publish_at?: string },
   ) => void;
   onPublishInstagram?: (jobId: string) => void;
+  onInspectQuality?: (jobId: string) => void;
 }
 
 export const StudioView: React.FC<StudioViewProps> = ({
@@ -56,6 +64,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
   onReject,
   onPublishJob,
   onPublishInstagram,
+  onInspectQuality,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'published'>('all');
   const [formatFilter, setFormatFilter] = useState<'all' | ContentFormat>('all');
@@ -687,18 +696,37 @@ export const StudioView: React.FC<StudioViewProps> = ({
               </div>
             )}
 
-            {activeJob.script && (
-              <ErrorBoundary
-                fallbackTitle="Interactive 3D Stage Fallback (AI MP4 Rendering Continues Normally)"
-                resetKey={activeJob.job_id}
-              >
-                <Stage3DPreview
-                  job={activeJob}
-                  onSynthesizeAudio={onSynthesizeAudio}
-                  onSaveRecordedVideo={onSaveRecordedVideo}
-                />
-              </ErrorBoundary>
-            )}
+            {activeJob.script &&
+              (activeJob.render_engine_used === 'flow_hybrid' && !activeJob.rendered_video_url ? (
+                <details className="bg-white border border-slate-200 rounded-xl px-5 py-3">
+                  <summary className="cursor-pointer text-xs font-medium text-slate-600 hover:text-slate-900 select-none">
+                    Optional Local 3D Layout Preview (Best quality comes from pasting the Pixar Hybrid Prompt Pack below into Google Flow / Kling / Hailuo / PixVerse)
+                  </summary>
+                  <div className="pt-4">
+                    <ErrorBoundary
+                      fallbackTitle="Interactive 3D Stage Fallback (AI MP4 Rendering Continues Normally)"
+                      resetKey={activeJob.job_id}
+                    >
+                      <Stage3DPreview
+                        job={activeJob}
+                        onSynthesizeAudio={onSynthesizeAudio}
+                        onSaveRecordedVideo={onSaveRecordedVideo}
+                      />
+                    </ErrorBoundary>
+                  </div>
+                </details>
+              ) : (
+                <ErrorBoundary
+                  fallbackTitle="Interactive 3D Stage Fallback (AI MP4 Rendering Continues Normally)"
+                  resetKey={activeJob.job_id}
+                >
+                  <Stage3DPreview
+                    job={activeJob}
+                    onSynthesizeAudio={onSynthesizeAudio}
+                    onSaveRecordedVideo={onSaveRecordedVideo}
+                  />
+                </ErrorBoundary>
+              ))}
 
             {/* Rendered 9:16 Video Preview (Cut Clip or AI 3D Short) */}
             {activeJob.rendered_video_url && (
@@ -720,14 +748,26 @@ export const StudioView: React.FC<StudioViewProps> = ({
                         : ''}
                     </p>
                   </div>
-                  <a
-                    href={activeJob.rendered_video_url}
-                    download
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    Download MP4
-                  </a>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {onInspectQuality && (
+                      <button
+                        type="button"
+                        onClick={() => onInspectQuality(activeJob.job_id)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <FileVideo2 className="w-3.5 h-3.5" />
+                        Inspect Quality &amp; Sound
+                      </button>
+                    )}
+                    <a
+                      href={activeJob.rendered_video_url}
+                      download
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download MP4
+                    </a>
+                  </div>
                 </div>
                 <div className="mt-4 flex justify-center bg-slate-950 rounded-xl p-4">
                   <video
@@ -809,6 +849,146 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Viral Pixar Hybrid Prompt Pack (Google Flow / Veo / Kling / Hailuo / PixVerse + Suno / Udio) */}
+                {(activeJob.script.viral_archetype ||
+                  activeJob.script.hero_character_anchor ||
+                  activeJob.script.suno_style_prompt ||
+                  activeJob.script.suno_lyrics ||
+                  activeJob.script.negative_prompt) && (
+                  <div className="mt-4 pb-5 border-b border-slate-100 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px] font-semibold uppercase tracking-wide">
+                          {(activeJob.script.viral_archetype ?? activeJob.script.content_format).replace(/_/g, ' ')}
+                        </span>
+                        <span className="text-xs font-medium text-slate-700 font-mono tabular-nums">
+                          {activeJob.script.total_target_seconds}s · {activeJob.script.language === 'hi-en' ? 'Hinglish / Hindi' : activeJob.script.language.toUpperCase()}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-slate-500">
+                        Paste into Google Flow / Kling / Hailuo / PixVerse + Suno/Udio → Upload MP4 above
+                      </span>
+                    </div>
+
+                    {activeJob.script.hero_character_anchor && (
+                      <div className="rounded-lg bg-slate-50 border border-slate-200 p-3.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-700">
+                            Master Pixar Character Anchor (Paste Into Every Shot)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleCopyText(
+                                activeJob.script?.hero_character_anchor ?? '',
+                                `anchor-${activeJob.job_id}`,
+                              )
+                            }
+                            className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-950 whitespace-nowrap"
+                          >
+                            {copiedId === `anchor-${activeJob.job_id}` ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <ClipboardCopy className="w-3.5 h-3.5" />
+                            )}
+                            {copiedId === `anchor-${activeJob.job_id}` ? 'Copied' : 'Copy Anchor'}
+                          </button>
+                        </div>
+                        <p className="text-xs text-slate-700 leading-relaxed">
+                          {activeJob.script.hero_character_anchor}
+                        </p>
+                      </div>
+                    )}
+
+                    {(activeJob.script.suno_style_prompt || activeJob.script.suno_lyrics) && (
+                      <div className="rounded-lg bg-amber-50/70 border border-amber-200 p-3.5 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold uppercase tracking-wide text-amber-900">
+                            Suno / Udio Real Sung Music Pack ({activeJob.script.bpm} BPM)
+                          </span>
+                          <div className="flex items-center gap-3">
+                            {activeJob.script.suno_style_prompt && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleCopyText(
+                                    activeJob.script?.suno_style_prompt ?? '',
+                                    `suno-style-${activeJob.job_id}`,
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 text-xs font-medium text-amber-900 hover:text-amber-950 whitespace-nowrap"
+                              >
+                                {copiedId === `suno-style-${activeJob.job_id}` ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <ClipboardCopy className="w-3.5 h-3.5" />
+                                )}
+                                {copiedId === `suno-style-${activeJob.job_id}` ? 'Copied Style' : 'Copy Style'}
+                              </button>
+                            )}
+                            {activeJob.script.suno_lyrics && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleCopyText(
+                                    activeJob.script?.suno_lyrics ?? '',
+                                    `suno-lyrics-${activeJob.job_id}`,
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 text-xs font-medium text-amber-900 hover:text-amber-950 whitespace-nowrap"
+                              >
+                                {copiedId === `suno-lyrics-${activeJob.job_id}` ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <ClipboardCopy className="w-3.5 h-3.5" />
+                                )}
+                                {copiedId === `suno-lyrics-${activeJob.job_id}` ? 'Copied Lyrics' : 'Copy Lyrics'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {activeJob.script.suno_style_prompt && (
+                          <p className="text-xs text-amber-950">
+                            <span className="font-semibold">Style:</span>{' '}
+                            {activeJob.script.suno_style_prompt}
+                          </p>
+                        )}
+                        {activeJob.script.suno_lyrics && (
+                          <pre className="text-xs text-amber-950 whitespace-pre-wrap font-sans leading-relaxed bg-white/70 border border-amber-200/80 rounded-md p-2.5">
+                            {activeJob.script.suno_lyrics}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+
+                    {activeJob.script.negative_prompt && (
+                      <div className="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-3">
+                        <p className="text-xs text-slate-600 flex-1 min-w-[200px]">
+                          <span className="font-semibold text-slate-800">Negative Prompt:</span>{' '}
+                          {activeJob.script.negative_prompt}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyText(
+                              activeJob.script?.negative_prompt ?? '',
+                              `neg-${activeJob.job_id}`,
+                            )
+                          }
+                          className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-950 whitespace-nowrap shrink-0"
+                        >
+                          {copiedId === `neg-${activeJob.job_id}` ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          ) : (
+                            <ClipboardCopy className="w-3.5 h-3.5" />
+                          )}
+                          {copiedId === `neg-${activeJob.job_id}` ? 'Copied' : 'Copy Negative'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Audio Narration Preview (Agent 4) */}
                 <div className="mt-4 pb-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-4">

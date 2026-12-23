@@ -17,6 +17,7 @@ import {
 } from './server/auth.ts';
 import {
   analyzeSafeClipPlan,
+  autoSelectBestClipPlans,
   executeSafeClipCut,
   getClipToolsAvailability,
 } from './server/clipCutter.ts';
@@ -38,9 +39,15 @@ import {
   generateVoicePreviewWav,
   runCoppaAndOriginalityQA,
 } from './server/gemini.ts';
-import { renderShortVideo, transcodeUploadedVideoToMp4 } from './server/renderer.ts';
+import {
+  renderShortVideo,
+  synthesizeStoryboxMusicWav,
+  transcodeUploadedVideoToMp4,
+} from './server/renderer.ts';
+import { getJobMusicBedSpec, inspectJobMedia } from './server/mediaInspector.ts';
 import { runTrendingScoutCycle } from './server/scraper.ts';
 import {
+  getDailyMixStatus,
   produceJobFromCandidate,
   publishReadyJob,
   runBatchProduction,
@@ -221,15 +228,15 @@ async function runAutonomousTick(
 async function createApp() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; base-uri 'self'; form-action 'self'",
     );
     next();
   });
@@ -257,6 +264,10 @@ async function createApp() {
   }
   syncPostedHistoryFromJobs(bootState.jobs, bootState.settings.videos_per_day || 6);
   pruneDatabaseAndMedia();
+
+  app.get('/favicon.ico', (_req: Request, res: Response) => {
+    res.status(204).end();
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, timestamp: new Date().toISOString() });
@@ -390,6 +401,18 @@ async function createApp() {
         posted_history: postedHistory,
         clip_plans: clipPlans,
         clip_tools: clipTools,
+        daily_mix: getDailyMixStatus(state),
+        provider_status: {
+          gemini: Boolean(process.env.GEMINI_API_KEY?.trim()),
+          openrouter: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+          huggingface: Boolean(
+            process.env.HF_TOKEN?.trim() || process.env.HF_READ_TOKEN?.trim(),
+          ),
+          youtube: Boolean(
+            process.env.YOUTUBE_CLIENT_ID?.trim() &&
+              process.env.YOUTUBE_REFRESH_TOKEN?.trim(),
+          ),
+        },
         daemon: {
           enabled: state.settings.autonomous_scraper_enabled,
           auto_produce_enabled: state.settings.auto_produce_enabled,
@@ -452,6 +475,24 @@ async function createApp() {
       if (typeof body.auto_produce_enabled === 'boolean') {
         state.settings.auto_produce_enabled = body.auto_produce_enabled;
       }
+      if (typeof body.publish_triggered_loop_enabled === 'boolean') {
+        state.settings.publish_triggered_loop_enabled = body.publish_triggered_loop_enabled;
+      }
+      if (typeof body.daily_original_count === 'number' && Number.isFinite(body.daily_original_count)) {
+        state.settings.daily_original_count = Math.max(
+          0,
+          Math.min(24, Math.round(body.daily_original_count)),
+        );
+      }
+      if (typeof body.daily_clip_count === 'number' && Number.isFinite(body.daily_clip_count)) {
+        state.settings.daily_clip_count = Math.max(
+          0,
+          Math.min(24, Math.round(body.daily_clip_count)),
+        );
+      }
+      if (typeof body.free_tier_mode === 'boolean') {
+        state.settings.free_tier_mode = body.free_tier_mode;
+      }
       if (body.video_engine === 'gemini_omni' || body.video_engine === 'flow_hybrid') {
         state.settings.video_engine = body.video_engine;
       }
@@ -469,7 +510,11 @@ async function createApp() {
       }
       saveState(state);
       rebalanceTrendingBatches(state.settings.videos_per_day || 6);
-      res.json({ settings: state.settings, quota: getQuotaStatus(state) });
+      res.json({
+        settings: state.settings,
+        quota: getQuotaStatus(state),
+        daily_mix: getDailyMixStatus(state),
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid settings payload.' });
     }
@@ -736,6 +781,29 @@ async function createApp() {
     }
   });
 
+  app.post('/api/clips/auto-select', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const state = loadState();
+      const count =
+        typeof body.count === 'number' && Number.isFinite(body.count)
+          ? Math.max(1, Math.min(6, Math.round(body.count)))
+          : Math.max(1, state.settings.daily_clip_count ?? 2);
+      const backlog = getTrendingBacklog(120);
+      const pool = backlog.length > 0 ? backlog : state.candidates;
+      const result = await autoSelectBestClipPlans(pool, count);
+      res.json({
+        count: result.plans.length,
+        selected_video_ids: result.selected.map((c) => c.video_id),
+        plans: result.plans,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Automatic best-clip selection failed.',
+      });
+    }
+  });
+
   app.post('/api/jobs/produce', async (req: Request, res: Response) => {
     try {
       const state = loadState();
@@ -862,11 +930,81 @@ async function createApp() {
         res.status(404).json({ error: 'Job script not found.' });
         return;
       }
-      const audio = await generateVoicePreviewWav(job.script);
+      const rawVoice = typeof req.body?.voice === 'string' ? req.body.voice : undefined;
+      const rawStyle = typeof req.body?.style === 'string' ? req.body.style : undefined;
+      const voice =
+        rawVoice === 'Kore' ||
+        rawVoice === 'Puck' ||
+        rawVoice === 'Zephyr' ||
+        rawVoice === 'Charon' ||
+        rawVoice === 'Fenrir'
+          ? rawVoice
+          : undefined;
+      const style =
+        rawStyle === 'rhyme' || rawStyle === 'lullaby' || rawStyle === 'story' || rawStyle === 'quiz'
+          ? rawStyle
+          : undefined;
+      const audio = await generateVoicePreviewWav(job.script, { voice, style });
       res.json(audio);
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to synthesize voice narration.',
+      });
+    }
+  });
+
+  app.get('/api/jobs/:jobId/media-inspect', async (req: Request, res: Response) => {
+    try {
+      const jobId = assertSafeJobId(String(req.params.jobId ?? ''));
+      const state = loadState();
+      const job = state.jobs.find((j) => j.job_id === jobId);
+      if (!job) {
+        res.status(404).json({ error: 'Job not found.' });
+        return;
+      }
+      const report = await inspectJobMedia(job);
+      res.json(report);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Media inspection failed.',
+      });
+    }
+  });
+
+  app.get('/api/jobs/:jobId/music-bed', (req: Request, res: Response) => {
+    try {
+      const jobId = assertSafeJobId(String(req.params.jobId ?? ''));
+      const state = loadState();
+      const job = state.jobs.find((j) => j.job_id === jobId);
+      if (!job) {
+        res.status(404).json({ error: 'Job not found.' });
+        return;
+      }
+      const rawTimbre = String(req.query.timbre ?? '').trim();
+      const timbre =
+        rawTimbre === 'marimba' || rawTimbre === 'musicbox' || rawTimbre === 'kalimba'
+          ? rawTimbre
+          : undefined;
+      const spec = getJobMusicBedSpec(job);
+      const tmpDir = path.resolve(process.cwd(), 'data', 'renders_tmp');
+      fs.mkdirSync(tmpDir, { recursive: true });
+      const wavName = `${jobId}_musicbed.wav`;
+      const wavPath = path.resolve(tmpDir, wavName);
+      const rel = path.relative(tmpDir, wavPath);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+        res.status(400).json({ error: 'Invalid audio preview path.' });
+        return;
+      }
+      synthesizeStoryboxMusicWav(wavPath, spec.durationSec, spec.preset, spec.bpm, { timbre });
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Music-Preset', spec.preset);
+      res.setHeader('X-Music-Bpm', String(spec.bpm));
+      if (timbre) res.setHeader('X-Music-Timbre', timbre);
+      res.type('audio/wav');
+      res.sendFile(wavPath);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to generate music-box preview.',
       });
     }
   });
@@ -981,7 +1119,9 @@ async function createApp() {
         res.status(404).json({ error: 'Job script not found.' });
         return;
       }
-      const renderRes = await renderShortVideo(jobId, job.script, job);
+      const renderRes = await renderShortVideo(jobId, job.script, job, {
+        freeTierMode: state.settings.free_tier_mode ?? true,
+      });
       job.rendered_video_path = renderRes.videoPath;
       job.render_engine_used = renderRes.engineUsed;
       job.flow_renders_received = job.script.scenes.length;
@@ -1290,8 +1430,7 @@ async function createApp() {
   }, 60_000);
 
   const port = Number(process.env.PORT) || 3000;
-  const host =
-    process.env.HOST?.trim() || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+  const host = process.env.HOST?.trim() || '0.0.0.0';
   app.listen(port, host, () => {
     console.log(`KikiMooTv Kids Pipeline Studio listening on http://${host}:${port}`);
   });

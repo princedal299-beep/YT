@@ -101,9 +101,18 @@ function createCottage(
   house.add(door);
 
   for (const side of [-1, 1]) {
-    const win = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.52, 0.12), windowMat);
+    const winFrame = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.64, 0.1), woodMat);
+    winFrame.position.set(side * 0.75, 1.28, 1.15);
+    house.add(winFrame);
+    const win = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.5, 0.13), windowMat);
     win.position.set(side * 0.75, 1.28, 1.16);
     house.add(win);
+    const sill = new THREE.Mesh(
+      new THREE.BoxGeometry(0.66, 0.12, 0.22),
+      new THREE.MeshStandardMaterial({ color: 0xfffbeb, roughness: 0.7 }),
+    );
+    sill.position.set(side * 0.75, 0.94, 1.2);
+    house.add(sill);
   }
 
   return house;
@@ -831,16 +840,16 @@ export function buildWorldTheme(
       egg.scale.set(0.85, 1.25, 0.85);
       egg.position.set(-2.6 + e * 2.6, 0.48, -2.6);
       group.add(egg);
-      interactiveProps.push({
-        id: `dino-egg-${e}`,
-        kind: 'apple',
-        label: 'Surprise Dino Egg',
-        mesh: egg,
-        onTap: () => {
-          egg.scale.multiplyScalar(1.15);
+      registerProp(
+        `dino-egg-${e}`,
+        'apple',
+        'Surprise Dino Egg',
+        egg,
+        () => {
+          egg.scale.multiplyScalar(1.12);
           return `Cracked open Dino Egg #${e + 1}! +1 Star!`;
         },
-      });
+      );
     }
   } else if (theme === 'space_cosmos') {
     const pad = new THREE.Mesh(
@@ -870,16 +879,16 @@ export function buildWorldTheme(
       );
       orb.position.set(-2.4 + s * 2.4, 2.2 + (s % 2) * 0.6, -2.0);
       group.add(orb);
-      interactiveProps.push({
-        id: `cosmos-star-${s}`,
-        kind: 'star_orb',
-        label: 'Cosmic Wishing Star',
-        mesh: orb,
-        onTap: () => {
+      registerProp(
+        `cosmos-star-${s}`,
+        'star_orb',
+        'Cosmic Wishing Star',
+        orb,
+        () => {
           orb.rotation.y += 1.5;
           return `Cosmic Star #${s + 1} Wishes!`;
         },
-      });
+      );
     }
   } else if (theme === 'candy_land') {
     const rainbowColors = [0xef4444, 0xf97316, 0xfacc15, 0x22c55e, 0x3b82f6, 0xa855f7];
@@ -906,17 +915,24 @@ export function buildWorldTheme(
       );
       candy.rotation.x = Math.PI / 2;
       candy.position.set(lx, 2.6, lz);
+      const swirl = new THREE.Mesh(
+        new THREE.TorusGeometry(0.42, 0.06, 8, 20),
+        new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.25 }),
+      );
+      swirl.position.set(0, 0.14, 0);
+      swirl.rotation.x = Math.PI / 2;
+      candy.add(swirl);
       group.add(stick, candy);
-      interactiveProps.push({
-        id: `candy-${lx}`,
-        kind: 'flower',
-        label: 'Giant Rainbow Lollipop',
-        mesh: candy,
-        onTap: () => {
+      registerProp(
+        `candy-${lx}`,
+        'flower',
+        'Giant Rainbow Lollipop',
+        candy,
+        () => {
           candy.rotation.z += 1.2;
           return 'Sweet Sparkle Pop!';
         },
-      });
+      );
     }
   } else {
     // Fallback meadow trees
@@ -926,6 +942,59 @@ export function buildWorldTheme(
       group.add(tree);
     }
   }
+
+  // StoryBox 3D atmosphere: glowing sun / moon orb with soft halo
+  if (theme !== 'space_cosmos') {
+    const orbColor = isNight ? 0xfef9c3 : timeOfDay === 'sunset' ? 0xfdba74 : 0xfef08a;
+    const haloColor = isNight ? 0x93c5fd : timeOfDay === 'sunset' ? 0xf97316 : 0xfde68a;
+    const skyOrb = new THREE.Mesh(
+      new THREE.SphereGeometry(isNight ? 2.1 : 2.6, 20, 16),
+      new THREE.MeshBasicMaterial({ color: orbColor, fog: false }),
+    );
+    skyOrb.position.set(isNight ? 10 : -11, isNight ? 17 : 15.5, -36);
+    const halo = new THREE.Mesh(
+      new THREE.SphereGeometry(isNight ? 3.5 : 4.6, 16, 12),
+      new THREE.MeshBasicMaterial({ color: haloColor, transparent: true, opacity: 0.22, depthWrite: false, fog: false }),
+    );
+    halo.position.copy(skyOrb.position);
+    group.add(skyOrb, halo);
+  }
+
+  // StoryBox 3D magical floating dust motes / fireflies / sparkle blossoms in EVERY world
+  const moteCount = 34;
+  const moteGeo = new THREE.OctahedronGeometry(isNight ? 0.08 : 0.065, 0);
+  const moteMat = new THREE.MeshBasicMaterial({
+    color: isNight ? 0xfef08a : theme === 'candy_land' ? 0xfbcfe8 : theme === 'coral' ? 0xbae6fd : 0xfffbeb,
+    transparent: true,
+    opacity: isNight ? 0.92 : 0.65,
+  });
+  const motes = new THREE.InstancedMesh(moteGeo, moteMat, moteCount);
+  motes.frustumCulled = false;
+  const moteSeeds = Array.from({ length: moteCount }, (_, i) => ({
+    x: Math.sin(i * 2.39996) * (3.2 + (i % 6) * 1.15),
+    y: 0.9 + (i % 5) * 1.15,
+    z: Math.cos(i * 2.39996) * (3.0 + (i % 5) * 1.1) - 1.5,
+    spd: 0.45 + (i % 4) * 0.18,
+    phase: i * 1.37,
+    sz: 0.7 + (i % 3) * 0.38,
+  }));
+  group.add(motes);
+  updaters.push((elapsed) => {
+    for (let i = 0; i < moteCount; i += 1) {
+      const s = moteSeeds[i];
+      _dummy.position.set(
+        s.x + Math.sin(elapsed * s.spd + s.phase) * 0.55,
+        s.y + Math.sin(elapsed * s.spd * 1.35 + s.phase) * 0.48,
+        s.z + Math.cos(elapsed * s.spd * 0.8 + s.phase) * 0.45,
+      );
+      _dummy.rotation.set(elapsed * 0.9 + s.phase, elapsed * 1.1, 0);
+      const pulse = 0.65 + Math.sin(elapsed * 3.1 + s.phase) * 0.35;
+      _dummy.scale.setScalar(s.sz * pulse);
+      _dummy.updateMatrix();
+      motes.setMatrixAt(i, _dummy.matrix);
+    }
+    motes.instanceMatrix.needsUpdate = true;
+  });
 
   return {
     group,

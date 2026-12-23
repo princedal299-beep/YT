@@ -20,24 +20,18 @@ const FPS = 30;
 export function getFfmpegExecutable(): string {
   const configured = process.env.FFMPEG_PATH?.trim();
   if (configured && configured !== 'ffmpeg') return configured;
-  if (process.platform === 'win32') {
-    if (process.env.LOCALAPPDATA) {
-      const wingetFfmpeg = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe');
-      if (fs.existsSync(wingetFfmpeg)) return wingetFfmpeg;
-    }
-    if (process.env.APPDATA) {
-      const binDir = path.join(
-        process.env.APPDATA,
-        'Python',
-        'Python314',
-        'site-packages',
-        'imageio_ffmpeg',
-        'binaries',
-      );
-      if (fs.existsSync(binDir)) {
-        const exe = fs.readdirSync(binDir).find((f) => f.startsWith('ffmpeg') && f.endsWith('.exe'));
-        if (exe) return path.join(binDir, exe);
-      }
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    const binDir = path.join(
+      process.env.APPDATA,
+      'Python',
+      'Python314',
+      'site-packages',
+      'imageio_ffmpeg',
+      'binaries',
+    );
+    if (fs.existsSync(binDir)) {
+      const exe = fs.readdirSync(binDir).find((f) => f.startsWith('ffmpeg') && f.endsWith('.exe'));
+      if (exe) return path.join(binDir, exe);
     }
   }
   return configured || 'ffmpeg';
@@ -77,8 +71,8 @@ function buildOmniTimecodePrompt(script: KidsScript): { prompt: string; duration
   const count = Math.max(1, script.scenes.length);
   const slice = total / count;
   const lines = [
-    `3D CGI animated kids Short for KikiMooTv, 9:16 vertical, bright pastel storybook world (${script.unique_world ?? 'sunny meadow'}), smooth cheerful motion, NO text overlays baked into visuals.`,
-    `Music & mood: ${script.music_prompt || 'Cheerful upbeat preschool marimba & bells'}.`,
+    `StoryBox 3D CGI animated kids Short for KikiMooTv, 9:16 vertical, warm Pixar-style pastel storybook world (${script.unique_world ?? 'sunny meadow'}), soft plush textures, golden global illumination, expressive gentle character acting, NO text overlays baked into visuals.`,
+    `Music & mood: ${script.music_prompt || 'Warm melodious music-box celesta, ukulele & gentle bells'}.`,
   ];
   script.scenes.forEach((sc, idx) => {
     const s = Math.round(idx * slice);
@@ -102,25 +96,33 @@ async function tryRenderWithGeminiOmni(
     apiVersion: 'v1beta',
     httpOptions: {
       timeout: 300_000,
-      headers: { 'User-Agent': 'kikimootv-pipeline' },
+      headers: { 'User-Agent': 'aistudio-build' },
     },
   });
 
   const { prompt, durationSec } = buildOmniTimecodePrompt(script);
 
   const interaction = await (ai.interactions as unknown as {
-    create: (arg: Record<string, unknown>) => Promise<{ output_video?: { data?: string; uri?: string } }>;
-  }).create({
-    model: 'gemini-omni-1.2-flash',
-    input: [{ type: 'text', text: prompt }],
-    response_format: {
-      type: 'video',
-      delivery: 'uri',
-      aspect_ratio: '9:16',
-      duration: `${durationSec}s`,
-      resolution: '720p',
+    create: (
+      arg: Record<string, unknown>,
+      opts?: Record<string, unknown>,
+    ) => Promise<{ output_video?: { data?: string; uri?: string } }>;
+  }).create(
+    {
+      model: 'gemini-omni-1.2-flash',
+      input: prompt,
+      store: false,
+      background: false,
+      stream: false,
+      response_format: {
+        type: 'video',
+        aspect_ratio: '9:16',
+        duration: `${durationSec}s`,
+        resolution: '720p',
+      },
     },
-  });
+    { timeout: 300_000 },
+  );
 
   const outVideo = interaction?.output_video;
   if (!outVideo) return false;
@@ -212,53 +214,152 @@ function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
 }
 
-function synthesizeMarimbaMelodyWav(
+const CHORD_VOICINGS: Record<number, number[]> = {
+  48: [60, 64, 67], // C
+  50: [62, 66, 69], // D
+  53: [60, 65, 69], // F
+  55: [59, 62, 67], // G
+};
+
+export type StoryboxTimbre = 'marimba' | 'musicbox' | 'kalimba';
+
+function triangleWave(phase: number): number {
+  const frac = phase - Math.floor(phase);
+  return 4 * Math.abs(frac - 0.5) - 1;
+}
+
+/**
+ * Synthesizes a warm, gentle 44.1kHz stereo WAV nursery rhyme backing track
+ * matching storybox-3d (marimba / musicbox / kalimba + alternating stereo pan +
+ * warm chord pad, plucked ukulele arpeggio, upright bass & soft room reverb).
+ */
+export function synthesizeStoryboxMusicWav(
   wavPath: string,
   durationSec: number,
   preset = 'twinkle',
-  bpm = 110,
+  bpm = 104,
+  options: { timbre?: StoryboxTimbre; transposeSemitones?: number } = {},
 ): void {
-  const sampleRate = 24000;
+  const sampleRate = 44100;
   const totalSamples = Math.max(sampleRate * 2, Math.floor(sampleRate * durationSec));
-  const samples = new Float32Array(totalSamples);
+  const dryL = new Float32Array(totalSamples);
+  const dryR = new Float32Array(totalSamples);
   const melody = NURSERY_MELODIES[preset] || NURSERY_MELODIES.twinkle;
-  const secPerBeat = 60 / Math.max(84, Math.min(130, bpm));
+  const secPerBeat = 60 / Math.max(78, Math.min(132, bpm));
+  const isCalm = preset === 'twinkle' || preset === 'lullaby' || bpm <= 94;
+  const timbre: StoryboxTimbre =
+    options.timbre === 'musicbox' || options.timbre === 'kalimba' || options.timbre === 'marimba'
+      ? options.timbre
+      : isCalm
+        ? 'musicbox'
+        : 'marimba';
+  const transpose = Math.max(-3, Math.min(4, Math.round(options.transposeSemitones ?? 0)));
+  const twoPi = Math.PI * 2;
 
-  let t = 0.04;
+  let t = 0.06;
   let noteIdx = 0;
+  let activeBass = 48;
+
   while (t < durationSec) {
     const note = melody[noteIdx % melody.length];
     const dur = note.beats * secPerBeat;
+    if (note.bass) {
+      activeBass = note.bass;
+      const chord = CHORD_VOICINGS[activeBass] || CHORD_VOICINGS[48];
+      // Warm sustained pad with gentle stereo spread
+      const padDur = Math.min(durationSec - t, dur * 2.4);
+      const pStart = Math.floor(t * sampleRate);
+      const pEnd = Math.min(totalSamples, pStart + Math.floor(padDur * sampleRate));
+      for (let s = pStart; s < pEnd; s += 1) {
+        const dt = (s - pStart) / sampleRate;
+        const env = Math.min(1, dt / 0.14) * Math.exp((-dt * 1.4) / Math.max(0.5, padDur));
+        let padL = 0;
+        let padR = 0;
+        chord.forEach((cm, ci) => {
+          const v = Math.sin(twoPi * midiToFreq(cm + transpose) * dt) * 0.028;
+          padL += v * (ci === 2 ? 0.65 : 1.0);
+          padR += v * (ci === 0 ? 0.65 : 1.0);
+        });
+        dryL[s] += padL * env;
+        dryR[s] += padR * env;
+      }
 
-    if (note.midi > 0) {
-      const freq = midiToFreq(note.midi);
-      const maxDur = Math.min(dur * 1.15, 0.85);
-      const startSample = Math.floor(t * sampleRate);
-      const endSample = Math.min(totalSamples, startSample + Math.floor(maxDur * sampleRate));
-      for (let s = startSample; s < endSample; s += 1) {
-        const dt = (s - startSample) / sampleRate;
-        const attack = Math.min(1, dt / 0.015);
-        const decay1 = Math.exp((-dt * 5.2) / maxDur);
-        const decay2 = Math.exp(-dt * 18);
-        const fund = Math.sin(2 * Math.PI * freq * dt) * 0.3 * attack * decay1;
-        const triPhase = (dt * freq * 2) % 1;
-        const tri = (4 * Math.abs(triPhase - 0.5) - 1) * 0.09 * attack * decay2;
-        samples[s] += fund + tri;
+      // Plucked ukulele arpeggio
+      chord.forEach((cm, ci) => {
+        const aStart = Math.floor((t + ci * 0.09) * sampleRate);
+        const aMax = Math.min(dur * 1.4, 0.72);
+        const aEnd = Math.min(totalSamples, aStart + Math.floor(aMax * sampleRate));
+        const cf = midiToFreq(cm + transpose);
+        const pan = (ci - 1) * 0.25;
+        const gL = Math.cos(((pan + 1) * Math.PI) / 4);
+        const gR = Math.sin(((pan + 1) * Math.PI) / 4);
+        for (let s = aStart; s < aEnd; s += 1) {
+          const dt = (s - aStart) / sampleRate;
+          const atk = Math.min(1, dt / 0.008);
+          const dec = Math.exp(-dt * 6.5);
+          const pluck =
+            (Math.sin(twoPi * cf * dt) * 0.068 +
+              Math.sin(twoPi * cf * 2 * dt) * 0.02 * Math.exp(-dt * 14)) *
+            atk *
+            dec;
+          dryL[s] += pluck * gL;
+          dryR[s] += pluck * gR;
+        }
+      });
+
+      // Soft warm woody upright bass centered
+      const bFreq = midiToFreq(activeBass + transpose);
+      const bMax = Math.min(dur * 1.55, 1.25);
+      const bStart = Math.floor(t * sampleRate);
+      const bEnd = Math.min(totalSamples, bStart + Math.floor(bMax * sampleRate));
+      for (let s = bStart; s < bEnd; s += 1) {
+        const dt = (s - bStart) / sampleRate;
+        const atk = Math.min(1, dt / 0.03);
+        const dec = Math.exp((-dt * 2.8) / Math.max(0.4, bMax));
+        const bassSample =
+          (Math.sin(twoPi * bFreq * dt) * 0.16 +
+            Math.sin(twoPi * bFreq * 2 * dt) * 0.03 * Math.exp(-dt * 7)) *
+          atk *
+          dec;
+        dryL[s] += bassSample;
+        dryR[s] += bassSample;
       }
     }
 
-    if (note.bass) {
-      const bFreq = midiToFreq(note.bass);
-      const bMax = Math.min(dur * 1.35, 1.1);
+    // StoryBox 3D lead timbre (marimba / musicbox / kalimba) + alternating stereo pan
+    if (note.midi > 0) {
+      const freq = midiToFreq(note.midi + transpose);
+      const maxDur = Math.min(dur * 1.3, isCalm ? 1.15 : 0.98);
       const startSample = Math.floor(t * sampleRate);
-      const endSample = Math.min(totalSamples, startSample + Math.floor(bMax * sampleRate));
+      const endSample = Math.min(totalSamples, startSample + Math.floor(maxDur * sampleRate));
+      const pan = noteIdx % 2 === 0 ? -0.16 : 0.16;
+      const gainL = Math.cos(((pan + 1) * Math.PI) / 4);
+      const gainR = Math.sin(((pan + 1) * Math.PI) / 4);
+
       for (let s = startSample; s < endSample; s += 1) {
         const dt = (s - startSample) / sampleRate;
-        const attack = Math.min(1, dt / 0.03);
-        const decay = Math.exp((-dt * 3.8) / bMax);
-        const triPhase = (dt * bFreq) % 1;
-        const tri = (4 * Math.abs(triPhase - 0.5) - 1) * 0.22 * attack * decay;
-        samples[s] += tri;
+        const attack = Math.min(1, dt / 0.014);
+        const env1 = attack * Math.exp(-dt * (timbre === 'musicbox' ? 4.4 : 3.6));
+        const env2 = Math.min(1, dt / 0.01) * Math.exp(-dt * 14.0);
+        const vibrato = 1 + Math.sin(twoPi * 4.8 * dt) * 0.002;
+        let sample = 0;
+        if (timbre === 'musicbox') {
+          sample =
+            Math.sin(twoPi * freq * 2 * vibrato * dt) * env1 * 0.22 +
+            Math.sin(twoPi * freq * 4 * dt) * env2 * 0.07;
+        } else if (timbre === 'kalimba') {
+          sample =
+            triangleWave(freq * vibrato * dt) * env1 * 0.27 +
+            Math.sin(twoPi * freq * 3 * dt) * env2 * 0.08;
+        } else {
+          // Warm wooden marimba + subtle celesta shimmer
+          sample =
+            Math.sin(twoPi * freq * vibrato * dt) * env1 * 0.28 +
+            triangleWave(freq * 2 * dt) * env2 * 0.075 +
+            Math.sin(twoPi * freq * 2 * vibrato * dt) * Math.exp(-dt * 7.2) * attack * 0.04;
+        }
+        dryL[s] += sample * gainL;
+        dryR[s] += sample * gainR;
       }
     }
 
@@ -266,27 +367,174 @@ function synthesizeMarimbaMelodyWav(
     noteIdx += 1;
   }
 
-  const pcmBytes = totalSamples * 2;
-  const buf = Buffer.alloc(44 + pcmBytes);
+  // Gentle stereo room reverb (slightly offset L/R Schroeder taps) + fade in/out + tanh soft limiter
+  const outL = new Float32Array(totalSamples);
+  const outR = new Float32Array(totalSamples);
+  const tapsL = [
+    { delay: Math.floor(sampleRate * 0.073), gain: 0.19 },
+    { delay: Math.floor(sampleRate * 0.143), gain: 0.13 },
+    { delay: Math.floor(sampleRate * 0.231), gain: 0.09 },
+  ];
+  const tapsR = [
+    { delay: Math.floor(sampleRate * 0.079), gain: 0.19 },
+    { delay: Math.floor(sampleRate * 0.151), gain: 0.13 },
+    { delay: Math.floor(sampleRate * 0.241), gain: 0.09 },
+  ];
+  const fadeInSamples = Math.floor(0.25 * sampleRate);
+  const fadeOutSamples = Math.floor(0.8 * sampleRate);
+
+  const dataBytes = totalSamples * 2 * 2; // stereo 16-bit PCM
+  const buf = Buffer.alloc(44 + dataBytes);
   buf.write('RIFF', 0);
-  buf.writeUInt32LE(36 + pcmBytes, 4);
+  buf.writeUInt32LE(36 + dataBytes, 4);
   buf.write('WAVE', 8);
   buf.write('fmt ', 12);
   buf.writeUInt32LE(16, 16);
   buf.writeUInt16LE(1, 20);
-  buf.writeUInt16LE(1, 22);
+  buf.writeUInt16LE(2, 22);
   buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(sampleRate * 2, 28);
-  buf.writeUInt16LE(2, 32);
+  buf.writeUInt32LE(sampleRate * 4, 28);
+  buf.writeUInt16LE(4, 32);
   buf.writeUInt16LE(16, 34);
   buf.write('data', 36);
-  buf.writeUInt32LE(pcmBytes, 40);
+  buf.writeUInt32LE(dataBytes, 40);
 
+  let offset = 44;
   for (let i = 0; i < totalSamples; i += 1) {
-    const clamped = Math.max(-0.92, Math.min(0.92, samples[i]));
-    buf.writeInt16LE(Math.round(clamped * 32767), 44 + i * 2);
+    let vl = dryL[i];
+    let vr = dryR[i];
+    for (const tap of tapsL) {
+      if (i >= tap.delay) vl += outL[i - tap.delay] * tap.gain;
+    }
+    for (const tap of tapsR) {
+      if (i >= tap.delay) vr += outR[i - tap.delay] * tap.gain;
+    }
+    outL[i] = vl;
+    outR[i] = vr;
+
+    let env = 1;
+    if (i < fadeInSamples) env = i / Math.max(1, fadeInSamples);
+    if (i > totalSamples - fadeOutSamples) {
+      env = Math.min(env, (totalSamples - i) / Math.max(1, fadeOutSamples));
+    }
+    const l = Math.tanh(vl * env) * 0.92;
+    const r = Math.tanh(vr * env) * 0.92;
+    buf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(l * 32767))), offset);
+    buf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(r * 32767))), offset + 2);
+    offset += 4;
   }
   fs.writeFileSync(wavPath, buf);
+}
+
+function extractSpeechEnvelopePerFrame(wavPath: string, fps: number, totalFrames: number): number[] {
+  try {
+    const raw = fs.readFileSync(wavPath);
+    if (raw.length < 44) return [];
+    let offset = 12;
+    let sampleRate = 24000;
+    let bitsPerSample = 16;
+    let numChannels = 1;
+    let dataOffset = -1;
+    let dataLen = 0;
+    while (offset + 8 <= raw.length) {
+      const id = raw.toString('ascii', offset, offset + 4);
+      const size = raw.readUInt32LE(offset + 4);
+      if (id === 'fmt ' && size >= 16) {
+        numChannels = raw.readUInt16LE(offset + 10) || 1;
+        sampleRate = raw.readUInt32LE(offset + 12) || 24000;
+        bitsPerSample = raw.readUInt16LE(offset + 22) || 16;
+      } else if (id === 'data') {
+        dataOffset = offset + 8;
+        dataLen = Math.min(size, raw.length - dataOffset);
+        break;
+      }
+      offset += 8 + size + (size % 2);
+    }
+    if (dataOffset < 0 || bitsPerSample !== 16) return [];
+    const bytesPerFrame = numChannels * 2;
+    const samplesPerVideoFrame = Math.max(1, Math.floor(sampleRate / fps));
+    const totalPcmFrames = Math.floor(dataLen / bytesPerFrame);
+    const env: number[] = [];
+    let maxRms = 0.001;
+    for (let f = 0; f < totalFrames; f += 1) {
+      const s0 = f * samplesPerVideoFrame;
+      const s1 = Math.min(totalPcmFrames, s0 + samplesPerVideoFrame);
+      if (s0 >= totalPcmFrames) {
+        env.push(0);
+        continue;
+      }
+      let sum = 0;
+      let count = 0;
+      for (let s = s0; s < s1; s += 1) {
+        const sample = raw.readInt16LE(dataOffset + s * bytesPerFrame) / 32768;
+        sum += sample * sample;
+        count += 1;
+      }
+      const rms = count > 0 ? Math.sqrt(sum / count) : 0;
+      if (rms > maxRms) maxRms = rms;
+      env.push(rms);
+    }
+    return env.map((v) => Math.min(1, Math.max(0, (v / maxRms) * 1.4)));
+  } catch {
+    return [];
+  }
+}
+
+function getWavDurationSec(wavPath: string): number {
+  try {
+    const buf = fs.readFileSync(wavPath);
+    if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF') return 0;
+    let offset = 12;
+    let byteRate = 0;
+    let dataSize = 0;
+    while (offset + 8 <= buf.length) {
+      const id = buf.toString('ascii', offset, offset + 4);
+      const size = buf.readUInt32LE(offset + 4);
+      if (id === 'fmt ' && size >= 16) {
+        byteRate = buf.readUInt32LE(offset + 16);
+      } else if (id === 'data') {
+        dataSize = size;
+        break;
+      }
+      offset += 8 + size + (size % 2);
+    }
+    if (byteRate > 0 && dataSize > 0) {
+      return dataSize / byteRate;
+    }
+  } catch {
+    // ignore malformed wav
+  }
+  return 0;
+}
+
+function findPlaywrightChromiumCandidates(): string[] {
+  const roots = [
+    '/ms-playwright',
+    path.join(os.homedir(), '.cache', 'ms-playwright'),
+  ];
+  const found: string[] = [];
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    try {
+      const entries = fs.readdirSync(root).sort().reverse();
+      // Prefer full Chromium binary for reliable WebGL + SwiftShader compositing
+      for (const name of entries) {
+        if (/^chromium-\d+$/i.test(name)) {
+          const p = path.join(root, name, 'chrome-linux64', 'chrome');
+          if (fs.existsSync(p)) found.push(p);
+        }
+      }
+      for (const name of entries) {
+        if (/^chromium_headless_shell-\d+$/i.test(name)) {
+          const p = path.join(root, name, 'chrome-headless-shell-linux64', 'chrome-headless-shell');
+          if (fs.existsSync(p)) found.push(p);
+        }
+      }
+    } catch {
+      // ignore unreadable cache dirs
+    }
+  }
+  return found;
 }
 
 function findChromiumExecutable(): string | null {
@@ -311,6 +559,7 @@ function findChromiumExecutable(): string | null {
             '/usr/bin/chromium',
             '/usr/bin/chromium-browser',
             '/usr/bin/microsoft-edge',
+            ...findPlaywrightChromiumCandidates(),
           ];
 
   for (const cand of candidates) {
@@ -462,8 +711,11 @@ async function openHeadlessStageDriver(): Promise<{
       `--user-data-dir=${userDataDir}`,
       '--use-gl=angle',
       '--use-angle=swiftshader',
+      '--enable-unsafe-swiftshader',
       '--enable-webgl',
       '--ignore-gpu-blocklist',
+      '--disable-gpu-sandbox',
+      '--disable-dev-shm-usage',
       '--no-first-run',
       '--no-default-browser-check',
       '--window-size=1080,1920',
@@ -476,7 +728,7 @@ async function openHeadlessStageDriver(): Promise<{
   let wsEndpoint = '';
   const stderrChunks: string[] = [];
   await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Timed out starting headless 3D browser.')), 15_000);
+    const timeout = setTimeout(() => reject(new Error('Timed out starting headless 3D browser.')), 30_000);
     proc.stderr?.on('data', (chunk) => {
       const txt = chunk.toString();
       stderrChunks.push(txt);
@@ -511,10 +763,14 @@ async function openHeadlessStageDriver(): Promise<{
   await cdp.send('Page.navigate', { url });
 
   const startedAt = Date.now();
-  while (Date.now() - startedAt < 25_000) {
-    const ready = await cdp.eval<boolean>('Boolean(window.__KIKIMOOTV_STAGE__ && window.__KIKIMOOTV_STAGE__.ready)');
-    if (ready) break;
-    await new Promise((r) => setTimeout(r, 150));
+  while (Date.now() - startedAt < 45_000) {
+    try {
+      const ready = await cdp.eval<boolean>('Boolean(window.__KIKIMOOTV_STAGE__ && window.__KIKIMOOTV_STAGE__.ready)');
+      if (ready) break;
+    } catch {
+      // page still navigating / executing bundle
+    }
+    await new Promise((r) => setTimeout(r, 200));
   }
   const isReady = await cdp.eval<boolean>('Boolean(window.__KIKIMOOTV_STAGE__ && window.__KIKIMOOTV_STAGE__.ready)');
   if (!isReady) {
@@ -527,10 +783,17 @@ async function openHeadlessStageDriver(): Promise<{
   return {
     evalFn: <T = unknown>(expr: string) => cdp.eval<T>(expr),
     close: async () => {
-      cdp.close();
-      proc.kill();
-      closeServer();
-      fs.rmSync(userDataDir, { recursive: true, force: true });
+      try { cdp.close(); } catch { /* ignore */ }
+      try {
+        if (proc.exitCode === null && !proc.killed) {
+          proc.kill('SIGTERM');
+          setTimeout(() => {
+            try { if (proc.exitCode === null) proc.kill('SIGKILL'); } catch { /* ignore */ }
+          }, 1500);
+        }
+      } catch { /* ignore */ }
+      try { closeServer(); } catch { /* ignore */ }
+      try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch { /* ignore */ }
     },
   };
 }
@@ -540,7 +803,7 @@ async function tryRenderThreeJs3DMp4(
   script: KidsScript,
   finalOutPath: string,
   jobContext?: ProductionJob,
-): Promise<void> {
+): Promise<{ warning?: string }> {
   const ffmpeg = getFfmpegExecutable();
   const fakeJob: ProductionJob = jobContext ?? {
     job_id: jobId,
@@ -562,32 +825,70 @@ async function tryRenderThreeJs3DMp4(
   };
 
   const project = jobToStage3DProject(fakeJob);
-  let cursor = 0;
-  const verseTimings = project.verses.map((v) => {
-    const startSec = cursor;
-    cursor += v.durationSec;
-    return { ...v, startSec, endSec: cursor, actualDur: v.durationSec };
-  });
-  const totalDur = Math.max(4, cursor);
+  const rawBaseDur = Math.max(
+    4,
+    project.verses.reduce((sum, v) => sum + v.durationSec, 0),
+  );
 
   const bgmWav = path.resolve(RENDERS_TMP_DIR, `${jobId}_3d_bgm.wav`);
   const voiceWav = path.resolve(RENDERS_TMP_DIR, `${jobId}_3d_voice.wav`);
-  synthesizeMarimbaMelodyWav(bgmWav, totalDur + 0.3, project.melodyPreset, project.tempoBpm);
 
   let hasVoice = false;
+  let voiceDurSec = 0;
+  let voiceWarning: string | undefined;
+  let speechEnv: number[] = [];
+
   if (process.env.GEMINI_API_KEY?.trim()) {
     try {
-      const voiceRes = await generateVoicePreviewWav(script);
-      if (voiceRes?.audioBase64) {
-        fs.writeFileSync(voiceWav, Buffer.from(voiceRes.audioBase64, 'base64'));
-        hasVoice = true;
+      const tts = await generateVoicePreviewWav(script, { voice: project.voice });
+      fs.writeFileSync(voiceWav, Buffer.from(tts.audioBase64, 'base64'));
+      hasVoice = fs.existsSync(voiceWav) && fs.statSync(voiceWav).size > 256;
+      if (hasVoice) {
+        voiceDurSec = getWavDurationSec(voiceWav);
       }
-    } catch {
-      hasVoice = false;
+    } catch (err) {
+      voiceWarning = `Voice narration skipped (${err instanceof Error ? err.message : 'TTS failed'}).`;
     }
+  } else {
+    voiceWarning = 'GEMINI_API_KEY not set — rendered with StoryBox musical bed only (no vocal narration).';
   }
 
+  // Sync total video length & karaoke verse timings to real rhyming voice duration (+0.8s musical outro)
+  const totalDur = hasVoice && voiceDurSec > 4
+    ? Math.min(48, Math.max(rawBaseDur, voiceDurSec + 0.8))
+    : Math.max(12, rawBaseDur);
+  const timeScale = totalDur / rawBaseDur;
+  let cursor = 0;
+  const verseTimings = project.verses.map((v) => {
+    const startSec = cursor;
+    const actualDur = Math.max(2.5, v.durationSec * timeScale);
+    cursor += actualDur;
+    return { ...v, startSec, endSec: cursor, actualDur };
+  });
+  // Capture 3D WebGL frames at 15 fps in SwiftShader (dramatically faster & lower CPU load),
+  // then convert smoothly to 30 fps 1080x1920 H.264 in FFmpeg with crisp subtitles & synced audio.
+  const captureFps = 15;
+  const totalFrames = Math.ceil(totalDur * captureFps);
+  const envFrames = Math.ceil(totalDur * FPS);
+
+  if (hasVoice) {
+    speechEnv = extractSpeechEnvelopePerFrame(voiceWav, FPS, envFrames);
+  }
+
+  const timbres: StoryboxTimbre[] = ['marimba', 'kalimba', 'musicbox'];
+  const pickedTimbre: StoryboxTimbre =
+    project.timeOfDay === 'night'
+      ? 'musicbox'
+      : timbres[Math.abs(computeSeedTranspose(jobId)) % timbres.length];
+
+  synthesizeStoryboxMusicWav(bgmWav, totalDur + 0.6, project.melodyPreset, project.tempoBpm, {
+    timbre: pickedTimbre,
+    transposeSemitones: computeSeedTranspose(jobId),
+  });
+
   const driver = await openHeadlessStageDriver();
+  let ff: ReturnType<typeof spawn> | null = null;
+  const renderDeadline = Date.now() + 360_000; // 6-minute hard safety cap
   try {
     await driver.evalFn(`window.__KIKIMOOTV_STAGE__.loadProject(${JSON.stringify(project)})`);
 
@@ -595,27 +896,42 @@ async function tryRenderThreeJs3DMp4(
       '-y',
       '-f', 'image2pipe',
       '-vcodec', 'mjpeg',
-      '-r', String(FPS),
+      '-r', String(captureFps),
       '-i', 'pipe:0',
       '-i', bgmWav,
-      ...(hasVoice ? ['-i', voiceWav] : []),
-      '-filter_complex',
-      hasVoice
-        ? '[2:a]apad,highpass=f=80,dynaudnorm=f=150:g=7,volume=1.55[v];[1:a]volume=0.22[m];[v][m]amix=inputs=2:duration=shortest:normalize=0[aout]'
-        : '[1:a]volume=0.85[aout]',
-      '-map', '0:v',
-      '-map', '[aout]',
+    ];
+    const trimEnd = (totalDur + 0.15).toFixed(3);
+    if (hasVoice) {
+      ffArgs.push(
+        '-i', voiceWav,
+        '-filter_complex',
+        `[1:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${trimEnd},asetpts=PTS-STARTPTS,volume=0.25[bg];[2:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,loudnorm=I=-15:TP=-1.5:LRA=10,aformat=sample_rates=44100:channel_layouts=stereo,apad=whole_dur=${trimEnd},atrim=0:${trimEnd},asetpts=PTS-STARTPTS,asplit=2[vc1][vc2];[bg][vc1]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=380[ducked];[ducked][vc2]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,atrim=0:${trimEnd},asetpts=PTS-STARTPTS,alimiter=limit=0.95[aout]`,
+        '-map', '0:v',
+        '-map', '[aout]',
+      );
+    } else {
+      ffArgs.push(
+        '-filter_complex',
+        `[1:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${trimEnd},asetpts=PTS-STARTPTS,volume=0.88,alimiter=limit=0.95[aout]`,
+        '-map', '0:v',
+        '-map', '[aout]',
+      );
+    }
+    ffArgs.push(
+      '-vf', `fps=${FPS},scale=1080:1920:flags=lanczos,setsar=1`,
       '-c:v', 'libx264',
       '-pix_fmt', 'yuv420p',
       '-preset', 'medium',
-      '-crf', '21',
+      '-crf', '18',
       '-c:a', 'aac',
-      '-b:a', '128k',
+      '-ar', '44100',
+      '-b:a', '192k',
       '-t', totalDur.toFixed(3),
       '-movflags', '+faststart',
       finalOutPath,
-    ];
-    const ff = spawn(ffmpeg, ffArgs);
+    );
+
+    ff = spawn(ffmpeg, ffArgs);
 
     let ffStderr = '';
     ff.stderr?.on('data', (c) => {
@@ -623,17 +939,20 @@ async function tryRenderThreeJs3DMp4(
     });
 
     const ffDone = new Promise<void>((resolve, reject) => {
-      ff.on('close', (code) => {
+      ff!.on('close', (code) => {
         if (code === 0) resolve();
         else reject(new Error(`ffmpeg 3D pipe exited ${code}: ${ffStderr.slice(-500)}`));
       });
-      ff.on('error', reject);
+      ff!.on('error', reject);
     });
 
-    const dt = 1 / FPS;
-    const totalFrames = Math.ceil(totalDur * FPS);
+    const dt = 1 / captureFps;
     for (let f = 0; f < totalFrames; f += 1) {
+      if (Date.now() > renderDeadline) {
+        throw new Error('Three.js 3D render timed out after 6 minutes.');
+      }
       const elapsedSec = f * dt;
+      const envIdx = Math.min(Math.max(0, speechEnv.length - 1), Math.round(elapsedSec * FPS));
       const activeVerse =
         verseTimings.find((v) => elapsedSec >= v.startSec && elapsedSec < v.endSec) ||
         verseTimings[verseTimings.length - 1];
@@ -648,6 +967,7 @@ async function tryRenderThreeJs3DMp4(
         cameraPreset: 'auto',
         verseCameraPreset: activeVerse.cameraPreset,
         tempoBpm: project.tempoBpm,
+        speechEnergy: hasVoice ? (speechEnv[envIdx] ?? 0) : 0.45 * Math.abs(Math.sin(elapsedSec * 7.5)),
       });
       const overlayArg = JSON.stringify({
         title: project.title,
@@ -655,6 +975,7 @@ async function tryRenderThreeJs3DMp4(
         showSubtitles: true,
         elapsedSec,
         verseProgress,
+        totalDurSec: totalDur,
       });
 
       const dataUrl = await driver.evalFn<string>(
@@ -663,12 +984,17 @@ async function tryRenderThreeJs3DMp4(
       const base64 = dataUrl.split(',')[1];
       const frameBuf = Buffer.from(base64, 'base64');
       if (!ff.stdin!.write(frameBuf)) {
-        await new Promise<void>((r) => ff.stdin!.once('drain', () => r()));
+        await new Promise<void>((r) => ff!.stdin!.once('drain', () => r()));
       }
     }
     ff.stdin!.end();
     await ffDone;
+    return { warning: voiceWarning };
   } finally {
+    if (ff && ff.exitCode === null) {
+      try { ff.stdin?.destroy(); } catch { /* ignore */ }
+      try { ff.kill('SIGKILL'); } catch { /* ignore */ }
+    }
     await driver.close();
     if (fs.existsSync(bgmWav)) fs.unlinkSync(bgmWav);
     if (fs.existsSync(voiceWav)) fs.unlinkSync(voiceWav);
@@ -703,8 +1029,12 @@ export async function transcodeUploadedVideoToMp4(
         '-y',
         '-i',
         tmpWebm,
+        '-map',
+        '0:v:0',
+        '-map',
+        '0:a:0?',
         '-vf',
-        'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1',
+        'scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1',
         '-r',
         '30',
         '-c:v',
@@ -712,13 +1042,17 @@ export async function transcodeUploadedVideoToMp4(
         '-pix_fmt',
         'yuv420p',
         '-preset',
-        'fast',
+        'slow',
         '-crf',
-        '21',
+        '18',
         '-c:a',
         'aac',
+        '-ar',
+        '44100',
+        '-ac',
+        '2',
         '-b:a',
-        '128k',
+        '192k',
         '-movflags',
         '+faststart',
         finalOutPath,
@@ -755,14 +1089,326 @@ export function pruneOldRenders(maxKeep = 40): void {
   }
 }
 
+const HF_MOTION_VIDEO_MODELS = [
+  'Wan-AI/Wan2.1-T2V-1.3B',
+  'Lightricks/LTX-Video-0.9.5',
+  'Wan-AI/Wan2.2-TI2V-5B',
+] as const;
+
+async function tryRenderWithHuggingFaceVideo(
+  script: KidsScript,
+  rawOutPath: string,
+): Promise<{ ok: boolean; modelUsed?: string; warning?: string }> {
+  const hfToken = process.env.HF_TOKEN?.trim() || process.env.HF_READ_TOKEN?.trim();
+  if (!hfToken) return { ok: false };
+
+  const firstScene = script.scenes[0]?.visual_prompt || script.title_working;
+  const prompt = [
+    `3D CGI Pixar-style vertical 9:16 animated kids video in lively smooth motion, CoComelon and ChuChu TV inspired vibrant pastel storybook aesthetic.`,
+    `Scene: ${firstScene}.`,
+    `World: ${script.unique_world || 'sunny preschool playground'}.`,
+    `Characters happily bouncing, waving, dancing with warm golden lighting, expressive eyes, smooth camera dolly motion, NO text overlays.`,
+  ].join(' ');
+
+  const errs: string[] = [];
+  for (const model of HF_MOTION_VIDEO_MODELS) {
+    try {
+      const resp = await fetch(`https://router.huggingface.co/hf-inference/models/${model}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${hfToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'video/mp4',
+        },
+        body: JSON.stringify({
+          inputs: prompt,
+          parameters: {
+            width: 576,
+            height: 1024,
+          },
+        }),
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!resp.ok) {
+        errs.push(`${model}: HTTP ${resp.status}`);
+        continue;
+      }
+      const ctype = resp.headers.get('content-type') || '';
+      if (!ctype.includes('video') && !ctype.includes('octet-stream')) {
+        errs.push(`${model}: non-video response (${ctype})`);
+        continue;
+      }
+      const arr = await resp.arrayBuffer();
+      if (arr.byteLength < 8192) {
+        errs.push(`${model}: video too small`);
+        continue;
+      }
+      fs.writeFileSync(rawOutPath, Buffer.from(arr));
+      return { ok: true, modelUsed: model };
+    } catch (err) {
+      errs.push(`${model}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { ok: false, warning: `Hugging Face video fallback: ${errs.slice(0, 2).join(' | ')}` };
+}
+
+function resolveMotionFramesForJob(jobId: string): { frames: string[]; usedFallbackArt: boolean } {
+  // Prefer dedicated per-job scene frames generated into data/scene_frames/<jobId>/
+  const jobFramesDir = path.resolve(DATA_DIR, 'scene_frames', jobId);
+  if (fs.existsSync(jobFramesDir)) {
+    const files = fs
+      .readdirSync(jobFramesDir)
+      .filter((f) => /\.(jpe?g|png|webp)$/i.test(f))
+      .sort()
+      .map((f) => path.join(jobFramesDir, f));
+    if (files.length >= 2) {
+      return { frames: files, usedFallbackArt: false };
+    }
+  }
+
+  // Fallback to bundled 9:16 StoryBox 3D scene frames when no HF_TOKEN / Chromium is available
+  const imgDir = path.resolve(process.cwd(), 'src', 'assets', 'images');
+  if (fs.existsSync(imgDir)) {
+    const slideFiles = fs
+      .readdirSync(imgDir)
+      .filter((f) => /^slide_scene_.*\.(jpe?g|png)$/i.test(f))
+      .sort()
+      .map((f) => path.join(imgDir, f));
+    if (slideFiles.length > 0) {
+      return { frames: slideFiles, usedFallbackArt: true };
+    }
+    const anyImages = fs
+      .readdirSync(imgDir)
+      .filter((f) => /\.(jpe?g|png)$/i.test(f))
+      .sort()
+      .map((f) => path.join(imgDir, f));
+    if (anyImages.length > 0) {
+      return { frames: anyImages, usedFallbackArt: true };
+    }
+  }
+  return { frames: [], usedFallbackArt: false };
+}
+
+function computeSeedTranspose(jobId: string): number {
+  let hash = 0;
+  for (let i = 0; i < jobId.length; i += 1) {
+    hash = (hash * 31 + jobId.charCodeAt(i)) | 0;
+  }
+  const shifts = [0, 2, -2, 3, -1, 1];
+  return shifts[Math.abs(hash) % shifts.length];
+}
+
+async function renderMotionStorybookMp4(
+  jobId: string,
+  script: KidsScript,
+  finalOutPath: string,
+  jobContext?: ProductionJob,
+): Promise<{ warning?: string }> {
+  const ffmpeg = getFfmpegExecutable();
+  const { frames, usedFallbackArt } = resolveMotionFramesForJob(jobId);
+  if (frames.length === 0) {
+    throw new Error(
+      'No scene frames available for local StoryBox Motion render. Add scene images or configure HF_TOKEN.',
+    );
+  }
+
+  const fakeJob: ProductionJob = jobContext ?? {
+    job_id: jobId,
+    source_video_id: jobId,
+    source_title: script.title_working,
+    status: 'awaiting_flow_render',
+    brief: null,
+    script,
+    flow_pack_dir: null,
+    flow_renders_received: 0,
+    qa_report: null,
+    publish_metadata: null,
+    youtube_video_id: null,
+    scheduled_publish_at: null,
+    published_at: null,
+    error_message: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+
+  const project = jobToStage3DProject(fakeJob);
+  const sceneCount = Math.min(Math.max(3, script.scenes.length || 3), 5);
+  const sceneDur = Math.max(
+    4.5,
+    Math.min(7.5, (script.total_target_seconds || 22) / sceneCount),
+  );
+  const xfadeDur = 0.65;
+  const totalDur = Math.max(
+    12,
+    sceneCount * sceneDur - Math.max(0, sceneCount - 1) * xfadeDur,
+  );
+
+  const bgmWav = path.resolve(RENDERS_TMP_DIR, `${jobId}_motion_bgm.wav`);
+  const voiceWav = path.resolve(RENDERS_TMP_DIR, `${jobId}_motion_voice.wav`);
+  const segPaths: string[] = [];
+
+  synthesizeStoryboxMusicWav(bgmWav, totalDur + 0.6, project.melodyPreset, project.tempoBpm, {
+    transposeSemitones: computeSeedTranspose(jobId),
+  });
+
+  let hasVoice = false;
+  const warnings: string[] = [];
+  if (usedFallbackArt) {
+    const hasHf = Boolean(process.env.HF_TOKEN?.trim() || process.env.HF_READ_TOKEN?.trim());
+    warnings.push(
+      hasHf
+        ? 'Rendered with StoryBox Motion fallback artwork (HF video router unavailable; record Three.js 3D Stage in Studio or use GitHub Actions CI for full 3D motion).'
+        : 'Rendered with StoryBox Motion fallback artwork (add HF_TOKEN for AI video or record Three.js 3D Stage in Studio).',
+    );
+  }
+
+  if (process.env.GEMINI_API_KEY?.trim()) {
+    try {
+      const tts = await generateVoicePreviewWav(script, { voice: project.voice });
+      fs.writeFileSync(voiceWav, Buffer.from(tts.audioBase64, 'base64'));
+      hasVoice = fs.existsSync(voiceWav) && fs.statSync(voiceWav).size > 256;
+    } catch (err) {
+      warnings.push(
+        `Voice skipped (${err instanceof Error ? err.message : 'TTS unavailable'}).`,
+      );
+    }
+  }
+
+  try {
+    // 1. Render smooth motion segments (diverse Ken Burns dolly, pan & bounce zoom)
+    const motionExprs = [
+      (n: number) =>
+        `zoompan=z='min(1.16,1.0+0.12*(on/${n})+0.012*sin(on*0.26))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)-18*(on/${n})':d=${n}:s=1080x1920:fps=${FPS}`,
+      (n: number) =>
+        `zoompan=z='1.12+0.015*sin(on*0.28)':x='(iw-iw/zoom)*(0.2+0.6*(on/${n}))':y='(ih-ih/zoom)*0.45':d=${n}:s=1080x1920:fps=${FPS}`,
+      (n: number) =>
+        `zoompan=z='max(1.02,1.16-0.12*(on/${n})+0.010*sin(on*0.24))':x='iw/2-(iw/zoom/2)+16*sin(on*0.08)':y='ih/2-(ih/zoom/2)':d=${n}:s=1080x1920:fps=${FPS}`,
+      (n: number) =>
+        `zoompan=z='1.10+0.016*sin(on*0.30)':x='(iw-iw/zoom)*(0.8-0.6*(on/${n}))':y='(ih-ih/zoom)*0.35':d=${n}:s=1080x1920:fps=${FPS}`,
+    ];
+
+    const segFrames = Math.max(FPS * 3, Math.round(sceneDur * FPS));
+    for (let i = 0; i < sceneCount; i += 1) {
+      const frameImg = frames[i % frames.length];
+      const segPath = path.resolve(RENDERS_TMP_DIR, `${jobId}_seg_${i}.mp4`);
+      segPaths.push(segPath);
+      const zp = motionExprs[i % motionExprs.length](segFrames);
+
+      await execFileAsync(
+        ffmpeg,
+        [
+          '-y',
+          '-loop',
+          '1',
+          '-i',
+          frameImg,
+          '-vf',
+          `scale=1200:2134:force_original_aspect_ratio=increase,crop=1200:2134,${zp},eq=saturation=1.08:contrast=1.03,format=yuv420p,setsar=1`,
+          '-t',
+          sceneDur.toFixed(3),
+          '-r',
+          String(FPS),
+          '-c:v',
+          'libx264',
+          '-preset',
+          'fast',
+          '-crf',
+          '19',
+          '-an',
+          segPath,
+        ],
+        { timeout: 120_000 },
+      );
+    }
+
+    // 2. Chain segments with smooth xfade transitions + mix mastered 44.1kHz stereo audio
+    const transitions = ['fade', 'smoothleft', 'smoothright', 'circleopen'];
+    const ffArgs: string[] = ['-y'];
+    segPaths.forEach((sp) => ffArgs.push('-i', sp));
+    ffArgs.push('-i', bgmWav);
+    const voiceInputIdx = segPaths.length + 1;
+    if (hasVoice) ffArgs.push('-i', voiceWav);
+
+    const filterParts: string[] = [];
+    let prevLabel = '[0:v]';
+    for (let i = 1; i < segPaths.length; i += 1) {
+      const outLabel = i === segPaths.length - 1 ? '[vout]' : `[vx${i}]`;
+      const offset = Math.max(0.5, i * (sceneDur - xfadeDur));
+      const tr = transitions[(i - 1) % transitions.length];
+      filterParts.push(
+        `${prevLabel}[${i}:v]xfade=transition=${tr}:duration=${xfadeDur.toFixed(2)}:offset=${offset.toFixed(2)}${outLabel}`,
+      );
+      prevLabel = outLabel;
+    }
+    if (segPaths.length === 1) {
+      filterParts.push('[0:v]copy[vout]');
+    }
+
+    const bgIdx = segPaths.length;
+    const trimEnd = (totalDur + 0.2).toFixed(3);
+    if (hasVoice) {
+      filterParts.push(
+        `[${bgIdx}:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${trimEnd},asetpts=PTS-STARTPTS,volume=0.30[bg]`,
+        `[${voiceInputIdx}:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11,aformat=sample_rates=44100:channel_layouts=stereo,apad=whole_dur=${trimEnd},atrim=0:${trimEnd},asetpts=PTS-STARTPTS,asplit=2[vc1][vc2]`,
+        '[bg][vc1]sidechaincompress=threshold=0.04:ratio=4:attack=30:release=350[ducked]',
+        `[ducked][vc2]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,atrim=0:${trimEnd},asetpts=PTS-STARTPTS,alimiter=limit=0.95[aout]`,
+      );
+    } else {
+      filterParts.push(
+        `[${bgIdx}:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${trimEnd},asetpts=PTS-STARTPTS,volume=0.88,alimiter=limit=0.95[aout]`,
+      );
+    }
+
+    ffArgs.push(
+      '-filter_complex',
+      filterParts.join(';'),
+      '-map',
+      '[vout]',
+      '-map',
+      '[aout]',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-preset',
+      'medium',
+      '-crf',
+      '18',
+      '-r',
+      String(FPS),
+      '-c:a',
+      'aac',
+      '-ar',
+      '44100',
+      '-b:a',
+      '192k',
+      '-t',
+      totalDur.toFixed(3),
+      '-movflags',
+      '+faststart',
+      finalOutPath,
+    );
+
+    await execFileAsync(ffmpeg, ffArgs, { timeout: 180_000 });
+    return { warning: warnings.length > 0 ? warnings.join(' | ') : undefined };
+  } finally {
+    for (const sp of segPaths) {
+      if (fs.existsSync(sp)) fs.unlinkSync(sp);
+    }
+    if (fs.existsSync(bgmWav)) fs.unlinkSync(bgmWav);
+    if (fs.existsSync(voiceWav)) fs.unlinkSync(voiceWav);
+  }
+}
+
 export async function renderShortVideo(
   jobId: string,
   script: KidsScript,
   jobContext?: ProductionJob,
+  options: { freeTierMode?: boolean } = {},
 ): Promise<{
   videoPath: string;
   srtPath: string;
-  engineUsed: 'gemini_omni' | 'threejs_3d';
+  engineUsed: 'gemini_omni' | 'hf_wan22_i2v' | 'threejs_3d' | 'storybox_motion';
   warning?: string;
 }> {
   if (!SAFE_JOB_RE.test(jobId)) {
@@ -774,23 +1420,25 @@ export async function renderShortVideo(
 
   const srtPath = writeJobSrtFile(jobId, script);
   const rawOmniPath = path.resolve(RENDERS_TMP_DIR, `${jobId}_omni_raw.mp4`);
+  const rawHfPath = path.resolve(RENDERS_TMP_DIR, `${jobId}_hf_raw.mp4`);
   const finalOutPath = path.resolve(RENDERS_DIR, `${jobId}.mp4`);
   const ffmpeg = getFfmpegExecutable();
-
-  let omniOk = false;
-  let omniWarning: string | undefined;
-
-  if (process.env.GEMINI_API_KEY?.trim()) {
-    try {
-      omniOk = await tryRenderWithGeminiOmni(jobId, script, rawOmniPath);
-    } catch (err) {
-      omniWarning = `Gemini Omni fallback to Three.js 3D Stage renderer: ${
-        err instanceof Error ? err.message : 'Omni request failed'
-      }`;
-    }
-  }
+  const freeTierMode = options.freeTierMode ?? true;
+  const warnings: string[] = [];
 
   try {
+    // 1. Only attempt paid Gemini Omni cloud video when NOT in Free-Tier mode
+    let omniOk = false;
+    if (!freeTierMode && process.env.GEMINI_API_KEY?.trim()) {
+      try {
+        omniOk = await tryRenderWithGeminiOmni(jobId, script, rawOmniPath);
+      } catch (err) {
+        warnings.push(
+          `Gemini Omni skipped: ${err instanceof Error ? err.message : 'Omni request failed'}`,
+        );
+      }
+    }
+
     if (omniOk && fs.existsSync(rawOmniPath)) {
       await execFileAsync(
         ffmpeg,
@@ -807,13 +1455,15 @@ export async function renderShortVideo(
           '-pix_fmt',
           'yuv420p',
           '-preset',
-          'fast',
+          'slow',
           '-crf',
-          '21',
+          '18',
           '-c:a',
           'aac',
+          '-ar',
+          '44100',
           '-b:a',
-          '128k',
+          '192k',
           '-movflags',
           '+faststart',
           finalOutPath,
@@ -829,17 +1479,121 @@ export async function renderShortVideo(
       };
     }
 
-    await tryRenderThreeJs3DMp4(jobId, script, finalOutPath, jobContext);
+    // 2. Prefer Headless Three.js 3D WebGL Stage for real 30fps moving characters at $0
+    if (findChromiumExecutable()) {
+      try {
+        const threeRes = await tryRenderThreeJs3DMp4(jobId, script, finalOutPath, jobContext);
+        pruneOldRenders(40);
+        if (threeRes.warning) warnings.push(threeRes.warning);
+        return {
+          videoPath: path.relative(process.cwd(), finalOutPath),
+          srtPath,
+          engineUsed: 'threejs_3d',
+          warning: warnings.length > 0 ? warnings.join(' | ') : undefined,
+        };
+      } catch (err) {
+        warnings.push(
+          `Three.js 3D headless render failed (${err instanceof Error ? err.message : 'unknown error'}); falling back.`,
+        );
+      }
+    }
+
+    // 3. Try Hugging Face Inference motion video (only if Chromium unavailable or failed)
+    const hfRes = await tryRenderWithHuggingFaceVideo(script, rawHfPath);
+    if (hfRes.ok && fs.existsSync(rawHfPath)) {
+      const bgmWav = path.resolve(RENDERS_TMP_DIR, `${jobId}_hf_bgm.wav`);
+      const voiceWav = path.resolve(RENDERS_TMP_DIR, `${jobId}_hf_voice.wav`);
+      const targetDur = Math.max(8, Math.min(28, script.total_target_seconds || 18));
+      synthesizeStoryboxMusicWav(bgmWav, targetDur + 0.5, 'marimba', script.bpm || 110, {
+        transposeSemitones: computeSeedTranspose(jobId),
+      });
+      let hasVoice = false;
+      if (process.env.GEMINI_API_KEY?.trim()) {
+        try {
+          const tts = await generateVoicePreviewWav(script);
+          fs.writeFileSync(voiceWav, Buffer.from(tts.audioBase64, 'base64'));
+          hasVoice = fs.existsSync(voiceWav) && fs.statSync(voiceWav).size > 256;
+        } catch {
+          // continue with stereo music bed
+        }
+      }
+      try {
+        const ffArgs = ['-y', '-stream_loop', '-1', '-i', rawHfPath, '-i', bgmWav];
+        const trimEnd = (targetDur + 0.15).toFixed(3);
+        if (hasVoice) {
+          ffArgs.push(
+            '-i',
+            voiceWav,
+            '-filter_complex',
+            `[1:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${trimEnd},asetpts=PTS-STARTPTS,volume=0.25[bg];[2:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,loudnorm=I=-15:TP=-1.5:LRA=10,aformat=sample_rates=44100:channel_layouts=stereo,apad=whole_dur=${trimEnd},atrim=0:${trimEnd},asetpts=PTS-STARTPTS,asplit=2[vc1][vc2];[bg][vc1]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=380[ducked];[ducked][vc2]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,atrim=0:${trimEnd},asetpts=PTS-STARTPTS,alimiter=limit=0.95[aout]`,
+          );
+        } else {
+          ffArgs.push(
+            '-filter_complex',
+            `[1:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${trimEnd},asetpts=PTS-STARTPTS,volume=0.88,alimiter=limit=0.95[aout]`,
+          );
+        }
+        ffArgs.push(
+          '-map',
+          '0:v:0',
+          '-map',
+          '[aout]',
+          '-vf',
+          'scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1',
+          '-r',
+          '30',
+          '-c:v',
+          'libx264',
+          '-pix_fmt',
+          'yuv420p',
+          '-preset',
+          'medium',
+          '-crf',
+          '18',
+          '-c:a',
+          'aac',
+          '-ar',
+          '44100',
+          '-b:a',
+          '192k',
+          '-t',
+          targetDur.toFixed(3),
+          '-movflags',
+          '+faststart',
+          finalOutPath,
+        );
+        await execFileAsync(ffmpeg, ffArgs, { timeout: 180_000 });
+      } finally {
+        if (fs.existsSync(bgmWav)) fs.unlinkSync(bgmWav);
+        if (fs.existsSync(voiceWav)) fs.unlinkSync(voiceWav);
+      }
+
+      pruneOldRenders(40);
+      return {
+        videoPath: path.relative(process.cwd(), finalOutPath),
+        srtPath,
+        engineUsed: 'hf_wan22_i2v',
+        warning: warnings.length > 0 ? warnings.join(' | ') : undefined,
+      };
+    }
+    if (hfRes.warning) warnings.push(hfRes.warning);
+
+    // 4. Local zero-billing StoryBox Motion FFmpeg Engine (1080x1920 30fps + xfade + TTS + 44.1kHz stereo)
+    const motionRes = await renderMotionStorybookMp4(jobId, script, finalOutPath, jobContext);
     pruneOldRenders(40);
+    if (motionRes.warning) warnings.push(motionRes.warning);
     return {
       videoPath: path.relative(process.cwd(), finalOutPath),
       srtPath,
-      engineUsed: 'threejs_3d',
-      warning: omniWarning,
+      engineUsed: 'storybox_motion',
+      warning: warnings.length > 0 ? warnings.join(' | ') : undefined,
     };
   } finally {
     if (fs.existsSync(rawOmniPath)) {
       fs.unlinkSync(rawOmniPath);
+    }
+    if (fs.existsSync(rawHfPath)) {
+      fs.unlinkSync(rawHfPath);
     }
   }
 }

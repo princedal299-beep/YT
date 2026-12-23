@@ -26,8 +26,8 @@ export default function HeadlessRenderApp() {
     compositor.height = 1280;
     const ctx = compositor.getContext('2d')!;
 
-    // Render WebGL stage at 540x960 (exact 9:16 portrait) for 4x faster software WebGL in CI,
-    // then composite at 720x1280 (upscaled cleanly to 1080x1920 in FFmpeg).
+    // Render WebGL stage at 540x960 (exact 9:16 portrait) for ~2-3x faster SwiftShader renders,
+    // composited onto a crisp 720x1280 canvas for razor-sharp subtitles and upscaled Lanczos to 1080x1920 in FFmpeg.
     const stage = new NurseryStageController(glContainer, undefined, undefined, {
       manualStep: true,
       width: 540,
@@ -46,7 +46,7 @@ export default function HeadlessRenderApp() {
       renderFrame(dt: number, state: StageSyncState, overlay: VideoOverlayState) {
         const glCanvas = stage.stepFrame(dt, state);
         drawComposited3DFrame(ctx, 720, 1280, glCanvas, overlay);
-        return compositor.toDataURL('image/jpeg', 0.82);
+        return compositor.toDataURL('image/jpeg', 0.9);
       },
     };
 
@@ -60,7 +60,7 @@ export default function HeadlessRenderApp() {
     <div style={{ width: 720, height: 1280, position: 'relative', overflow: 'hidden', background: '#0f172a' }}>
       <div
         ref={glContainerRef}
-        style={{ width: 540, height: 960, position: 'absolute', left: -9999, top: 0 }}
+        style={{ width: 720, height: 1280, position: 'absolute', left: -9999, top: 0 }}
       />
       <canvas
         id="render-canvas"

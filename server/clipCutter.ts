@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { saveClipPlan } from './db.ts';
+import { generateTextJsonWithFallback } from './gemini.ts';
 import type {
   SafeClipPlan,
   SafeClipSegment,
@@ -40,24 +41,18 @@ const STRICT_TRADEMARK_BRANDS = [
 function getFfmpegBin(): string {
   const configured = process.env.FFMPEG_PATH?.trim();
   if (configured && configured !== 'ffmpeg') return configured;
-  if (process.platform === 'win32') {
-    if (process.env.LOCALAPPDATA) {
-      const wingetFfmpeg = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe');
-      if (fs.existsSync(wingetFfmpeg)) return wingetFfmpeg;
-    }
-    if (process.env.APPDATA) {
-      const binDir = path.join(
-        process.env.APPDATA,
-        'Python',
-        'Python314',
-        'site-packages',
-        'imageio_ffmpeg',
-        'binaries',
-      );
-      if (fs.existsSync(binDir)) {
-        const exe = fs.readdirSync(binDir).find((f) => f.startsWith('ffmpeg') && f.endsWith('.exe'));
-        if (exe) return path.join(binDir, exe);
-      }
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    const binDir = path.join(
+      process.env.APPDATA,
+      'Python',
+      'Python314',
+      'site-packages',
+      'imageio_ffmpeg',
+      'binaries',
+    );
+    if (fs.existsSync(binDir)) {
+      const exe = fs.readdirSync(binDir).find((f) => f.startsWith('ffmpeg') && f.endsWith('.exe'));
+      if (exe) return path.join(binDir, exe);
     }
   }
   return configured || 'ffmpeg';
@@ -252,15 +247,17 @@ export async function analyzeSafeClipPlan(
 
   let analysis = buildDeterministicClipAnalysis(candidate);
 
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (apiKey) {
+  if (
+    process.env.GEMINI_API_KEY?.trim() ||
+    process.env.OPENROUTER_API_KEY?.trim() ||
+    process.env.HF_TOKEN?.trim() ||
+    process.env.HF_READ_TOKEN?.trim()
+  ) {
     try {
-      const { GoogleGenAI, Type } = await import('@google/genai');
-      const ai = new GoogleGenAI({ apiKey });
       const totalSec = candidate.duration_seconds ?? (candidate.is_short ? 42 : 90);
       const prompt = [
         'You are a YouTube Kids copyright & trademark compliance specialist.',
-        'Analyze this trending video metadata and propose ONLY mid-video clip cut windows that avoid channel intros, outros, corner watermarks, and branded characters.',
+        'Analyze this trending video metadata and propose ONLY the single highest-engagement mid-video highlight window that avoids channel intros, outros, corner watermarks, and branded characters.',
         `Channel: ${candidate.channel_name}`,
         `Title: ${candidate.title}`,
         `Description: ${candidate.description.slice(0, 500)}`,
@@ -269,61 +266,55 @@ export async function analyzeSafeClipPlan(
         '',
         'Rules:',
         '- Exclude first 3-5s (intro logos) and last 5-10s (outro end screens).',
-        '- Recommend 1 to 2 short highlight windows (4-12s each).',
+        '- Recommend 1 to 2 peak-action highlight windows (5-12s each).',
         '- Always note audio must be stripped and replaced with original narration/music.',
       ].join('\n');
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              excluded_zones: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    start_sec: { type: Type.INTEGER },
-                    end_sec: { type: Type.INTEGER },
-                    hazard_type: { type: Type.STRING },
-                    reason: { type: Type.STRING },
-                  },
-                  required: ['start_sec', 'end_sec', 'hazard_type', 'reason'],
-                },
-              },
-              recommended_clips: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    start_sec: { type: Type.INTEGER },
-                    end_sec: { type: Type.INTEGER },
-                    crop_region: { type: Type.STRING },
-                    visual_transform: { type: Type.STRING },
-                    reason_safe: { type: Type.STRING },
-                  },
-                  required: [
-                    'start_sec',
-                    'end_sec',
-                    'crop_region',
-                    'visual_transform',
-                    'reason_safe',
-                  ],
-                },
-              },
-            },
-            required: ['excluded_zones', 'recommended_clips'],
-          },
-        },
-      });
-
-      const parsed = JSON.parse((resp.text ?? '{}').trim()) as {
+      const { data: parsed } = await generateTextJsonWithFallback<{
         excluded_zones?: Array<Record<string, unknown>>;
         recommended_clips?: Array<Record<string, unknown>>;
-      };
+      }>({
+        prompt,
+        jsonSchema: {
+          type: 'object',
+          properties: {
+            excluded_zones: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  start_sec: { type: 'integer' },
+                  end_sec: { type: 'integer' },
+                  hazard_type: { type: 'string' },
+                  reason: { type: 'string' },
+                },
+                required: ['start_sec', 'end_sec', 'hazard_type', 'reason'],
+              },
+            },
+            recommended_clips: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  start_sec: { type: 'integer' },
+                  end_sec: { type: 'integer' },
+                  crop_region: { type: 'string' },
+                  visual_transform: { type: 'string' },
+                  reason_safe: { type: 'string' },
+                },
+                required: [
+                  'start_sec',
+                  'end_sec',
+                  'crop_region',
+                  'visual_transform',
+                  'reason_safe',
+                ],
+              },
+            },
+          },
+          required: ['excluded_zones', 'recommended_clips'],
+        },
+      });
 
       const validHazardTypes = new Set([
         'channel_intro',
@@ -370,7 +361,7 @@ export async function analyzeSafeClipPlan(
         });
       }
     } catch {
-      // Keep deterministic analysis fallback if Gemini is unavailable or rate-limited
+      // Keep deterministic analysis fallback if all free-tier providers are rate-limited
     }
   }
 
@@ -463,12 +454,8 @@ export async function executeSafeClipCut(
       getYtdlpBin(),
       [
         '--no-playlist',
-        '--js-runtimes',
-        'node',
-        '--remote-components',
-        'ejs:github',
         '-f',
-        'bv*[height<=1080][ext=mp4]/bv*+ba/b',
+        'bv*[height<=1080][ext=mp4]/b[ext=mp4]/b',
         '--download-sections',
         `*${startSec}-${endSec}`,
         '-o',
@@ -512,4 +499,37 @@ export async function executeSafeClipCut(
       fs.unlinkSync(tempDownload);
     }
   }
+}
+
+export function scoreCandidateForBestClip(candidate: TrendCandidate): number {
+  const views = Math.max(0, Number(candidate.view_count) || 0);
+  const likes = Math.max(0, Number(candidate.like_count) || 0);
+  const velocity = Math.max(0, Number(candidate.velocity_score) || 0);
+  const engagement = Math.max(0, Number(candidate.engagement_score) || 0);
+  const shortBonus = candidate.is_short ? 250 : 0;
+  return views + likes * 12 + velocity * 10 + engagement * 5 + shortBonus;
+}
+
+/**
+ * Automatically selects the highest-viewed / highest-liked unused trending videos
+ * and generates best-highlight clip plans with strict copyright/trademark flags.
+ * Commercial trademarked studios (CoComelon, ChuChu TV, Pinkfong, etc.) are flagged
+ * as `recreate_original_ai_only` so the pipeline creates original motion Shorts instead
+ * of re-uploading copyrighted footage.
+ */
+export async function autoSelectBestClipPlans(
+  candidates: TrendCandidate[],
+  count = 2,
+): Promise<{ selected: TrendCandidate[]; plans: SafeClipPlan[] }> {
+  const ranked = [...candidates]
+    .filter((c) => !c.processed && c.queue_status !== 'skipped')
+    .sort((a, b) => scoreCandidateForBestClip(b) - scoreCandidateForBestClip(a))
+    .slice(0, Math.max(1, Math.min(6, count)));
+
+  const plans: SafeClipPlan[] = [];
+  for (const cand of ranked) {
+    const plan = await analyzeSafeClipPlan(cand);
+    plans.push(plan);
+  }
+  return { selected: ranked, plans };
 }
